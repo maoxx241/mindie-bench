@@ -17,7 +17,7 @@ from mindie_agent.knowledge.snapshot import build_snapshot
 
 HERE = Path(__file__).resolve().parent
 LABELS = HERE / "unified-targets.json"
-TASKS = HERE.parents[1] / "tasks" / "zh-vague"
+PROMPTS = HERE / "unified-prompts.json"
 ENGINE = Path(query_engine.__file__).resolve()
 CORPUS = ENGINE.parents[2] / "corpora"
 VARIANTS = {
@@ -172,10 +172,12 @@ def code_controls(engine: KnowledgeEngine, docs: dict[str, str]) -> list[dict[st
 def probe() -> dict[str, object]:
     manifest = json.loads(LABELS.read_bytes())
     labels = manifest["tasks"]
+    prompts = json.loads(PROMPTS.read_bytes())
     scopes = Counter(label["scope"] for label in labels)
     if (
         scopes != {"direct": 5, "adjacent": 9, "unlabelled": 11}
-        or len({item["instance_id"] for item in labels}) != 25
+        or len(prompts) != 25
+        or set(prompts) != {item["instance_id"] for item in labels}
     ):
         raise ValueError("Expected 25 distinct tasks with frozen scope counts")
     snapshot = build_snapshot(feeds_root=CORPUS)
@@ -193,7 +195,7 @@ def probe() -> dict[str, object]:
     unlabelled = []
     for label in labels:
         instance = label["instance_id"]
-        prompt = (TASKS / instance / "instruction.md").read_text(encoding="utf-8").strip()
+        prompt = prompts[instance]
         if digest(prompt.encode()) != label["prompt_sha256"]:
             raise ValueError(f"Changed task prompt: {instance}")
         if label["scope"] == "unlabelled":

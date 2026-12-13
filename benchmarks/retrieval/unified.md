@@ -1,7 +1,10 @@
 # Retrieval on current engineering prompts
 
-This offline component diagnostic uses the public instructions for 25 engineering tasks in
-`tasks/zh-vague`. It is independent of the historical package benchmark in `labels.jsonl`.
+This offline component diagnostic uses 25 frozen engineering prompts in
+[`unified-prompts.json`](unified-prompts.json). The exact inputs were stripped of surrounding
+whitespace before hashing. [`unified-targets.json`](unified-targets.json) binds each input to
+its SHA-256 digest. Retiring or revising a source-repair task leaves this diagnostic unchanged.
+It is independent of both the active repair bank and the package benchmark in `labels.jsonl`.
 Keep its labels and output on the controller. Never add them to the agent, a candidate workspace,
 a prompt or the knowledge corpus.
 
