@@ -1,4 +1,3 @@
-import copy
 import io
 import json
 import os
@@ -16,110 +15,58 @@ from mindie_bench.integrations.component_runtime import (
     ComponentRuntime,
     physical_observation,
 )
+from mindie_bench.models import UnifiedRuntime
 from mindie_bench.runner.remote_slot import WORKER, RemoteSlot
 
 
-def runtime(tmp_path):
+def runtime(tmp_path, *, root=None, revision="a" * 40):
     return ComponentRuntime(
-        {
-            "interpreters": dict.fromkeys(
-                ["coordinator", "npu-top", "diagnostics", "knowledge", "remote-dev"], sys.executable
-            ),
-            "endpoint": {"host": "fixture", "port": 22},
-            "diagnostics_root": str(tmp_path / "diagnostics"),
-            "port_ranges": {"master": [30000, 30001], "hccl": [31000, 31001]},
-        },
-        "owned-slot",
-        "owned-container",
-        [8],
-        3600,
-        tmp_path,
+        UnifiedRuntime(
+            python=sys.executable, agent_root=str(root or tmp_path), revision=revision,
+            master_port=30000, hccl_port=31000,
+        ),
+        "user@fixture", "owned-slot", "owned-container", [8], 3600, tmp_path,
     )
 
 
-def telemetry():
-    # A3 card 4 contains two independent physical chips. Chip 9's unrelated
-    # process must not contaminate the admission decision for physical chip 8.
-    parsed = {
-        "devices": [
-            {
-                "npu_id": 4,
-                "chips": [
-                    {"phy_id": 8, "hbm": {"used_mb": 3000, "total_mb": 65536}, "aicore_percent": 0},
-                    {"phy_id": 9, "hbm": {"used_mb": 50000, "total_mb": 65536}, "aicore_percent": 0},
-                ],
-                "processes": [{"pid": 99, "phy_id": 9}],
-            }
-        ]
-    }
-    authority = {
-        "status": "ok",
-        "devices": [8, 9],
-        "busy": {"9": [{"kind": "process", "pid": 99}]},
-    }
-    return parsed, authority
+def telemetry(phy=8, *, pids=None, used=3000, util=0):
+    return dict(phy_id=phy, hbm_used_mb=used, hbm_total_mb=65536, aicore_percent=util,
+                vram_free_observed=True, pids=pids or [])
 
 
 def test_physical_chip_join_does_not_confuse_card_id_or_adjacent_workload():
-    parsed, authority = telemetry()
-    observed = physical_observation(parsed, authority, [8], [], 3600, idle=True)
+    rows = [telemetry(), telemetry(9, pids=[99], used=50000)]
+    observed = physical_observation(rows, [8], [], 3600, idle=True, live_pids=[99])
     assert observed == {"8": {"used_mb": 3000, "aicore_percent": 0, "pids": [], "foreign_pids": []}}
     with pytest.raises(RuntimeError, match="not observed"):
-        physical_observation(parsed, authority, [4], [], 3600, idle=True)
+        physical_observation(rows, [4], [], 3600, idle=True, live_pids=[99])
+    with pytest.raises(ValueError, match="ambiguous"):
+        physical_observation(rows + [telemetry()], [8], [], 3600, idle=True, live_pids=[99])
 
 
-def test_owned_busy_work_is_allowed_but_foreign_and_unaccounted_hbm_are_rejected():
-    parsed, authority = telemetry()
-    parsed["devices"][0]["processes"].append({"pid": 42, "phy_id": 8})
-    authority["busy"]["8"] = [{"kind": "process", "pid": 42}]
-    assert physical_observation(parsed, authority, [8], [42], 3600, idle=False)["8"]["pids"] == [42]
-    with pytest.raises(RuntimeError, match="foreign_pids=\\[42\\]"):
-        physical_observation(parsed, authority, [8], [], 3600, idle=False)
+@pytest.mark.parametrize("field,value", [
+    ("hbm_used_mb", -1), ("hbm_total_mb", 0), ("vram_free_observed", False),
+    ("aicore_percent", None), ("aicore_percent", 101), ("pids", [False]),
+])
+def test_physical_observation_requires_measured_values(field, value):
+    with pytest.raises(ValueError):
+        physical_observation([telemetry() | {field: value}], [8], [], 3600, idle=True, live_pids=[])
+
+
+def test_foreign_busy_unaccounted_or_vanished_process_never_becomes_idle():
+    rows = [telemetry(pids=[42], used=65000, util=99)]
+    physical_observation(rows, [8], [42], 3600, idle=False, live_pids=[42])
     with pytest.raises(RuntimeError, match="occupied"):
-        physical_observation(parsed, authority, [8], [42], 3600, idle=True)
-    parsed, authority = telemetry()
-    parsed["devices"][0]["chips"][0]["hbm"]["used_mb"] = 50000
-    with pytest.raises(RuntimeError, match="unaccounted"):
-        physical_observation(parsed, authority, [8], [], 3600, idle=False)
-    assert physical_observation(parsed, authority, [8], [42], 3600, idle=False)["8"]["used_mb"] == 50000
-    with pytest.raises(RuntimeError, match="unaccounted"):
-        physical_observation(parsed, authority, [8], [42], 3600, idle=True)
-
-
-def test_missing_or_disagreeing_process_visibility_never_becomes_idle():
-    parsed, authority = telemetry()
-    for changed in [
-        {"status": "failed"},
-        {**authority, "busy": None},
-        {**authority, "busy": {"8": [{"kind": "process", "pid": 42}]}},
-    ]:
-        with pytest.raises(RuntimeError):
-            physical_observation(parsed, changed, [8], [], 3600, idle=True)
-    parsed["devices"][0]["processes"].append({"pid": 42})
-    with pytest.raises(ValueError, match="physical chip identity"):
-        physical_observation(parsed, authority, [8], [], 3600, idle=True)
-
-
-def test_idle_requires_measured_zero_aicore_and_vanished_pid_is_unresolved():
-    parsed, authority = telemetry()
-    chip = parsed["devices"][0]["chips"][0]
-    chip["aicore_percent"] = None
-    with pytest.raises(ValueError, match="AICore"):
-        physical_observation(parsed, authority, [8], [], 3600, idle=True)
-    chip["aicore_percent"] = 0.1
+        physical_observation(rows, [8], [], 3600, idle=False, live_pids=[42])
     with pytest.raises(RuntimeError, match="occupied"):
-        physical_observation(parsed, authority, [8], [], 3600, idle=True)
-    chip["aicore_percent"] = 0
-    parsed["devices"][0]["processes"].append({"pid": 42, "phy_id": 8})
-    authority["busy"]["8"] = [{"kind": "process", "pid": 42}]
-    with pytest.raises(RuntimeError, match="vanished during sample"):
-        physical_observation(parsed, authority, [8], [], 3600, idle=False, live_pids=[])
+        physical_observation(rows, [8], [42], 3600, idle=True, live_pids=[42])
+    with pytest.raises(RuntimeError, match="vanished"):
+        physical_observation(rows, [8], [42], 3600, idle=False, live_pids=[])
+    for row in (telemetry(used=65000), telemetry(util=2)):
+        with pytest.raises(RuntimeError, match="unaccounted"):
+            physical_observation([row], [8], [], 3600, idle=True, live_pids=[])
 
 
-@pytest.mark.skipif(
-    os.name == "nt",
-    reason="Linux /proc/<pid>/ns/pid symlink targets contain ':' which NTFS forbids",
-)
 def test_namespace_ownership_survives_job_env_changes_but_not_pid_reuse(tmp_path, monkeypatch, capsys):
     import pathlib
 
@@ -183,218 +130,119 @@ def test_namespace_ownership_survives_job_env_changes_but_not_pid_reuse(tmp_path
     assert observed["live_pids"] == [1, 2, 3, 4]
 
 
-def fake_components(subject, monkeypatch, calls, *, lose=None):
-    def call(component, action, **payload):
-        calls.append((component, action, copy.deepcopy(payload)))
-        if action == "metadata":
-            return {"version": "1.0", "revision": "a" * 40, "editable": False}
-        if action == "coordinator":
-            request = payload["request"]
-            if request["action"] == lose:
-                raise TimeoutError("lost host acknowledgement")
-            if request["action"] == "status":
-                return {"status": "ok", "coordination_epoch": "fixture-epoch"}
-            kind = request["task_id"].rsplit(".", 1)[1]
-            if request["action"] == "submit-acquire-preflight":
-                return {
-                    "status": "starting",
-                    "task": {
-                        "task_id": request["task_id"],
-                        "state": "starting",
-                        "granted_devices": [8] if kind == "master" else [],
-                        "fence_token": 1 if kind == "master" else 2,
-                        "granted_service_port": 30000 if kind == "master" else 31000,
-                    },
-                }
-            return {
-                "status": "released" if request["action"] == "release" else "active",
-                "task": {"pid": 42},
-            }
-        if action == "diagnostic":
-            return {"record_ref": "private-record", "logging_failed": False}
+
+def fake_controller(subject, monkeypatch, calls):
+    grant = {
+        "mode": "exclusive", "host_alias": "fixture", "container": subject.container,
+        "schema_version": "mindie-lease-receipt/1",
+        "owner": subject.owner, "lease_id": "lease-1", "coordination_epoch": "epoch",
+        "fence_token": 7, "devices": subject.devices, "ports": subject.ports, "status": "active",
+        "submission_state": "confirmed", "receipt_unconfirmed": False, "resources_released": False,
+    }
+
+    def call(action, **payload):
+        if action == "host_observation":
+            return dict(devices=[telemetry()], owned_pids=[], live_pids=[], observed_at=0.5)
         if action == "container_id":
-            return {"container_id": "exact-container-id"}
-        raise AssertionError((component, action))
+            return dict(container_id="c" * 64, host_pid=200)
+        assert action == "coordinator"
+        request = payload["request"]
+        calls.append(request)
+        if request["action"] == "release":
+            return dict(grant, status="released", resources_released=True, ports=[])
+        return dict(grant)
 
     monkeypatch.setattr(subject, "_call", call)
-    monkeypatch.setattr(subject, "observe", lambda *args, **kwargs: {})
+    return grant
 
 
-def test_acquire_uses_real_coordinator_contract_for_devices_and_both_ports(tmp_path, monkeypatch):
+def test_single_device_and_port_lease_anchored_to_an_exact_ready_worker(tmp_path, monkeypatch):
     subject = runtime(tmp_path)
     calls = []
-    fake_components(subject, monkeypatch, calls)
-    environment = subject.acquire()
-    assert environment["MASTER_PORT"] == "30000"
-    assert environment["HCCL_IF_BASE_PORT"] == "31000"
-    requests = [row[2]["request"] for row in calls if row[1] == "coordinator"]
-    assert [row["action"] for row in requests] == [
-        "status",
-        "submit-acquire-preflight",
-        "submit-acquire-preflight",
-    ]
-    assert requests[1]["devices"] == [8]
-    assert requests[2]["npu_count"] == 0
-    assert all(row["coordination_epoch"] == "fixture-epoch" for row in requests[1:])
-    assert all(row["allow_external_busy"] is False for row in requests[1:])
+    fake_controller(subject, monkeypatch, calls)
+    subject._authority("submit_acquire")
+    with pytest.raises(RuntimeError, match="already bound"):
+        subject._authority("submit_acquire")
+    with pytest.raises(RuntimeError, match="owner"):
+        subject.activate({"process_guard": {"marker": "someone-else"}}, lambda: None)
+    receipt = dict(
+        pid=1, start_ticks="12345", boot_id="boot", pid_namespace="pid:[55]",
+        process_guard=dict(marker=subject.marker, boot_id="boot", retain_until_release=True),
+    )
+    subject.activate(receipt, lambda: None)
     subject.finish(cleanup_confirmed=True)
-    releases = [
-        row[2]["request"]
-        for row in calls
-        if row[1] == "coordinator" and row[2]["request"]["action"] == "release"
-    ]
-    assert [row["fence_token"] for row in releases] == [1, 2]
-    assert all(row["completion_confirmed"] for row in releases)
+    subject.finish(cleanup_confirmed=True)
+    assert subject.generation is None
+    assert [c["action"] for c in calls] == ["submit_acquire", "anchor", "release"]
+    assert calls[1]["process_anchor"] == dict(host_pid=200, start_ticks=12345, boot_id="boot")
+    assert all(c["fence_token"] == 7 and c["lease_id"] == "lease-1" for c in calls[1:])
 
 
-def test_lost_admission_is_not_replayed_or_released_and_exact_id_remains_queryable(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("field,value", [
+    ("schema_version", "unsupported"), ("mode", "shared"), ("host_alias", "other-host"),
+    ("container", "wrong"), ("lease_id", 2), ("coordination_epoch", True), ("devices", [8.0]),
+    ("submission_state", "uncertain"), ("receipt_unconfirmed", True), ("fence_token", 0),
+    ("devices", [9]), ("ports", [30000, 32000]), ("owner", "other"), ("status", "queued"),
+])
+def test_mismatched_admission_never_replays_or_releases_unconfirmed_resources(
+    tmp_path, monkeypatch, field, value
 ):
-    subject = runtime(tmp_path)
-    calls = []
-    fake_components(subject, monkeypatch, calls, lose="submit-acquire-preflight")
-    with pytest.raises(TimeoutError):
-        subject.acquire()
+    subject, calls = runtime(tmp_path), []
+    grant = fake_controller(subject, monkeypatch, calls)
+    grant[field] = value
+    with pytest.raises(RuntimeError):
+        subject._authority("submit_acquire")
     assert subject.unknown
-    with pytest.raises(RuntimeError, match="unknown"):
+    rows = [json.loads(line) for line in (tmp_path / "component_runtime.jsonl").read_text().splitlines()]
+    assert rows[1]["response"] == grant and rows[-1]["unknown"] is True
+    with pytest.raises(RuntimeError):
         subject.finish(cleanup_confirmed=True)
-    requests = [row[2]["request"] for row in calls if row[1] == "coordinator"]
-    assert [row["action"] for row in requests] == ["status", "submit-acquire-preflight", "status"]
-    assert requests[-1]["task_id"] == "owned-slot.master"
+    assert [item["action"] for item in calls] == ["submit_acquire"]
 
 
-def test_cleanup_unknown_retains_leases_without_submitting_release(tmp_path, monkeypatch):
-    subject = runtime(tmp_path)
-    calls = []
-    fake_components(subject, monkeypatch, calls)
-    subject.acquire()
-    before = len(calls)
+@pytest.mark.parametrize("sent,changed", [(False, False), (False, True), (True, False)])
+def test_heartbeat_reconciles_only_not_sent_and_same_live_generation(tmp_path, monkeypatch, sent, changed):
+    subject, calls = runtime(tmp_path), []
+    grant = fake_controller(subject, monkeypatch, calls)
+    subject._authority("submit_acquire")
+    call = subject._call
+
+    def fail(action, **payload):
+        if payload["request"]["action"] == "heartbeat":
+            calls.append(payload["request"])
+            raise ComponentCallError(dict(message="disconnected",
+                                          submission_state="uncertain" if sent else "not_sent"))
+        return call(action, **payload)
+
+    monkeypatch.setattr(subject, "_call", fail)
+    if changed:
+        grant["fence_token"] += 1
+    if changed or sent:
+        with pytest.raises(RuntimeError):
+            subject._heartbeat()
+    else:
+        subject._heartbeat()
+    assert subject.unknown == sent
+    assert [c["action"] for c in calls] == ["submit_acquire", "heartbeat"] + (
+        [] if sent else ["observe_lease"]
+    )
+
+
+def test_unknown_cleanup_retains_lease_and_foreign_occupancy_is_not_erased(tmp_path, monkeypatch):
+    subject, calls = runtime(tmp_path), []
+    fake_controller(subject, monkeypatch, calls)
+    subject._authority("submit_acquire")
     with pytest.raises(RuntimeError, match="cleanup unconfirmed"):
         subject.finish(cleanup_confirmed=False)
-    assert len(calls) == before
-
-
-def test_finish_releases_owned_leases_but_preserves_foreign_occupancy_failure(tmp_path, monkeypatch):
-    subject = runtime(tmp_path)
-    calls = []
-    fake_components(subject, monkeypatch, calls)
-    subject.acquire()
+    assert len(calls) == 1
 
     def occupied(*args, **kwargs):
-        parsed, authority = telemetry()
-        parsed["devices"][0]["processes"].append({"pid": 2478484, "phy_id": 8})
-        authority["busy"]["8"] = [{"kind": "process", "pid": 2478484}]
-        return physical_observation(parsed, authority, [8], [], 3600, idle=True)
+        raise RuntimeError("foreign occupancy")
 
     monkeypatch.setattr(subject, "observe", occupied)
-    with pytest.raises(RuntimeError, match="occupied"):
+    with pytest.raises(RuntimeError, match="foreign occupancy"):
         subject.finish(cleanup_confirmed=True)
-    releases = [
-        row[2]["request"] for row in calls
-        if row[1] == "coordinator" and row[2]["request"]["action"] == "release"
-    ]
-    assert [row["fence_token"] for row in releases] == [1, 2]
-    assert all(row["completion_confirmed"] for row in releases)
-
-def active_lease(subject):
-    subject.epoch = "fixture-epoch"
-    subject.owner_identity = {"pid": 42}
-    task = {
-        "task_id": "owned-slot.master",
-        "fence_token": 7,
-        "agent_id": "mindie-bench",
-        "session_id": subject.trace_id,
-        "container_name": "owned-container",
-        "granted_devices": [8],
-        "granted_service_port": 30000,
-        "pid": 42,
-        "state": "active",
-    }
-    subject.leases = {"master": task}
-    return task
-
-
-def test_not_sent_heartbeat_queries_exact_owner_without_replaying_mutation(tmp_path, monkeypatch):
-    subject = runtime(tmp_path)
-    task = active_lease(subject)
-    requests = []
-    # Captured from final remote-dev's real HostQueue call to a closed loopback SSH port.
-    details = {
-        "type": "RemoteExecutionError",
-        "category": "connection_unavailable",
-        "retryable": True,
-        "submission_state": "not_sent",
-        "message": "SSH RPC unavailable; request was not sent: Connection refused",
-    }
-
-    def call(component, action, **payload):
-        request = payload["request"]
-        requests.append(request)
-        if len(requests) == 1:
-            raise ComponentCallError(details)
-        if request["action"] == "status":
-            return {"status": "ok", "coordination_epoch": subject.epoch, "tasks": [task]}
-        return {"status": "active", "task": task}
-
-    monkeypatch.setattr(subject, "_call", call)
-    subject._heartbeat(task)
-    subject.assert_healthy()
-    assert not subject.unknown
-    assert [row["action"] for row in requests] == ["heartbeat", "status"]
-    assert requests[1]["task_id"] == task["task_id"]
-    assert requests[1]["coordination_epoch"] == subject.epoch
-    subject._heartbeat(task)  # The next scheduled heartbeat remains usable.
-    assert [row["action"] for row in requests] == ["heartbeat", "status", "heartbeat"]
-
-
-@pytest.mark.parametrize("changed", [{"fence_token": 8}, {"session_id": "other-owner"}])
-def test_not_sent_heartbeat_cannot_continue_a_reassigned_lease(tmp_path, monkeypatch, changed):
-    subject = runtime(tmp_path)
-    task = active_lease(subject)
-    requests = []
-
-    def call(component, action, **payload):
-        request = payload["request"]
-        requests.append(request)
-        if request["action"] == "heartbeat":
-            raise ComponentCallError({
-                "message": "connection unavailable",
-                "submission_state": "not_sent",
-                "retryable": True,
-            })
-        return {
-            "status": "ok",
-            "coordination_epoch": subject.epoch,
-            "tasks": [{**task, **changed}],
-        }
-
-    monkeypatch.setattr(subject, "_call", call)
-    with pytest.raises(RuntimeError, match="active owner could not be confirmed"):
-        subject._heartbeat(task)
-    assert [row["action"] for row in requests] == ["heartbeat", "status"]
-    assert not subject.unknown
-
-
-def test_uncertain_heartbeat_stays_unknown_and_is_not_replayed(tmp_path, monkeypatch):
-    subject = runtime(tmp_path)
-    task = active_lease(subject)
-    calls = []
-
-    def call(*args, **kwargs):
-        calls.append(kwargs["request"]["action"])
-        raise ComponentCallError({
-            "message": "RPC disconnected after submission",
-            "submission_state": "uncertain",
-            "retryable": False,
-        })
-
-    monkeypatch.setattr(subject, "_call", call)
-    with pytest.raises(ComponentCallError):
-        subject._heartbeat(task)
-    assert subject.unknown
-    with pytest.raises(RuntimeError, match="unknown"):
-        subject._heartbeat(task)
-    assert calls == ["heartbeat"]
+    assert calls[-1]["action"] == "release"
 
 
 def test_real_helper_pipe_preserves_not_sent_failure(tmp_path, monkeypatch):
@@ -408,12 +256,15 @@ def test_real_helper_pipe_preserves_not_sent_failure(tmp_path, monkeypatch):
     )
     start = subprocess.Popen
 
+    monkeypatch.setenv("FAKE_MODEL_KEY", "not-for-coordinator")
+
     def launch(command, **kwargs):
+        assert "FAKE_MODEL_KEY" not in kwargs["env"]
         return start([*command[:-1], str(helper)], **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", launch)
     with pytest.raises(ComponentCallError) as error:
-        subject._authority("heartbeat", task_id="owned-slot.master", fence_token=7)
+        subject._authority("heartbeat", ttl=180)
     assert error.value.submission_state == "not_sent"
     assert not subject.unknown
 
@@ -436,34 +287,7 @@ def test_acknowledged_helper_cleanup_uses_owner_pipe_without_signalling_a_reaped
         raise PermissionError("macOS reaped process-group signal denied")
 
     monkeypatch.setattr(os, "killpg", forbidden_signal, raising=False)
-    assert subject._call("diagnostics", "diagnostic") == {"acknowledged": True}
-
-
-def test_activation_is_fenced_to_the_exact_waiting_worker(tmp_path, monkeypatch):
-    subject = runtime(tmp_path)
-    calls = []
-    fake_components(subject, monkeypatch, calls)
-    subject.acquire()
-    with pytest.raises(RuntimeError, match="owner"):
-        subject.activate({"process_guard": {"marker": "someone-else"}}, lambda: None)
-    guard = {"marker": subject.marker, "boot_id": "boot", "retain_until_release": True}
-    receipt = {
-        "pid": 1,
-        "start_ticks": "12345",
-        "boot_id": "boot",
-        "process_guard": guard,
-        "pid_namespace": "pid:[55]",
-    }
-    subject.activate(receipt, lambda: None)
-    subject.finish(cleanup_confirmed=True)
-    requests = [
-        row[2]["request"]
-        for row in calls
-        if row[1] == "coordinator" and row[2]["request"]["action"] == "activate"
-    ]
-    assert len(requests) == 2
-    assert all(row["prepared_supervisor"]["container_id"] == "exact-container-id" for row in requests)
-    assert all(row["prepared_supervisor"]["receipt"] == receipt for row in requests)
+    assert subject._call("metadata") == {"acknowledged": True}
 
 
 def test_slot_cache_directories_are_absolute_distinct_and_inherited(case, monkeypatch):
@@ -637,3 +461,72 @@ def test_component_helper_loads_under_an_interpreter_without_mindie_bench():
     assert b"No module named 'mindie_bench'" not in proc.stderr
     assert proc.returncode != 0
     assert b"unsupported component adapter action" in proc.stderr
+
+
+def test_real_unified_queue_grant_observe_and_release_with_synthetic_telemetry(tmp_path, monkeypatch):
+    """Use the SDK's local queue transport. Never run SSH, npu-smi or a device command."""
+    checkout = os.environ.get("MINDIE_BENCH_TEST_AGENT_ROOT")
+    if not checkout:
+        pytest.skip("Set MINDIE_BENCH_TEST_AGENT_ROOT to a local MindIE-Agent checkout")
+    root = Path(checkout).resolve(strict=True)
+    monkeypatch.syspath_prepend(str(root))
+    monkeypatch.setenv("MINDIE_DATA_HOME", str(tmp_path / "agent-data"))
+    monkeypatch.setenv("MINDIE_CONFIG_HOME", str(tmp_path / "agent-config"))
+    monkeypatch.setenv("MINDIE_OFFLINE", "1")
+    from mindie_agent.coord.api import MachineRecord
+    from mindie_agent.coord.host_queue_client import HostQueueClient, LocalHostQueueTransport
+
+    text = """\
++--------------------------------------------------------------------------------------+
+| NPU   Name          | Health  | Power(W)   Temp(C)       Hugepages-Usage(page)       |
+| Chip                | Bus-Id  | AICore(%)  Memory-Usage(MB)    HBM-Usage(MB)          |
++=====================+=========+======================================================+
+| 0     910B2         | OK      | 70.0       42           0 / 0                       |
+| 0                   | 0000:C4:00.0 | 0      128 / 32768        128 / 65536           |
++=====================+=========+======================================================+
+| No running processes found in NPU 0                                                  |
++======================================================================================+
+"""
+    [device] = component_runtime_module._parse_devices(text)
+    assert device == telemetry(0, used=128)
+    with pytest.raises(RuntimeError, match="process visibility"):
+        component_runtime_module._parse_devices(text.split("No running")[0])
+    revision = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    runtime_config = UnifiedRuntime(
+        python=sys.executable, agent_root=str(root), revision=revision, master_port=30001, hccl_port=31001,
+    )
+    subject = ComponentRuntime(runtime_config, "user@fixture", "trial", "owned-container", [0], 500, tmp_path)
+    path = tmp_path / "queue"
+    path.mkdir()
+    client = HostQueueClient(
+        transport=LocalHostQueueTransport(
+            test_hooks={
+                "_test_npu_smi_text": text, "_test_listening_ports": [],
+                "_test_proc_root": str(tmp_path / "proc"), "_test_boot_id": "synthetic-boot",
+            },
+            python_executable=sys.executable,
+        ),
+        host_state_dir=str(path), data_home=tmp_path / "leases",
+    )
+    machine = MachineRecord(alias="fixture", ssh_host="192.0.2.42", ssh_user="user")
+    original = subject._call
+
+    def local_only(action, **payload):
+        if action == "metadata":
+            return original(action)
+        if action == "host_observation":
+            return dict(devices=[device], owned_pids=[], live_pids=[], observed_at=1.0)
+        assert action == "coordinator"
+        return component_runtime_module._lease_call(client, machine, payload["request"])
+
+    monkeypatch.setattr(subject, "_call", local_only)
+    grants = subject.acquire()
+    assert grants["MASTER_PORT"] == "30001" and grants["HCCL_IF_BASE_PORT"] == "31001"
+    assert subject.generation["fence_token"] > 0
+    subject._authority("anchor", process_anchor=dict(host_pid=200, start_ticks=123, boot_id="synthetic-boot"))
+    subject._heartbeat()
+    observed = subject._authority("observe_lease")
+    assert observed["devices"] == [0] and observed["ports"] == [30001, 31001]
+    subject.finish(cleanup_confirmed=True)
+    [status] = client.status(machine, lease_id=observed["lease_id"])["leases"]
+    assert status["state"] == "released"

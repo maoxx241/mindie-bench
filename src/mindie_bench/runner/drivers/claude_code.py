@@ -33,7 +33,7 @@ class ClaudeCodeDriver:
         native_tmp = profile.root / "tmp"
         native_tmp.mkdir(exist_ok=True)
         profile.env["CLAUDE_CODE_TMPDIR"] = str(native_tmp)
-        capture_hook = profile.fingerprint.get("group") in {"G3", "G4"}
+        capture_hook = profile.fingerprint.get("group") == "G3"
         settings = json.loads((profile.root / "settings.json").read_text(encoding="utf-8"))
         if capture_hook:
             is_win = os.name == "nt"

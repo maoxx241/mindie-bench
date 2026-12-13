@@ -1,183 +1,188 @@
-# [Role] Independent CPU behavior oracle for Ascend top-k & top-p logits filtering (Stream C - V2).
-# [Invariants] Only executed tensor assertions establish success; no NPU hardware required.
-# [Timeouts & Locks] Parent verifier bounds the isolated process; no locks or background jobs.
-# [Side-Effect Policy] Parses candidate AST and executes _apply_top_k_top_p_pytorch on CPU; emits JSON only.
+"""Compare the candidate's local and two-rank sampling against an independent global CPU reference."""
 
 from __future__ import annotations
 
 import ast
 import json
+import math
 import os
-import subprocess
+import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
 
 import torch
 
 ROOT = Path(os.environ.get("MINDIE_BENCH_WORKSPACE", ".")).resolve()
 TARGET_REL = "vllm_ascend/sample/sampler.py"
-ALLOWED_FILES = {TARGET_REL}
 
 
-def check_diff_scope() -> None:
-    if not (ROOT / ".git").exists():
-        return
-    proc = subprocess.run(
-        ["git", "diff", "--name-only"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return
-    changed = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
-    disallowed = changed - ALLOWED_FILES
-    if disallowed:
-        raise AssertionError(f"Modified files outside allowed scope {sorted(ALLOWED_FILES)}: {sorted(disallowed)}")
-
-
-def load_sampler_functions():
+def load_sampler_functions(group=None):
+    """Retain helper functions, constants and CPU imports without loading the device runtime."""
     path = ROOT / TARGET_REL
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    wanted_nodes = [
-        node for node in tree.body if isinstance(node, ast.FunctionDef)
-    ]
-
-    state = {"enable_reduce_sample": False}
-
-    class FakeTPGroup:
-        rank_in_group = 0
-
-        @staticmethod
-        def all_gather(t: torch.Tensor, dim: int = -1) -> torch.Tensor:
-            # This probe requests the entire local vocabulary (top_k=0).
-            # The remote rank has the same ordering but distinct global IDs.
-            remote = t - 0.5 if t.is_floating_point() else t + t.size(dim)
-            return torch.cat([t, remote], dim=dim)
-
-    ns: dict[str, Any] = {
+    ns = {
         "torch": torch,
-        "get_ascend_config": lambda: types.SimpleNamespace(enable_reduce_sample=state["enable_reduce_sample"]),
-        "get_tp_group": lambda: FakeTPGroup(),
+        "get_ascend_config": lambda: types.SimpleNamespace(enable_reduce_sample=group is not None),
+        "get_tp_group": lambda: group,
     }
-    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
-    mod_ast = ast.Module(body=[future, *wanted_nodes], type_ignores=[])
-    exec(compile(ast.fix_missing_locations(mod_ast), str(path), "exec"), ns)
-    if "_apply_top_k_top_p_pytorch" not in ns:
-        raise AssertionError("vllm_ascend/sample/sampler.py must define _apply_top_k_top_p_pytorch")
-    return ns["_apply_top_k_top_p_pytorch"], state
+    allowed = {"math", "torch", "functools", "typing", "collections", "operator", "itertools", "numpy"}
+    nodes = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)]
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            nodes.append(node)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in allowed:
+            nodes.append(node)
+        elif isinstance(node, ast.Import):
+            imports = [item for item in node.names if item.name.split(".")[0] in allowed]
+            if imports:
+                nodes.append(ast.Import(names=imports))
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            try:
+                value = ast.literal_eval(node.value)
+            except (ValueError, TypeError):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    ns[target.id] = value
+    module = ast.Module(body=nodes, type_ignores=[])
+    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), ns)
+    return ns["_apply_top_k_top_p_pytorch"]
 
 
-def verify_non_reduce_mode(apply_fn, state) -> None:
-    state["enable_reduce_sample"] = False
+def cases():
+    # TP shards are independent. Some requests have all leading tokens on rank one.
+    logits = torch.tensor([
+        [-0.7, 2.1, 0.5, -3.0, 4.2, 4.0, 2.5, 0.6, -2.0, 0.8],
+        [2.1, -1.0, 0.2, 1.8, 2.4, 5.0, 4.9, 4.8, 3.2, 3.3],
+        [6.0, -2.5, 1.2, 0.0, -1.0, 5.4, -0.8, 0.4, 1.1, 2.0],
+    ])
+    yield logits, None, None, None
+    yield logits, [-1, 0, 12], [1.0, 0.4, 0.99], 0
+    yield logits, None, [0.55, 0.85, 0.2], -1
+    yield logits, [5, 7, 10], None, None
+    yield logits, [1, 3, 2], [0.7, 0.67, 1.0], 3
+    yield logits, [2, 3, 4], [1.0, 0.75, 0.99], 10
+    # Top-k orders original scores. Underflow must not introduce ties within or across shards.
+    yield torch.tensor([
+        [120., 3., 2., 1.],
+        [0., -120., -120., -121.],
+        [2., 1., 3., 120.],
+    ]), [2, 2, 2], None, None
+    yield torch.tensor([
+        [4., 4., 3., 2., 1., 1., 0., -1., -2., -3.],
+        [1., 5., 3., 4., 0., 4., 3., 3., -3., -2.],
+        [5., 4., 4., 3., 2., 1., 1., 0., 0., 0.],
+    ]), [1, 4, 0], [1.0, 1.0, 0.7], 0
+    yield torch.tensor([
+        [10., 1., 0.5, 0., -1., -2.],
+        [4., 3.5, 1., 0.5, -1., -2.],
+        [0., 3., 2.7, 2.8, 2.9, 2.6],
+    ]), [0, 100, 3], [0.5, 0.95, 0.68], None
 
-    # Case 1: Mixed batch with k <= 0 (disabled), k >= vocab_size (disabled), and valid k=2;
-    # plus a peaked distribution where top-1 prob > p (0.99 > 0.6).
-    logits = torch.tensor(
-        [
-            [10.0, 1.0, 0.5, 0.0, -1.0, -2.0],  # top-1 prob ~ 0.9998 > p=0.5, k=-1 (disabled)
-            [3.0, 2.5, 2.0, 0.0, -1.0, -2.0],   # k=0 (disabled), p=1.0 (disabled)
-            [4.0, 3.5, 1.0, 0.5, -1.0, -2.0],   # k=100 (disabled > vocab_size=6), p=0.95
-            [5.0, 4.8, 4.6, 0.0, -1.0, -2.0],   # k=2, p=0.3 (top-1 after k=2 exceeds 0.3 -> keep top-1)
-        ],
-        dtype=torch.float32,
+
+def reference(logits, k, p):
+    """Sort scores, then stop at the first prefix carrying the requested mass."""
+    output = torch.full_like(logits, -torch.inf)
+    for row, values in enumerate(logits.tolist()):
+        scores = sorted(values, reverse=True)
+        if k and 0 < k[row] < len(scores):
+            threshold = scores[k[row] - 1]
+            scores = [score for score in scores if score >= threshold]
+        threshold = scores[-1]
+        if p and 0 < p[row] < 1:
+            weights = [math.exp(score - scores[0]) for score in scores]
+            required = p[row] * math.fsum(weights)
+            total = 0
+            for score, weight in zip(scores, weights):
+                total += weight
+                if total >= required:
+                    threshold = score
+                    break
+        keep = logits[row] >= threshold
+        output[row, keep] = logits[row, keep]
+    return output
+
+
+def inputs(logits, k, p):
+    return (
+        logits.clone(),
+        torch.tensor(k) if k is not None else None,
+        torch.tensor(p) if p is not None else None,
     )
-    k = torch.tensor([-1, 0, 100, 2], dtype=torch.int64)
-    p = torch.tensor([0.5, 1.0, 0.95, 0.3], dtype=torch.float32)
-
-    out = apply_fn(logits.clone(), k, p)
-    probs = out.softmax(dim=-1, dtype=torch.float32)
-    assert not torch.isnan(probs).any(), f"Softmax produced NaN after top_k/top_p filtering: {probs}"
-
-    # Row 0: top-1 token alone exceeds p=0.5; only token 0 should remain finite
-    finite_0 = torch.isfinite(out[0]).nonzero(as_tuple=False).squeeze(-1).tolist()
-    assert finite_0 == [0], f"Row 0 expected only top-1 token [0] kept, got {finite_0}"
-
-    # Row 1: k=0 (disabled) and p=1.0 (disabled); all 6 tokens must remain finite
-    finite_1 = torch.isfinite(out[1]).nonzero(as_tuple=False).squeeze(-1).tolist()
-    assert finite_1 == [0, 1, 2, 3, 4, 5], f"Row 1 expected all tokens kept, got {finite_1}"
-
-    # Row 2: cumulative probability is 0.9474 after two tokens and 0.9768 after three.
-    finite_2 = torch.isfinite(out[2]).nonzero(as_tuple=False).squeeze(-1).tolist()
-    assert finite_2 == [0, 1, 2], f"Row 2 expected three tokens, got {finite_2}"
-
-    # Row 3: k=2 first restricts to tokens {0, 1}, then p=0.3 keeps at least token 0
-    finite_3 = torch.isfinite(out[3]).nonzero(as_tuple=False).squeeze(-1).tolist()
-    assert finite_3 == [0], f"Row 3 expected top-1 token [0] kept under k=2, p=0.3, got {finite_3}"
-
-    # Unsorted rows separate the effects of k and p. Row 1 needs two tokens
-    # after restricting to three and re-normalizing, but four without k.
-    logits = torch.tensor([[1., 4., 2., 0., 3., 5.], [0., 3., 2.7, 2.8, 2.9, 2.6]])
-    out = apply_fn(logits.clone(), torch.tensor([2, 3]), torch.tensor([1., 0.68]))
-    expected = torch.full_like(logits, -torch.inf)
-    expected[0, [1, 5]] = logits[0, [1, 5]]
-    expected[1, [1, 4]] = logits[1, [1, 4]]
-    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
-def verify_reduce_sample_mode(apply_fn, state) -> None:
-    state["enable_reduce_sample"] = True
-    logits = torch.tensor(
-        [
-            [12.0, 1.0, 0.0, -1.0, -2.0, -3.0],
-            [4.0, 3.9, 3.8, 1.0, 0.0, -1.0],
-            [2.0, 9.0, -3.0, 5.0, 0.0, 1.0],
-        ],
-        dtype=torch.float32,
-    )
-    k = torch.tensor([0, 2, 2], dtype=torch.int64)
-    p = torch.tensor([0.4, 0.99, 0.99], dtype=torch.float32)
-
-    gathered_vals, gathered_idx = apply_fn(logits.clone(), k, p, top_k=0)
-    probs = gathered_vals.softmax(dim=-1, dtype=torch.float32)
-    assert not torch.isnan(probs).any(), f"Reduce sample softmax produced NaN: {probs}"
-    assert gathered_idx.shape == gathered_vals.shape and gathered_vals.size(0) == len(logits)
-    assert gathered_idx.dtype in (torch.int32, torch.int64)
-    global_logits = torch.cat([logits, logits - 0.5], dim=1)
-    for row, kept in enumerate(([0], [0, 1], [1, 7])):
-        # Check the token associated with each retained value, independent of TP ordering.
-        mask = torch.isfinite(gathered_vals[row])
-        indices = gathered_idx[row, mask].long()
-        assert sorted(indices.tolist()) == kept, f"Row {row} expected global tokens {kept}, got {indices}"
-        torch.testing.assert_close(gathered_vals[row, mask], global_logits[row, indices], rtol=0, atol=0)
+def verify_non_reduce_mode():
+    apply = load_sampler_functions()
+    for logits, k, p, _ in cases():
+        output = apply(*inputs(logits, k, p))
+        torch.testing.assert_close(output, reference(logits, k, p), rtol=0, atol=0,
+                                   msg=lambda reason: f"local scores for k={k}, p={p}: {reason}")
 
 
-def main() -> None:
+class TwoRanks:
+    """Synchronous CPU gather. Each rank contributes its own values or global IDs."""
+
+    def __init__(self):
+        self.barrier = threading.Barrier(2, timeout=5)
+        self.parts = [None, None]
+
+    def group(self, rank):
+        def all_gather(input_, dim=-1):
+            self.parts[rank] = input_.clone()
+            self.barrier.wait()
+            result = torch.cat(self.parts, dim=dim)
+            self.barrier.wait()
+            return result
+
+        return types.SimpleNamespace(rank_in_group=rank, world_size=2, all_gather=all_gather)
+
+
+def verify_reduce_sample_mode():
+    pair = TwoRanks()
+    functions = [load_sampler_functions(pair.group(rank)) for rank in range(2)]
+
+    def run(rank, shard, k, p, cap):
+        try:
+            return functions[rank](*inputs(shard, k, p), cap)
+        except Exception:
+            pair.barrier.abort()
+            raise
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        for logits, k, p, cap in cases():
+            expected = reference(logits, k, p)
+            outputs = [workers.submit(run, rank, shard, k, p, cap)
+                       for rank, shard in enumerate(logits.chunk(2, dim=1))]
+            for future in outputs:
+                values, ids = future.result()
+                assert values.ndim == 2 and values.shape == ids.shape and values.size(0) == len(logits)
+                assert ids.dtype in (torch.int32, torch.int64)
+                assert (torch.isfinite(values) | torch.isneginf(values)).all()
+                for row, scores in enumerate(expected):
+                    keep = torch.isfinite(values[row])
+                    tokens = ids[row, keep].long()
+                    assert sorted(tokens.tolist()) == torch.isfinite(scores).nonzero().flatten().tolist(), (
+                        f"row {row} has the wrong global token set for k={k}, p={p}, cap={cap}"
+                    )
+                    torch.testing.assert_close(values[row, keep], scores[tokens], rtol=0, atol=0)
+
+
+def main():
+    torch.set_num_threads(1)
     try:
-        check_diff_scope()
-        apply_fn, state = load_sampler_functions()
-        verify_non_reduce_mode(apply_fn, state)
-        verify_reduce_sample_mode(apply_fn, state)
-    except Exception as exc:  # noqa: BLE001
-        print(
-            json.dumps(
-                {
-                    "reward": 0.0,
-                    "correctness_verified": False,
-                    "error_type": type(exc).__name__,
-                    "failure_reason": str(exc),
-                    "validation_scope": "cpu_behavior",
-                    "performance_status": "unmeasured",
-                }
-            )
-        )
+        verify_non_reduce_mode()
+        verify_reduce_sample_mode()
+    except Exception as exc:
+        print(json.dumps({"reward": 0.0, "correctness_verified": False, "error_type": type(exc).__name__,
+                          "failure_reason": str(exc), "validation_scope": "cpu_behavior",
+                          "performance_status": "unmeasured"}))
         raise SystemExit(1)
 
-    print(
-        json.dumps(
-            {
-                "reward": 1.0,
-                "correctness_verified": True,
-                "validation_scope": "cpu_behavior",
-                "performance_status": "unmeasured",
-                "native_kernel_bound": None,
-                "measured_npu_speedup": None,
-                "speedup_ratio": None,
-            }
-        )
-    )
+    print(json.dumps({"reward": 1.0, "correctness_verified": True, "validation_scope": "cpu_behavior",
+                      "performance_status": "unmeasured", "native_kernel_bound": None,
+                      "measured_npu_speedup": None, "speedup_ratio": None}))
 
 
 if __name__ == "__main__":

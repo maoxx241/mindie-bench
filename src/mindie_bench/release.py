@@ -329,7 +329,9 @@ def collect_release(*, manifest, inputs, output):
             continue
         if report["source"]["revision"] != target.revision or report["version"] != target.version:
             blockers.append(f"stale_source_or_version:{name}")
-        if report["schema_version"] == "mindie-release-benchmark/2" and not target.runner_revision:
+        if host not in target.platforms:
+            blockers.append(f"unexpected_platform:{name}:{host}")
+        if not target.runner_revision:
             blockers.append(f"missing_runner_selection:{name}")
         if target.runner_revision:
             before, after = report["tool"].get("source"), report["tool"].get("source_after")

@@ -214,9 +214,8 @@ def test_runner_without_git_provenance_cannot_publish(tmp_path, workspace):
     assert not report["release_gate"]
 
 
-def test_collection_requires_selected_runner_but_preserves_legacy_reports(tmp_path, workspace):
+def test_collection_requires_selected_runner_and_current_report(tmp_path, workspace):
     report = run(tmp_path, workspace)
-    expected_runner = report["tool"]["source"]["revision"]
     missing_manifest = manifest(tmp_path, report)
     missing_value = json.loads(missing_manifest.read_text())
     del missing_value["repositories"][0]["runner_revision"]
@@ -235,17 +234,9 @@ def test_collection_requires_selected_runner_but_preserves_legacy_reports(tmp_pa
     report["schema_version"] = "mindie-release-benchmark/1"
     del report["tool"]["source"], report["tool"]["source_after"]
     (tmp_path / "output/benchmark-results.json").write_text(json.dumps(report))
-    legacy = collect_release(
-        manifest=manifest(tmp_path, report), inputs=[tmp_path / "output"],
-        output=tmp_path / "legacy",
-    )
-    assert legacy["release_gate"]
-    pinned = collect_release(
-        manifest=manifest(tmp_path, report, runner_revision=expected_runner),
-        inputs=[tmp_path / "output"], output=tmp_path / "legacy-pinned",
-    )
-    assert not pinned["release_gate"]
-    assert pinned["blocking_reasons"] == ["stale_or_missing_runner_source:mindie-agent/example"]
+    with pytest.raises(ValueError, match="schema_version"):
+        collect_release(manifest=manifest(tmp_path, report), inputs=[tmp_path / "output"],
+                        output=tmp_path / "unbound")
 
 
 def test_collection_blocks_stale_revision_and_missing_platform_and_case(tmp_path, workspace):

@@ -1,0 +1,43 @@
+schema_version = "1.0"
+
+[task]
+instance_id = "incident-82"
+domain_category = "runtime_correctness"
+difficulty = "hard"
+evidence = "verified"
+role = "eval"
+
+[task.source]
+repository = "vllm-project/vllm-ascend"
+issue = "https://github.com/vllm-project/vllm-ascend/pull/21362"
+fix_commit = "da205aa801ca916cce358835355b08a0cac828a8"
+vllm_protocol_commit = "5df63a7203cdb9328d824a27b682e77c7b9928be"
+groups = ["G0", "G1", "G2"]
+fixture = "Whole parent checkout with reconstructed long-context observations. The draft constructor uses the two-argument vLLM v0.32.0 boundary."
+validation_scope = "CPU model configuration, draft capacity when each decoder consumes the configuration, rotary invariance and ModelSlim remapping. No graph, weight or accelerator execution."
+
+[mindie_knowledge]
+corpus_id = "ascend"
+knowledge_gradient = "compositional"
+same_origin_task_hashes = []
+analogical_task_hashes = []
+target_files = ["vllm_ascend/models/qwen4_exp/mtp.py"]
+
+[budget]
+max_turns = 180
+max_npu_runs = 1
+timeout_sec = 2700
+verifier_timeout_sec = 150
+
+[edit_scope]
+prefixes = ["vllm_ascend/"]
+
+[environment.l2]
+repo_path = "../../../repositories/vllm-ascend"
+base_commit = "d201b447391d10277bcf8427acd88d3019cb5b4e"
+
+[[oracle.probes]]
+name = "draft-runtime-boundary"
+command = ["bash", "{oracle}/verifier/test.sh", "--control"]
+expected_returncode = 0
+stdout_sha256 = "f1302e84fb3b96bd36d19a59398794aacaa647bd8158edf82320ecc0da6df8f2"

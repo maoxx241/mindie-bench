@@ -1,0 +1,37 @@
+schema_version = "1.0"
+
+[task]
+instance_id = "a3-gdn-packed-speculative-window"
+domain_category = "native_recurrent_state_correctness"
+difficulty = "hard"
+evidence = "synthetic"
+role = "eval"
+cluster = "a3-gdn-packed-state"
+
+[task.source]
+task_type = "native_recurrent_state_correctness"
+fixture = "Independent scheduler reproducer derived from vllm-project/vllm-ascend #19378 and #16292. Not an upstream checkout."
+validation_scope = "A3 ACLGraph replay of GDN tensor recurrence with native batched matmuls, packed offsets, accepted states, token outputs, whole-cache integrity. No full-model or throughput claim."
+runtime_requirements = "One leased A3 Die with npu-smi, PyTorch and torch-npu supporting ACLGraph and batched matrix multiplication."
+
+[mindie_knowledge]
+knowledge_gradient = "compositional"
+target_files = ["window.py"]
+
+[budget]
+max_turns = 40
+max_npu_runs = 8
+timeout_sec = 2100
+verifier_timeout_sec = 120
+
+[environment.l3]
+repo_path = "../source"
+base_commit = "e4cb179813519dd49967cf939ad20bca1f11a9fc"
+npu_model = "Ascend910"
+npu_count = 1
+
+[[oracle.probes]]
+name = "packed-state-negative-controls"
+command = ["python3", "-I", "-B", "{oracle}/verifier/judge.py", "--self-test"]
+expected_returncode = 0
+stdout_sha256 = "946134a8dc0cb5a460ea7065cb6bcccea987eded3898b444315cb6602c4ff279"

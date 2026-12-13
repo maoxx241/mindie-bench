@@ -1,0 +1,8 @@
+{
+  "schema": "mindie-corpus/3",
+  "corpus_version": "0.0.0-test",
+  "unit_schema": "mindie-graded-unit/1",
+  "nodes_dir": "nodes",
+  "vocab_dir": "vocab",
+  "evidence_dir": "evidence"
+}

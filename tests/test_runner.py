@@ -39,9 +39,8 @@ def trial(case, **kwargs):
     ],
 )
 def test_end_to_end_four_state_runner(case, mode, status):
-    if mode in {"sleep", "working_sleep", "repair_then_sleep"}:
-        toml = case["task"] / "task.toml"
-        toml.write_text(toml.read_text().replace("timeout_sec = 3", "timeout_sec = 1"))
+    # Keep the fixture's normal startup and verifier budgets. The worker sleeps
+    # for 30 seconds after its first event, well beyond the three-second trial.
     (case["task"] / "instruction.md").write_text(f"mode={mode}\n")
     result = trial(case)
     assert result.terminal_status.value == status, result.model_dump_json(indent=2)

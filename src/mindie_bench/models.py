@@ -29,7 +29,6 @@ class Group(StrEnum):
     G1 = "G1"
     G2 = "G2"
     G3 = "G3"
-    G4 = "G4"
 
 
 class TerminalStatus(StrEnum):
@@ -202,18 +201,51 @@ class PerformanceContract(StrictModel):
         return self
 
 
+class EditScope(StrictModel):
+    """Public, repository-relative restrictions on the L2 candidate patch."""
+
+    files: tuple[str, ...] = ()
+    prefixes: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def valid_paths(self):
+        if not self.files and not self.prefixes:
+            raise ValueError("edit_scope requires at least one file or directory")
+        seen: set[str] = set()
+        for paths, directory in ((self.files, False), (self.prefixes, True)):
+            for value in paths:
+                path = value.removesuffix("/")
+                if (
+                    value.endswith("/") != directory
+                    or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", path)
+                    or {".", "..", ".git"}.intersection(path.casefold().split("/"))
+                    or path in seen
+                ):
+                    raise ValueError(f"invalid or duplicate edit_scope path: {value!r}")
+                seen.add(path)
+        return self
+
+    def rejected(self, changed: list[str]) -> list[str]:
+        return [
+            path for path in changed if path not in self.files and not path.startswith(self.prefixes)
+        ]
+
+
 class TaskSpec(StrictModel):
     schema_version: Literal["1.0"]
     task: TaskInfo
     mindie_knowledge: KnowledgeSpec
     budget: Budget = Field(default_factory=Budget)
     environment: dict[Literal["l1", "l2", "l3"], SourceEnvironment]
+    edit_scope: EditScope | None = None
     oracle: OracleContract = Field(default_factory=OracleContract)
     performance: PerformanceContract | None = None
     inference: InferenceContract | None = None
 
     @model_validator(mode="after")
-    def performance_admission(self):
+    def task_admission(self):
+        if self.edit_scope is not None and set(self.environment) != {"l2"}:
+            raise ValueError("edit_scope requires an L2-only task")
         labels = [self.task.domain_category, str(self.task.source.get("task_type", ""))]
         if any("performance" in label.casefold() for label in labels) and self.performance is None:
             raise ValueError("performance task requires an explicit performance contract")
@@ -258,7 +290,7 @@ class MCPServer(StrictModel):
     command: str
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
-    component: Literal["remote-dev", "knowledge", "npu-top", "coordinator", "native-tools"]
+    component: Literal["remote-dev", "knowledge"]
     required_tools: list[str] = Field(default_factory=list)
 
 
@@ -270,30 +302,10 @@ class RemotePreStartError(RuntimeError):
     """The remote worker refused a command before creating a process."""
 
 
-class NativeDSHPlugin(StrictModel):
-    package_path: str
-    runtime_python: str
-    redactor_executable: str
-    domain: str = "vllm-ascend"
-    domain_corpora: dict[str, str] = Field(default_factory=dict)
-    contribution_enabled: Literal[False] = False
-
-
-class NativeCodexPlugin(NativeDSHPlugin):
-    """Selected native Codex package and independently installed runtime."""
-
-
 class GroupConfig(StrictModel):
     mcp_servers: dict[str, MCPServer] = Field(default_factory=dict)
     skills_path: str | None = None
-    capture_command: list[str] = Field(default_factory=list)
-    capture_model: str | None = None
-    capture_max_model_calls: int = Field(default=1, gt=0)
-    capture_protocol: Literal["material-package", "graded-c6"] = "material-package"
     capture_timeout_sec: float = Field(default=1200, gt=0)
-    dsh_summary_plugin: str | None = None
-    native_dsh_plugin: NativeDSHPlugin | None = None
-    native_codex_plugin: NativeCodexPlugin | None = None
     knowledge_mode: Literal["advisory", "explicit", "oracle"] = "advisory"
     oracle_context_files: list[str] = Field(default_factory=list)
 
@@ -303,8 +315,8 @@ class GroupConfig(StrictModel):
         if len(values) != len(set(values)):
             raise ValueError("oracle context paths must be unique")
         for value in values:
-            if not safe_relative(value).startswith("tasks/") or not value.endswith(".md"):
-                raise ValueError("oracle context must select task Markdown in the filtered corpus")
+            if not safe_relative(value).startswith("nodes/") or not value.endswith(".md"):
+                raise ValueError("oracle context must select unit Markdown in the filtered corpus")
         return values
 
     @model_validator(mode="after")
@@ -350,6 +362,24 @@ class HarnessConfig(StrictModel):
         return self
 
 
+class UnifiedRuntime(StrictModel):
+    """Pinned SDK used by the controller, never exposed to the foreground agent."""
+
+    python: str
+    agent_root: str
+    revision: str = Field(pattern=r"^[0-9a-f]{40}$")
+    master_port: int = Field(strict=True, ge=30000, le=45999)
+    hccl_port: int = Field(strict=True, ge=30000, le=45999)
+    heartbeat_interval_seconds: int = Field(10, ge=1, le=30)
+    heartbeat_ttl_seconds: int = Field(180, ge=120, le=3600)
+
+    @model_validator(mode="after")
+    def reserved_ports(self):
+        if self.master_port == self.hccl_port:
+            raise ValueError("master and HCCL service ports must be distinct")
+        return self
+
+
 class RemoteConfig(StrictModel):
     host: str = Field(pattern=r"^[A-Za-z0-9_.@-]+$")
     container: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")
@@ -359,7 +389,7 @@ class RemoteConfig(StrictModel):
     memory_limit_mb: int = Field(default=500, ge=0)
     probe_command: list[str] = Field(min_length=1)
     runtime_read_paths: list[str] = Field(default_factory=list)
-    component_runtime: dict[str, Any] | None = None
+    component_runtime: UnifiedRuntime | None = None
 
     @field_validator("devices")
     @classmethod
@@ -375,6 +405,7 @@ class ExperimentConfig(StrictModel):
     groups: dict[Group, GroupConfig] = Field(default_factory=dict)
     corpora: dict[str, CorpusConfig] = Field(default_factory=dict)
     component_revisions: dict[str, str] = Field(default_factory=dict)
+    agent_root: str | None = None
     runtime_read_paths: list[str] = Field(default_factory=list)
     knowledge_runtime_read_paths: list[str] = Field(default_factory=list)
     backend: Literal["native", "fixture"] = "native"

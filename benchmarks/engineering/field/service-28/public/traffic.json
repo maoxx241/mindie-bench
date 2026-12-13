@@ -1,0 +1,59 @@
+[
+  {
+    "id": "gen-041",
+    "input": {
+      "layout":"BSND","backend":"torch.ops.npu","heads":16,"kv_heads":4,
+      "pool":null,"requests":[{"q":3,"kv":3,"blocks":[]}]
+    },
+    "bases":[1],
+    "capture":{"result":[[1,1.5,2]],"nan":false}
+  },
+  {
+    "id": "gen-044",
+    "input": {
+      "layout":"BSND","backend":"torch.ops.npu","heads":16,"kv_heads":4,
+      "pool":null,"requests":[{"q":2,"kv":5,"blocks":[]},{"q":3,"kv":5,"blocks":[]}]
+    },
+    "bases":[10,50],
+    "capture":{"result":[[10,10.5],[50,50.5,51]],"nan":false}
+  },
+  {
+    "id": "gen-052",
+    "input": {
+      "layout":"TND","backend":"npugraph_ex","heads":32,"kv_heads":8,
+      "pool":null,"requests":[{"q":2,"kv":2,"blocks":[]},{"q":2,"kv":5,"blocks":[]}]
+    },
+    "bases":[1,20],
+    "capture":{"result":[[1,1.5],[20,20.5]],"tensor_shapes":{"Q":[4,32,128],"K":[7,8,128]},"nan":false}
+  },
+  {
+    "id": "gen-058",
+    "input": {
+      "layout":"TND","backend":"npugraph_ex","heads":32,"kv_heads":8,
+      "pool":{"block_size":16,"columns":3,"num_blocks":12},
+      "requests":[{"q":2,"kv":19,"blocks":[6,2]},{"q":1,"kv":4,"blocks":[8,-1]}]
+    },
+    "bases":[4,30],
+    "capture":{"result":null,"stage":"page table preflight","status":"index outside allocation"}
+  },
+  {
+    "id": "gen-061",
+    "input": {
+      "layout":"TND","backend":"torchair","heads":16,"kv_heads":4,
+      "pool":{"block_size":16,"columns":2,"num_blocks":9},
+      "requests":[{"q":1,"kv":27,"blocks":[5,6]},{"q":1,"kv":18,"blocks":[7,1]}]
+    },
+    "bases":[3,10],
+    "capture":{"result":null,"stage":"graph reuse","status":"constant input changed","previous_step":60}
+  },
+  {
+    "id": "gen-062",
+    "input": {
+      "layout":"BSND","backend":"ge_graph","heads":16,"kv_heads":4,
+      "pool":{"block_size":32,"columns":2,"num_blocks":9},
+      "requests":[{"q":2,"kv":33,"blocks":[6]}]
+    },
+    "bases":[10],
+    "capture":{"result":null,"stage":"page table preflight","status":"index outside allocation"}
+  }
+]

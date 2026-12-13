@@ -17,6 +17,7 @@ import json
 import os
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(os.environ.get("MINDIE_BENCH_WORKSPACE", "."))
 MODEL = "vllm_ascend/models/deepseek_v4/model.py"
@@ -67,6 +68,14 @@ def candidate_namespace(values):
     return module.__dict__
 
 
+def literal_constant(node):
+    """Retain immutable method tables without executing top-level initialization."""
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "frozenset" and not node.keywords and len(node.args) <= 1):
+        return frozenset(ast.literal_eval(node.args[0])) if node.args else frozenset()
+    return ast.literal_eval(node)
+
+
 def load_support(tree, namespace, filename):
     """Load candidate helpers, including classes, without module imports/initialization.
 
@@ -100,7 +109,7 @@ def load_support(tree, namespace, filename):
                 pending.append(node)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             try:
-                value = ast.literal_eval(node.value)
+                value = literal_constant(node.value)
             except (ValueError, TypeError):
                 continue
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -128,7 +137,7 @@ def load_class(tree, name, namespace, filename):
     for item in find_class(tree, name).body:
         if isinstance(item, (ast.Assign, ast.AnnAssign)) and item.value is not None:
             try:
-                value = ast.literal_eval(item.value)
+                value = literal_constant(item.value)
             except (ValueError, TypeError):
                 continue
             targets = item.targets if isinstance(item, ast.Assign) else [item.target]
@@ -149,52 +158,68 @@ def load_class(tree, name, namespace, filename):
     return cls
 
 
-def keys(node, context, support=None, expanded=frozenset()):
-    """Track self-state through ordinary top-level helper calls for constructor slicing."""
+def keys(node, context, helpers, expanded=frozenset()):
+    """Trace ordinary helper calls and in-place construction of persistent groups."""
     found = set()
     for sub in ast.walk(node):
         if isinstance(sub, ast.Name) and isinstance(sub.ctx, context):
             found.add(("name", sub.id))
-        elif (
-            isinstance(sub, ast.Attribute) and isinstance(sub.ctx, context)
-            and isinstance(sub.value, ast.Name) and sub.value.id == "self"
-        ):
+        if (isinstance(sub, ast.Attribute) and isinstance(sub.ctx, context)
+                and isinstance(sub.value, ast.Name) and sub.value.id == "self"):
             found.add(("self", sub.attr))
-        elif isinstance(sub, ast.Call) and support is not None:
-            callee = ast.unparse(sub.func)
-            if callee in expanded:
-                continue
-            definitions = {}
-            for item in support.body:
-                if isinstance(item, ast.FunctionDef):
-                    definitions[item.name] = item
-                elif isinstance(item, ast.ClassDef):
-                    for method in item.body:
-                        if isinstance(method, ast.FunctionDef):
-                            definitions[f"{item.name}.{method.name}"] = method
-            helper = definitions.get(callee)
-            if helper is None:
-                continue
-            bindings = dict(zip((a.arg for a in helper.args.posonlyargs + helper.args.args), sub.args))
-            bindings.update((kw.arg, kw.value) for kw in sub.keywords if kw.arg)
-            class BindArguments(ast.NodeTransformer):
-                def visit_Name(self, name):
-                    return copy.deepcopy(bindings.get(name.id, name))
-            body = BindArguments().visit(ast.Module(body=copy.deepcopy(helper.body), type_ignores=[]))
-            found |= keys(body, context, support, expanded | {callee})
+        if context is ast.Store:
+            target = None
+            if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Store):
+                target = sub.value
+            if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr in {"append", "extend", "insert"}):
+                target = sub.func.value
+            if isinstance(target, ast.Name):
+                found.add(("name", target.id))
+            elif (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+                  and target.value.id == "self"):
+                found.add(("self", target.attr))
+        if not isinstance(sub, ast.Call):
+            continue
+        callee = ast.unparse(sub.func)
+        if callee in expanded or callee not in helpers:
+            continue
+        helper = helpers[callee]
+        parameters = helper.args.posonlyargs + helper.args.args
+        if callee.startswith("self.") and parameters and parameters[0].arg in ("self", "cls"):
+            parameters = parameters[1:]
+        bindings = dict(zip((a.arg for a in parameters), sub.args))
+        bindings.update((kw.arg, kw.value) for kw in sub.keywords if kw.arg)
+
+        class BindArguments(ast.NodeTransformer):
+            def visit_Name(self, name):
+                return copy.deepcopy(bindings.get(name.id, name))
+
+        body = BindArguments().visit(ast.Module(body=copy.deepcopy(helper.body), type_ignores=[]))
+        found |= keys(body, context, helpers, expanded | {callee})
     return found
 
 
 def init_slice(init, targets, provided, support):
     """Backward slice of __init__ statements that produce the target attributes."""
-    hits = [index for index, stmt in enumerate(init.body) if keys(stmt, ast.Store, support) & targets]
+    helpers = {}
+    for node in support.body:
+        if isinstance(node, ast.FunctionDef):
+            helpers[node.name] = node
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef):
+                    helpers[f"{node.name}.{item.name}"] = item
+                    if init in node.body:
+                        helpers[f"self.{item.name}"] = item
+    hits = [index for index, stmt in enumerate(init.body) if keys(stmt, ast.Store, helpers) & targets]
     if not hits:
         raise AssertionError(f"__init__ never assigns {sorted(attr for _, attr in targets)}")
     needed, picked = set(targets), []
     for stmt in reversed(init.body[: hits[-1] + 1]):
-        if keys(stmt, ast.Store, support) & needed:
+        if keys(stmt, ast.Store, helpers) & needed:
             picked.append(stmt)
-            needed |= keys(stmt, ast.Load, support) - provided
+            needed |= keys(stmt, ast.Load, helpers) - provided
     function = copy.deepcopy(init)
     function.name, function.decorator_list, function.returns = "_init_slice", [], None
     function.body = picked[::-1]
@@ -209,8 +234,50 @@ class Speculative:
     def use_eagle(self):
         return self._eagle
 
+    def use_dspark(self):
+        # The pinned V2 speculator checks the dedicated predicate before EAGLE.
+        return self.method == "dspark"
+
+    def use_dflash(self):
+        return self.method == "dflash"
+
     def uses_draft_model(self):
         return self._draft_model
+
+
+def check_target_residual(model, wrapper_cls, group, tokens, hc_mult, hidden, dtype):
+    """Drive the candidate forward and draft getter with a deterministic final decoder layer."""
+    import torch
+
+    class Decoder:
+        layer_idx = 0
+
+        def __call__(self, *args, **kwargs):
+            return self.result.clone(), None
+
+    wrapper = wrapper_cls.__new__(wrapper_cls)
+    wrapper.model = model
+    layer = Decoder()
+    model.start_layer, model.end_layer, model.layers = 0, 1, [layer]
+    model.aux_hidden_state_layers = ()
+    model.embed_tokens = lambda ids: torch.zeros(len(ids), hidden, dtype=dtype)
+    model.hc_mult = hc_mult
+    model.norm_eps = model.hc_eps = 1e-6
+    model.hc_head_fn = torch.zeros(hc_mult, hc_mult * hidden)
+    model.hc_head_scale, model.hc_head_base = torch.ones(1), torch.zeros(hc_mult)
+    model.norm = torch.nn.Identity()
+    context = types.SimpleNamespace(_EXTRA_CTX=types.SimpleNamespace(flash_comm_v1_enabled=False))
+    with patch.dict("sys.modules", {"vllm_ascend.ascend_forward_context": context}):
+        for step, count in enumerate((tokens, tokens // 2, tokens)):
+            # Distinct exactly representable values on each pass expose stale buffers and missing rows.
+            values = (torch.arange(count * hc_mult * hidden) % 61 + 64 * step).to(dtype)
+            layer.result = values.reshape(count, hc_mult, hidden)
+            incoming = None if group.is_first_rank else {"hidden_states": torch.zeros_like(layer.result)}
+            model.forward(torch.arange(count), torch.arange(count), incoming)
+            actual = wrapper.get_mtp_target_hidden_states()
+            if (not isinstance(actual, torch.Tensor) or actual.dtype != dtype
+                    or not torch.equal(actual[:count], values.reshape(count, -1))):
+                raise AssertionError(f"target residual mismatch at step {step} for {count} tokens")
 
 
 def check_mtp_hidden_buffer(trees):
@@ -225,25 +292,32 @@ def check_mtp_hidden_buffer(trees):
     assert init is not None, "DeepseekV4Model has no __init__"
     namespace = candidate_namespace({"torch": torch, "nn": torch.nn})
     model_cls = load_class(tree, "DeepseekV4Model", namespace, MODEL)
+    wrapper_cls = load_class(tree, "AscendDeepseekV4ForCausalLM", namespace, MODEL)
     provided = {("name", "self"), ("name", "vllm_config"), ("name", "prefix"), ("self", "device")}
     build_buffer = define_function(
         init_slice(init, {("self", "_mtp_hidden_buffer")}, provided, tree), namespace, MODEL
     )
     assert build_buffer is not None, "_mtp_hidden_buffer statements reference unavailable names"
-    tokens, hc_mult, hidden = 5, 2, 8
     cases = [
         ("PP last rank + DSpark (use_eagle)", True, Speculative("dspark", True, False), True),
         ("PP last rank + draft model", True, Speculative("draft_model", False, True), True),
         ("PP last rank + MTP", True, Speculative("mtp", True, False), True),
+        ("PP last rank + EAGLE3", True, Speculative("eagle3", True, False), True),
+        ("PP last rank + EAGLE", True, Speculative("eagle", True, False), True),
+        ("non-last PP rank + MTP", False, Speculative("mtp", True, False), False),
+        ("non-last PP rank + draft model", False, Speculative("draft_model", False, True), False),
         ("non-last PP rank + DSpark", False, Speculative("dspark", True, False), False),
         ("PP last rank without speculative decoding", True, None, False),
         ("PP last rank + ngram (no target hidden states)", True, Speculative("ngram", False, False), False),
     ]
     failures = []
-    for label, last_rank, speculative, allocated in cases:
+    for i, (label, last_rank, speculative, allocated) in enumerate(cases):
+        dtype = torch.bfloat16 if i % 2 else torch.float32
+        tokens, hc_mult, hidden = 5 + i, 2 if i % 2 else 4, 8
+        stages = 1 if i == 3 else 3
         group = types.SimpleNamespace(
-            is_last_rank=last_rank, is_first_rank=not last_rank,
-            world_size=2, rank_in_group=1 if last_rank else 0,
+            is_last_rank=last_rank, is_first_rank=stages == 1 or (not last_rank and i % 2 == 0),
+            world_size=stages, rank_in_group=stages - 1 if last_rank else i % 2,
         )
         namespace["get_pp_group"] = lambda group=group: group
         config = types.SimpleNamespace(
@@ -252,7 +326,7 @@ def check_mtp_hidden_buffer(trees):
                     hc_mult=hc_mult, hidden_size=hidden, vocab_size=32,
                     rms_norm_eps=1e-6, hc_eps=1e-6, num_hidden_layers=1,
                 ),
-                dtype=torch.float32,
+                dtype=dtype,
             ),
             scheduler_config=types.SimpleNamespace(max_num_batched_tokens=tokens),
             speculative_config=speculative,
@@ -265,9 +339,11 @@ def check_mtp_hidden_buffer(trees):
         if allocated:
             ok = (
                 isinstance(buffer, torch.Tensor)
-                and tuple(buffer.shape) == (tokens, hc_mult * hidden)
-                and buffer.dtype == torch.float32
+                and buffer.ndim == 2 and buffer.shape[0] >= tokens
+                and buffer.shape[1] == hc_mult * hidden and buffer.dtype == dtype
             )
+            if ok:
+                check_target_residual(model, wrapper_cls, group, tokens, hc_mult, hidden, dtype)
         else:
             ok = buffer is None
         if not ok:
@@ -293,15 +369,22 @@ def expected_swa_indices(block_table, seq_lens, query_lens, window, block_size, 
     return torch.tensor(rows, dtype=torch.int32).unsqueeze(1)
 
 
-class Unreachable:
-    def __init__(self, name):
-        self.name = name
+class DecodeDeviceOperator:
+    """Non-A5 decode helpers in the pinned device_op.py pass the builder tensors through."""
 
-    def __getattr__(self, attribute):
-        raise AssertionError(f"unexpected {self.name}.{attribute} in the cached DSpark decode path")
+    @staticmethod
+    def get_dsa_decode_cu_seqlens_ori_kv(
+        decode_ratio_to_sas_metadata, cache_key, seq_lens, num_decodes, zero_i32, fallback_cu_seqlens
+    ):
+        return fallback_cu_seqlens
 
-    def __call__(self, *args, **kwargs):
-        raise AssertionError(f"unexpected call to {self.name} in the cached DSpark decode path")
+    @staticmethod
+    def get_dsa_decode_cu_seqlens_cmp_kv(cmp_kv_tensor):
+        return cmp_kv_tensor
+
+
+def unexpected_compression(*args, **kwargs):
+    raise AssertionError("unexpected compression in the DSpark SWA decode path")
 
 
 def check_dspark_swa_indices(trees):
@@ -314,47 +397,81 @@ def check_dspark_swa_indices(trees):
             namespace[node.name] = function
     namespace.update(
         AscendDSAReqMetadata=types.SimpleNamespace,
-        DeviceOperator=Unreachable("DeviceOperator"),
-        get_full_cos_and_sin_dsa=Unreachable("get_full_cos_and_sin_dsa"),
+        DeviceOperator=DecodeDeviceOperator,
+        get_full_cos_and_sin_dsa=unexpected_compression,
     )
     builder_cls = load_class(tree, "AscendDSAMetadataBuilder", namespace, DSA)
-    window, draft_tokens, storage_block_size = 6, 3, 4
-    table = [[7, 3, 9, 1, 0, 0, 0, 0], [2, 8, 5, 6, 4, 0, 0, 0]]
-    seq_lens, query_lens = [9, 14], [draft_tokens, draft_tokens]
-    builder = builder_cls.__new__(builder_cls)
-    model_config = types.SimpleNamespace(hf_config=types.SimpleNamespace(sliding_window=window))
-    speculative = types.SimpleNamespace(num_speculative_tokens=draft_tokens)
-    # The builder owns only logical and storage block sizes; DSpark slots live in storage blocks.
-    builder.__dict__.update(
-        common_ratio_to_sas_metadata={"c1": "cached"},
-        num_actual_tokens=6, num_prefills=0, num_decodes=2, num_decode_tokens=6, compressor_ratio=1,
-        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
-        block_table=torch.tensor(table, dtype=torch.int32),
-        start_pos_prefill=torch.zeros(4, dtype=torch.int32),
-        slot_mapping=torch.arange(16, dtype=torch.int32),
-        model_config=model_config, speculative_config=speculative,
-        vllm_config=types.SimpleNamespace(model_config=model_config, speculative_config=speculative),
-        storage_block_size=storage_block_size, logical_block_size=16,
-        _build_sas_metadata=lambda *args, **kwargs: "sas",
-        _build_qli_metadata=lambda *args, **kwargs: "qli",
-    )
-    query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
-    common = types.SimpleNamespace(
-        num_reqs=2, query_start_loc=query_start_loc, query_start_loc_cpu=query_start_loc.clone(),
-        causal=False,
-    )
-    metadata = builder.build_req_metadata(
-        common, torch.tensor(seq_lens, dtype=torch.int32), None, torch.zeros(6, 1), torch.zeros(6, 1),
-    )
-    width = ((window + draft_tokens + 127) // 128) * 128
-    expected = expected_swa_indices(table, seq_lens, query_lens, window, storage_block_size, width)
-    indices = getattr(metadata, "dspark_swa_indices", None)
-    if not isinstance(indices, torch.Tensor) or indices.shape != expected.shape:
-        got = tuple(indices.shape) if isinstance(indices, torch.Tensor) else repr(indices)
-        return [f"dspark_swa_indices shape {got} != {tuple(expected.shape)}"]
-    if not torch.equal(indices.to(torch.int32), expected):
-        return ["dspark_swa_indices do not address the storage-block KV slots"]
-    return []
+    init = next(item for item in find_class(tree, "AscendDSAMetadataBuilder").body
+                if isinstance(item, ast.FunctionDef) and item.name == "__init__")
+    failures = []
+    # Preserve the cache writes of the device builders without running the hardware kernels.
+    def sas_metadata(metadata_cache, layer_name, *args, **kwargs):
+        return metadata_cache.setdefault(layer_name, torch.empty(0, dtype=torch.int32))
+
+    def qli_metadata(metadata_cache, *args, **kwargs):
+        return metadata_cache.setdefault("qli", torch.empty(0, dtype=torch.int32))
+
+    for window, draft, storage, first, changed in [
+        (6, 3, 4, ([9, 14], [3, 3]), ([11, 16], [2, 1])),
+        (9, 4, 8, ([4, 18, 12], [1, 4, 2]), ([9, 22, 15], [4, 2, 3])),
+        (126, 4, 16, ([131, 9], [4, 1]), ([143, 15], [1, 4])),
+    ]:
+        config = types.SimpleNamespace(hf_config=types.SimpleNamespace(sliding_window=window))
+        speculative = types.SimpleNamespace(num_speculative_tokens=draft)
+        vllm_config = types.SimpleNamespace(model_config=config, speculative_config=speculative)
+        spec = types.SimpleNamespace(storage_block_size=storage, block_size=4 * storage)
+        builder = builder_cls.__new__(builder_cls)
+        builder.__dict__.update(
+            common_ratio_to_sas_metadata={}, num_prefills=0, compressor_ratio=1,
+            _zero_i32=torch.zeros(1, dtype=torch.int32),
+            cu_seqlens_ori_kv=torch.tensor([]), cu_seqlens_cmp_kv=torch.tensor([]),
+            model_config=config, speculative_config=speculative, vllm_config=vllm_config,
+            storage_block_size=storage, logical_block_size=spec.block_size, kv_cache_spec=spec,
+            _build_sas_metadata=sas_metadata, _build_qli_metadata=qli_metadata,
+        )
+        # Begin cold, then independently change the page table and the request lengths.
+        # Both SAS cache reuse and explicit invalidation must produce fresh SWA indices.
+        common = types.SimpleNamespace(causal=False)
+        for step, (lengths, queries) in enumerate((first, first, changed)):
+            n, count = len(lengths), sum(queries)
+            table = [[(17 * j + i + 9 * min(step, 1)) % 23 for j in range(12)] for i in range(n)]
+            starts = torch.tensor([sum(queries[:i]) for i in range(n + 1)], dtype=torch.int32)
+            builder.block_table = torch.tensor(table, dtype=torch.int32)
+            builder.seq_lens = torch.tensor(lengths, dtype=torch.int32)
+            builder.num_decodes = n
+            builder.num_actual_tokens = builder.num_decode_tokens = count
+            builder.start_pos_prefill = torch.zeros(n + 1, dtype=torch.int32)
+            builder.slot_mapping = torch.arange(count, dtype=torch.int32)
+            common.__dict__.update(
+                num_reqs=n, num_actual_tokens=count, num_input_tokens=count,
+                query_start_loc=starts, query_start_loc_cpu=starts.clone(),
+                block_table_tensor=builder.block_table, seq_lens=builder.seq_lens,
+                _seq_lens_cpu=builder.seq_lens.clone(), seq_lens_cpu=builder.seq_lens.clone(),
+            )
+            args = common, common._seq_lens_cpu, None, torch.zeros(count, 1), torch.zeros(count, 1)
+            try:
+                metadata = builder.build_req_metadata(*args)
+            except AttributeError as exc:
+                # An equivalent repair may initialize an alias on the builder.
+                # Evaluate only the assignment actually needed on this decode path.
+                if exc.obj is not builder or ("self", exc.name) not in keys(init, ast.Store, {}):
+                    raise
+                provided = {("self", key) for key in vars(builder)}
+                selected = init_slice(init, {("self", exc.name)}, provided, tree)
+                setup = define_function(selected, namespace, DSA)
+                setup(builder, kv_cache_spec=spec, layer_names=[], vllm_config=vllm_config,
+                      device=torch.device("cpu"))
+                metadata = builder.build_req_metadata(*args)
+            indices = getattr(metadata, "dspark_swa_indices", None)
+            if (not isinstance(indices, torch.Tensor) or indices.dtype != torch.int32 or indices.ndim != 3
+                    or indices.shape[:2] != (count, 1) or indices.shape[-1] < window + draft
+                    or indices.shape[-1] % 128):
+                failures.append("missing or incompatible DSpark index tensor")
+                continue
+            expected = expected_swa_indices(table, lengths, queries, window, storage, indices.shape[-1])
+            if not torch.equal(indices, expected):
+                failures.append(f"DSpark storage slots differ on step {step} with page size {storage}")
+    return failures
 
 
 def main():
@@ -368,7 +485,9 @@ def main():
             error_types.append(type(exc).__name__)
             failures.append(f"{relative}: {type(exc).__name__}: {exc}")
     if not failures:
-        import torch  # noqa: F401 - absent runtime must crash as infrastructure, never score.
+        import torch
+
+        torch.set_num_threads(1)
 
         for check in (check_mtp_hidden_buffer, check_dspark_swa_indices):
             try:
@@ -377,9 +496,13 @@ def main():
                 error_types.append(type(exc).__name__)
                 failures.append(f"{check.__name__}: {type(exc).__name__}: {exc}")
     if failures:
-        print(json.dumps({"reward": 0.0, "error_type": error_types[0] if error_types else "AssertionError", "failure_reason": "; ".join(failures)}))
+        print(json.dumps({"reward": 0.0, "validation_scope": "cpu_behavior", "correctness_verified": False,
+                          "performance_status": "unmeasured", "error_type": error_types[0] if error_types else "AssertionError",
+                          "failure_reason": "; ".join(failures)[:4096]}))
         raise SystemExit(1)
-    print(json.dumps({"reward": 1.0, "correctness_verified": True, "validation_scope": "cpu_behavior", "native_kernel_bound": None, "measured_npu_speedup": None, "speedup_ratio": None}))
+    print(json.dumps({"reward": 1.0, "correctness_verified": True, "validation_scope": "cpu_behavior",
+                      "performance_status": "unmeasured", "native_kernel_bound": None,
+                      "measured_npu_speedup": None, "speedup_ratio": None}))
 
 
 if __name__ == "__main__":

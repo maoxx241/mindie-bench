@@ -1,0 +1,24 @@
+--- a/vllm_ascend/models/qwen4_exp/mtp.py
++++ b/vllm_ascend/models/qwen4_exp/mtp.py
+@@ -74,6 +74,21 @@
+         vllm_config,
+         mtp_start_layer_idx,
+     )
++    from copy import deepcopy
++
++    from vllm.transformers_utils.config import iter_rope_parameters
++
++    draft = draft_vllm_config.model_config
++    target = vllm_config.speculative_config.target_model_config
++    if target is not None and "Qwen4ExpMTP" in (draft.architectures or ()):
++        text = draft.hf_text_config
++        size = getattr(text, "max_position_embeddings", None)
++        plain = all(layer.get("rope_type", "default") == "default" for layer in iter_rope_parameters(text))
++        if size is not None and plain and size < target.max_model_len:
++            detached = deepcopy(draft)
++            detached.hf_text_config.max_position_embeddings = target.max_model_len
++            draft_vllm_config.model_config = detached
++
+     num_mtp_layers = getattr(
+         vllm_config.model_config.hf_text_config,
+         "mtp_num_hidden_layers",

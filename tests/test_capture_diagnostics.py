@@ -4,27 +4,20 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from conftest import noop_true
 
 from mindie_bench.models import (
-    CorpusConfig,
     Group,
     GroupConfig,
     HarnessConfig,
-    MCPServer,
     TerminalStatus,
-    Tokens,
 )
-from mindie_bench.runner import orchestrator
 from mindie_bench.runner.drivers import driver_for
 from mindie_bench.runner.gateway import Gateway
-from mindie_bench.runner.process import ProcessResult
 from mindie_bench.runner.trial_finalize import run_g3_capture
-from mindie_bench.runner.usage import UsageMeter
 
 
 def test_budget_refusal_journals_zero_new_admission_with_settled_first_request(case, monkeypatch):
@@ -94,107 +87,8 @@ def test_budget_refusal_journals_zero_new_admission_with_settled_first_request(c
         server.server_close()
 
 
-@pytest.mark.parametrize(
-    "capture_errors",
-    [[], [{"stage": "agent", "type": "ValueError", "message": "original native event diagnostic"}]],
-)
-def test_capture_interruption_preserves_process_state_and_separate_settled_usage(
-    case, corpus, monkeypatch, capture_errors
-):
-    source, commit = corpus
-    config = case["config"]
-    config.corpora["fixture"] = CorpusConfig(path=str(source), commit=commit)
-    config.groups[Group.G3] = GroupConfig(
-        mcp_servers={
-            "remote": MCPServer(command=str(noop_true()), component="remote-dev"),
-            "knowledge": MCPServer(command=str(noop_true()), component="knowledge"),
-        },
-        capture_command=[str(noop_true())],
-        capture_max_model_calls=1,
-    )
-    monkeypatch.setattr(orchestrator, "probe_runtime_import", lambda *args: {})
-    monkeypatch.setattr(orchestrator, "native_command", lambda command, **kwargs: command)
-
-    def process(command, *, gateway, output, consume, cwd, **kwargs):
-        if output.name == "native_events.jsonl":
-            (cwd / "module.py").write_text("VALUE = 2\n")
-            consume({"type": "fixture.trajectory", "trajectory": {"native_completed": True}}, 0, 0)
-            return ProcessResult(returncode=0, elapsed=0.1, started=True)
-        gateway.model_calls = 1
-        meter = UsageMeter()
-        meter.tokens = Tokens(input_uncached=12, output=3, complete=True)
-        gateway.usage_meters[1] = meter
-        return ProcessResult(
-            returncode=None, elapsed=2.7, stop_reason="max_turns", errors=capture_errors, started=True
-        )
-
-    monkeypatch.setattr(orchestrator, "stream_process", process)
-    output = case["root"] / "run"
-    output.mkdir()
-    receipt = orchestrator.run_trial(
-        case["task"], config, tier="l2", group=Group.G3, repetition=1, run_root=output
-    )
-    assert receipt.terminal_status.value == "completed_pass"
-    assert receipt.auxiliary_metrics["business_terminal_status"] == "completed_pass"
-    assert receipt.auxiliary_metrics["capture"]["status"] == "failed"
-    assert any(error["stage"] == "capture" for error in receipt.errors)
-    assert receipt.auxiliary_metrics["capture_provider_tokens"]["complete"]
-    assert receipt.auxiliary_metrics["capture_model_calls"] == 1
-    expected = {
-        "returncode": None,
-        "stop_reason": "max_turns",
-        "errors": capture_errors,
-        "elapsed_sec": 2.7,
-        "started": True,
-    }
-    assert receipt.auxiliary_metrics["capture_process"] == expected
-    saved = json.loads((Path(receipt.artifacts["private_trial_dir"]) / "trial_receipt.json").read_text())
-    assert saved["auxiliary_metrics"]["capture_process"] == expected
-    assert not receipt.primary_metrics["tokens"]["complete"]
-    assert receipt.primary_metrics["tokens"]["indexer_small_model_total"] == 15
-
-
-def test_corpus_rejection_findings_survive_without_inventing_capture_token_receipts(
-    case, corpus, monkeypatch
-):
-    source, commit = corpus
-    config = case["config"]
-    config.corpora["fixture"] = CorpusConfig(path=str(source), commit=commit)
-    config.groups[Group.G3] = GroupConfig(
-        mcp_servers={
-            "remote": MCPServer(command=str(noop_true()), component="remote-dev"),
-            "knowledge": MCPServer(command=str(noop_true()), component="knowledge"),
-        },
-        capture_command=[str(noop_true())],
-    )
-    monkeypatch.setattr(orchestrator, "probe_runtime_import", lambda *args: {})
-    monkeypatch.setattr(orchestrator, "native_command", lambda command, **kwargs: command)
-    report = {"status": "rejected", "findings": [{"code": "unconditional_global_ban"}]}
-
-    def process(command, *, output, consume, cwd, **kwargs):
-        if output.name == "native_events.jsonl":
-            (cwd / "module.py").write_text("VALUE = 2\n")
-            consume({"type": "fixture.trajectory", "trajectory": {"native_completed": True}}, 0, 0)
-            return ProcessResult(returncode=0, elapsed=0.1, started=True)
-        consume({"status": "failed", "corpus_lint": report}, 0, 0)
-        return ProcessResult(returncode=1, elapsed=0.1, started=True)
-
-    monkeypatch.setattr(orchestrator, "stream_process", process)
-    output = case["root"] / "rejected"
-    output.mkdir()
-    receipt = orchestrator.run_trial(
-        case["task"], config, tier="l2", group=Group.G3, repetition=1, run_root=output
-    )
-    assert receipt.terminal_status.value == "completed_pass"
-    assert receipt.primary_metrics["reward"] == 1
-    assert receipt.auxiliary_metrics["capture"]["corpus_lint"] == report
-    assert receipt.auxiliary_metrics["capture"]["status"] == "failed"
-    assert receipt.auxiliary_metrics["business_terminal_status"] == "completed_pass"
-    assert not any(error["stage"] == "scoring" for error in receipt.errors)
-
-
 @pytest.mark.parametrize("harness", ["codex", "claude-code", "kimi", "dsh"])
-def test_oracle_pass_without_native_completion_never_starts_c6(tmp_path, monkeypatch, harness):
+def test_oracle_pass_without_native_completion_never_starts_distillation(tmp_path, monkeypatch, harness):
     from mindie_bench.runner import trial_finalize
 
     driver = driver_for(harness)
@@ -209,13 +103,13 @@ def test_oracle_pass_without_native_completion_never_starts_c6(tmp_path, monkeyp
     (tmp_path / "instruction.md").write_text("Repair the parser.\n")
     profile = SimpleNamespace(
         corpus=tmp_path / "corpus",
-        private_env={"MINDIE_BENCH_LOCAL_KNOWLEDGE_REMOTE": str(tmp_path / "local.git")},
+        private_env={},
     )
     task = SimpleNamespace(task=SimpleNamespace(instance_id="repair", role="train", cluster="cpu"))
     config = SimpleNamespace(harness=SimpleNamespace(name=harness), groups={Group.G3: GroupConfig()})
     auxiliary = {"agent_budget_exhausted": True, "native_process": {"stop_reason": "max_turns"}}
     primary = {"resolved": True, "reward": 1.0, "performance_metrics": {"oracle_status": "intact"}}
-    monkeypatch.setattr(trial_finalize, "Gateway", lambda *a, **k: pytest.fail("C6 was started"))
+    monkeypatch.setattr(trial_finalize, "capture_seed", lambda **k: pytest.fail("capture was started"))
 
     with pytest.raises(ValueError, match="completed native"):
         run_g3_capture(
@@ -232,3 +126,40 @@ def test_oracle_pass_without_native_completion_never_starts_c6(tmp_path, monkeyp
     assert auxiliary["capture"]["native_completed"] is False
     assert auxiliary["capture_model_calls"] == 0
     assert not profile.corpus.exists()
+
+
+def test_prompt_and_verified_seed_hash_include_only_public_edit_scope(case, monkeypatch):
+    from mindie_bench.evaluation.edit_scope import instruction_sha256, public_instruction
+    from mindie_bench.models import TaskSpec
+    from mindie_bench.runner import trial_finalize
+    from mindie_bench.runner.trial_preflight import build_agent_prompt
+
+    root = case["task"]
+    with (root / "task.toml").open("a") as spec:
+        spec.write('\n[edit_scope]\nfiles = ["public.py"]\nprefixes = ["tests/"]\n')
+    task = TaskSpec.load(root)
+    profile = SimpleNamespace(fingerprint={}, corpus=case["root"] / "projected")
+    text = public_instruction(root, task=task)
+    assert "public.py" in text and "tests/" in text and "module.py" not in text
+    for remote in (None, SimpleNamespace(path="/slot")):
+        prompt = build_agent_prompt(profile, root, remote=remote, devices=[0])
+        assert prompt.startswith(text) and "module.py" not in prompt
+
+    def capture(**kwargs):
+        assert kwargs["evidence"]["instruction_sha256"] == instruction_sha256(text)
+        assert "public.py" in kwargs["title"] and "module.py" not in kwargs["title"]
+        profile.corpus.mkdir()
+        return {"corpus_lint": {"status": "passed"}}
+
+    monkeypatch.setattr(trial_finalize, "capture_seed", capture)
+    config = case["config"]
+    config.groups[Group.G3] = GroupConfig()
+    trajectory = SimpleNamespace(
+        native_completed=True, native_error=None, public_messages=[{"role": "assistant", "text": "Done."}],
+    )
+    run_g3_capture(
+        task_root=root, task=task, config=config, group=Group.G3, status=TerminalStatus.PASS,
+        primary={"reward": 1, "resolved": True}, trajectory=trajectory, profile=profile,
+        workspace=case["repo"], driver=None, trial_dir=case["root"],
+        fingerprint={"benchmark_source_sha256": "source"}, knowledge_paths=[], auxiliary={}, errors=[],
+    )

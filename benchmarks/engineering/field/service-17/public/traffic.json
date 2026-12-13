@@ -1,0 +1,42 @@
+[
+  {
+    "id": "ingest-081",
+    "input": {
+      "rows": 1, "cols": 31, "element_bytes": 2, "x_pitch": 64, "ub_pitch": 64, "y_pitch": 64,
+      "records": [
+        {"api":"DataCopyPad","blockLen":62,"srcStride":2,"dstStride":2},
+        {"api":"DataCopy","blockLen":2,"srcStride":1,"dstStride":0}
+      ]
+    },
+    "capture": {"device":"A3","logical_elements_ok":31,"guard_changes":[]}
+  },
+  {
+    "id": "ingest-099",
+    "input": {
+      "rows": 3, "cols": 19, "element_bytes": 2, "x_pitch": 54, "y_pitch": 70, "ub_pitch": 96,
+      "records": [
+        {"api":"DataCopyPad","blockLen":38,"srcStride":16,"dstStride":2},
+        {"api":"DataCopy","blockLen":2,"srcStride":0,"dstStride":1},
+        {"api":"DataCopyPad","blockLen":38,"srcStride":1,"dstStride":32}
+      ]
+    },
+    "capture": {
+      "device":"A3", "logical_elements_ok":19,
+      "load":{"raw":[3,38,16,58],"gm_start":[0,54,108],"local_start":[0,1920,3840]},
+      "store":{"raw":[3,38,58,32],"local_start":[0,1920,3840],"gm_start":[0,70,140]},
+      "first_unexpected_local_write":1920
+    }
+  },
+  {
+    "id": "cache-156",
+    "input": {
+      "rows": 2, "cols": 24, "element_bytes": 2, "x_pitch": 64, "ub_pitch": 64, "y_pitch": 64,
+      "records": [
+        {"api":"DataCopy","blockLen":2,"srcStride":0,"dstStride":0},
+        {"api":"DataCopyPad","blockLen":48,"srcStride":0,"dstStride":16},
+        {"api":"DataCopyPad","blockLen":48,"srcStride":0,"dstStride":16}
+      ]
+    },
+    "capture":{"device":"A3","path":"historical cache","store_entry":0,"guard_changes":[[48,64],[112,128]]}
+  }
+]

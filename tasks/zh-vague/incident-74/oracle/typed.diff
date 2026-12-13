@@ -1,0 +1,54 @@
+diff --git a/vllm_ascend/attention/context_parallel/sfa_cp.py b/vllm_ascend/attention/context_parallel/sfa_cp.py
+index 2de60f5..0eedd86 100644
+--- a/vllm_ascend/attention/context_parallel/sfa_cp.py
++++ b/vllm_ascend/attention/context_parallel/sfa_cp.py
+@@ -35,6 +35,7 @@ from vllm_ascend.attention.sfa_v1 import (
+     AscendSFAImpl,
+     AscendSFAMetadata,
+     AscendSFAMetadataBuilder,
++    RankSlots as Destinations,
+     SFAForwardContext,
+     SparseMLAMetadataState,
+     needs_pcp_kv_gather,
+@@ -1701,9 +1702,12 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
+         assert isinstance(attn_metadata, AscendSFADCPMetadata)
+         assert attn_metadata.dcp_context is not None
+         slots = attn_metadata.dcp_context.slot_mapping
+-        # PCP gathers prefill KV rows; retain their full DCP mapping.
+         if isinstance(self, AscendSFAPCPImpl) and self._has_prefill(attn_metadata):
+-            return slots
++            width = attn_metadata.num_input_tokens
++            prefix = attn_metadata.num_decode_tokens
++            ranks = get_pcp_group().world_size
++            pieces = slots[:ranks * width].reshape(ranks, width)
++            return Destinations(pieces, prefix).compact()
+         return slots[: attn_metadata.num_input_tokens]
+
+     def _store_parallel_kv(
+diff --git a/vllm_ascend/attention/sfa_v1.py b/vllm_ascend/attention/sfa_v1.py
+index 7ba55f1..3d8c626 100644
+--- a/vllm_ascend/attention/sfa_v1.py
++++ b/vllm_ascend/attention/sfa_v1.py
+@@ -1,6 +1,7 @@
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any, TypeVar
++from typing import NamedTuple as Record
+
+ import torch
+ import torch_npu
+@@ -490,6 +491,14 @@ def _int64_kv_slots(slots: torch.Tensor, attn_metadata: M) -> torch.Tensor:
+     return cached[1]
+
+
++class RankSlots(Record):
++    rows: torch.Tensor
++    prefix: int
++
++    def compact(self):
++        return torch.cat((self.rows[0], self.rows[1:, self.prefix:].flatten()))
++
++
+ @dataclass
+ class SFAForwardContext:
+     """Parallel-layout inputs consumed by the shared SFA forward template."""

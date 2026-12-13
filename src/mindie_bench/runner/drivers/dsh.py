@@ -31,10 +31,21 @@ from typing import Literal
 
 from mindie_bench.models import Tokens, ToolCall, Trajectory
 from mindie_bench.runner.drivers import normalize_tool
+from mindie_bench.runner.drivers.native_usage import native_usage
 from mindie_bench.scorer.tool_observations import SCHEMA, observe_dsh_result
 
 DSH_NATIVE_SESSION_SCHEMA = "mindie-bench-dsh-native-session/1"
 MAX_SESSION_ID_LENGTH = 1024
+_RESOURCE_WARNINGS = frozenset(
+    f"Client.{method}() called but server does not advertise resources capability - returning empty list"
+    for method in ("listResources", "listResourceTemplates")
+)
+
+
+def is_resource_warning(line: str) -> bool:
+    """The DSH MCP client prints these two diagnostics on stdout alongside its JSONL."""
+    return line.removesuffix("\n").removesuffix("\r") in _RESOURCE_WARNINGS
+
 
 NATIVE_TOOL_NAMES = {
     "read": "Read",
@@ -95,6 +106,7 @@ class DshDriver:
         self.server_components = {}
         self._turn = 1
         self._tokens = [0, 0, 0, 0]
+        self._last_step: dict[int, int] = {}
         self._usage_seen = False
         self._usage_incomplete = False
         self._turn_usage_seen = False
@@ -163,9 +175,7 @@ class DshDriver:
         capture = self.native_session_capture()
         if not capture.capture_ready:
             raise ValueError("DSH capture requires a completed native session event")
-        completed_turn = (
-            self._completed_turn if self._completed_turn is not None else max(1, self._turn)
-        )
+        completed_turn = self._completed_turn if self._completed_turn is not None else max(1, self._turn)
         return {
             "harness": "dsh",
             "session_id": capture.session_id,
@@ -216,25 +226,28 @@ class DshDriver:
                 self._completed_turn = None
                 self._turn_usage_seen = False
             elif phase == "step_end":
+                # Do not double-charge repeated steps. A gap leaves only a partial total.
+                step = event.get("step")
+                if "step" in event:
+                    last = self._last_step.get(self._turn, 0)
+                    if type(step) is not int or step <= last:
+                        self._usage_incomplete = True
+                        return
+                    if step != last + 1:
+                        self._usage_incomplete = True
+                    self._last_step[self._turn] = step
                 usage = event.get("usage")
-                if not isinstance(usage, dict) or not all(
-                    type(usage.get(key)) is int and usage[key] >= 0
-                    for key in ("inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens")
-                ):
-                    self._usage_incomplete = True
-                if isinstance(usage, dict):
-                    values = [
-                        usage.get("inputTokens", 0),
-                        usage.get("cacheReadTokens", 0),
-                        usage.get("cacheWriteTokens", 0),
-                        usage.get("outputTokens", 0),
-                    ]
-                    if all(type(value) is int and value >= 0 for value in values):
-                        self._usage_seen = True
-                        self._turn_usage_seen = True
-                        for index, value in enumerate(values):
-                            self._tokens[index] += value
+                counts = native_usage("dsh", usage)
+                self._usage_incomplete |= not counts.complete
+                if isinstance(usage, dict) and usage:
+                    self._usage_seen = True
+                    self._turn_usage_seen = True
+                    self._tokens[0] += counts.input_uncached
+                    self._tokens[1] += counts.input_cached
+                    self._tokens[2] += counts.cache_creation
+                    self._tokens[3] += counts.output
             elif phase == "turn_end":
+                self._usage_incomplete |= not self._turn_usage_seen
                 reason = event.get("reason")
                 if isinstance(reason, dict) and reason.get("kind") == "completed":
                     self.result.native_completed = True
@@ -306,7 +319,7 @@ class DshDriver:
         self.result.calls = list(self.calls.values())
         if self._usage_seen:
             self.result.tokens = Tokens(
-                input_uncached=self._tokens[0] + self._tokens[2],
+                input_uncached=self._tokens[0],
                 input_cached=self._tokens[1],
                 cache_creation=self._tokens[2],
                 output=self._tokens[3],

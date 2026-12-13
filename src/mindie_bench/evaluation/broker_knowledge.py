@@ -20,12 +20,7 @@ from mindie_bench.evaluation.strategy_adoption import MAX_REFS, unit_ref
 
 SCHEMA = "mindie-bench-broker-knowledge/1"
 BASIS = "broker_tool_start_end/1"
-TOOLS = {
-    "knowledge_query": "query",
-    "query": "query",
-    "knowledge_explain": "explain",
-    "explain": "explain",
-}
+TOOLS = {"kb_query": "query", "kb_explain": "explain"}
 
 
 def _number(value):
@@ -90,6 +85,7 @@ def summarize_broker_knowledge(
                         request_id=event["request_id"],
                         tool=tool,
                         operation=TOOLS[tool],
+                        mode=event.get("mode") if tool == "kb_query" else None,
                         start_line=line_number,
                         started_monotonic_sec=observed,
                         ended_monotonic_sec=None,
@@ -97,6 +93,8 @@ def summarize_broker_knowledge(
                         is_error=None,
                         request_sha256=event.get("request_sha256"),
                         response_sha256=None,
+                        delivered_sha256=None,
+                        delivery=None,
                         requested_refs=_references(event, "requested_refs"),
                         requested_refs_complete=event.get("requested_refs_complete") is True,
                         loaded_refs=None,
@@ -113,15 +111,29 @@ def summarize_broker_knowledge(
                     elapsed = _number(event.get("elapsed_sec"))
                     if type(event.get("is_error")) is not bool:
                         raise ValueError("broker knowledge completion has no explicit error flag")
+                    if event.get("delivery") not in ("complete", "page", "preview", "error"):
+                        raise ValueError("broker knowledge completion has no valid delivery status")
                     call.update(
                         end_line=line_number,
                         ended_monotonic_sec=observed,
                         elapsed_sec=elapsed,
                         is_error=event["is_error"],
                         response_sha256=event.get("response_sha256"),
+                        delivered_sha256=event.get("delivered_sha256"),
+                        delivery=event.get("delivery"),
                         loaded_refs=_references(event, "loaded_refs"),
                         refs_complete=event.get("refs_complete") is True,
                     )
+                    if call["delivery"] == "preview" and (
+                        call["is_error"] or call["loaded_refs"] or call["refs_complete"]
+                    ):
+                        raise ValueError("preview contradicts a failed call or complete delivery")
+                    if call["delivery"] == "page" and (
+                        call["operation"] != "explain" or call["refs_complete"] or call["loaded_refs"] is None
+                    ):
+                        raise ValueError("invalid knowledge page")
+                    if event["is_error"] != (event["delivery"] == "error"):
+                        raise ValueError("broker knowledge delivery contradicts error status")
                     last_finished[key] = observed
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"invalid broker knowledge event line {line_number}: {exc}") from exc
@@ -173,6 +185,8 @@ def summarize_broker_knowledge(
         admitted_calls=len(rows),
         completed_calls=len(completed),
         successful_calls=sum(row["is_error"] is False for row in completed),
+        preview_calls=sum(row["delivery"] == "preview" for row in completed),
+        page_calls=sum(row["delivery"] == "page" for row in completed),
         failed_calls=sum(row["is_error"] is True for row in completed),
         incomplete_calls=len(rows) - len(completed),
         calls=rows,

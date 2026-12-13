@@ -2,12 +2,11 @@
 [Invariants] Release must be non-draft, non-prerelease, tag-dereferenced to the exact
 source SHA, and every asset must download anonymously over HTTPS and match SHA256SUMS.
 [Timeouts & Locks] Single 25s enclosing deadline (< 30s budget); no locks.
-[Side-Effect Policy] Downloads into disposable work-dir and writes public-upgrade.json.
+[Side-Effect Policy] Downloads into disposable work-dir and writes public-release.json.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -16,7 +15,7 @@ import time
 from pathlib import Path
 from urllib.request import urlopen
 
-from consumer_contract import parse_sums
+from release_evidence import REPOSITORY, public_asset_names, validate_directory
 
 _FLAGS = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 PUBLIC_BUDGET_SECONDS = 25.0
@@ -57,49 +56,41 @@ def verify_public_release(*, repository: str, version: str, revision: str, work_
                           budget: float = PUBLIC_BUDGET_SECONDS) -> dict:
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("revision must be a 40-hex commit SHA")
+    if repository != REPOSITORY:
+        raise ValueError("only the benchmark repository can be verified")
+    expected = public_asset_names(version)
     deadline = time.monotonic() + float(budget)
     tag = f"v{version}"
     view = json.loads(run_fn([
         "gh", "release", "view", tag, "--repo", repository,
         "--json", "tagName,isDraft,isPrerelease,url,assets",
     ], timeout=deadline - time.monotonic()))
-    if view.get("tagName") != tag or view.get("isDraft") or view.get("isPrerelease"):
+    if view.get("tagName") != tag or view.get("isDraft") is not False or view.get("isPrerelease") is not False:
         raise ValueError(f"{repository} {tag} is not a formal public release")
     if resolve_tag_commit(repository, version, deadline=deadline, run_fn=run_fn) != revision:
         raise ValueError(f"{repository} {tag} does not point to {revision}")
-    asset_names = [a["name"] for a in (view.get("assets") or []) if a.get("name")]
-    if "SHA256SUMS" not in asset_names:
-        raise ValueError("public release is missing SHA256SUMS")
+    asset_names = [a["name"] for a in (view.get("assets") or [])]
+    if len(asset_names) != len(set(asset_names)) or any(
+        not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) for name in asset_names
+    ):
+        raise ValueError("invalid or repeated public asset name")
+    if set(asset_names) != expected:
+        raise ValueError("public release has missing or unexpected files")
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
+    if any(work_dir.iterdir()):
+        raise ValueError("public release verification requires an empty working directory")
     base_url = f"https://github.com/{repository}/releases/download/{tag}"
     for name in sorted(set(asset_names)):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("public release verification exceeded budget")
         download_url_fn(f"{base_url}/{name}", work_dir / Path(name).name, timeout=remaining)
-    sums = parse_sums((work_dir / "SHA256SUMS").read_bytes())
-    downloaded = {p.name: p for p in work_dir.iterdir()
-                  if p.is_file() and not p.name.startswith(".") and p.name != "SHA256SUMS"}
-    if set(downloaded) != set(sums) or (set(asset_names) - {"SHA256SUMS"}) != set(sums):
+    sums = validate_directory(work_dir, version, revision)
+    if set(asset_names) != set(sums) | {"SHA256SUMS"}:
         raise ValueError("public release assets differ from SHA256SUMS")
-    for name, expected in sorted(sums.items()):
-        with downloaded[name].open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
-                raise ValueError(f"public asset SHA-256 mismatch: {name}")
-    required = {"benchmark-results.json", "benchmark-results.md", "benchmark-SHA256SUMS", "upgrade-acceptance.json"}
-    if repository == "mindie-agent/mindie-agent-codex":
-        required.add("native-upgrade-acceptance.json")
-    if not required <= set(downloaded):
-        raise ValueError(f"public release is missing required gate evidence: {sorted(required - set(downloaded))}")
-    bench = json.loads(downloaded["benchmark-results.json"].read_text(encoding="utf-8"))
-    upgrade = json.loads(downloaded["upgrade-acceptance.json"].read_text(encoding="utf-8"))
-    if bench.get("release_gate") is not True or upgrade.get("status") != "passed":
-        raise ValueError("public release gate evidence is not passing")
-    if repository == "mindie-agent/mindie-agent-codex":
-        native = json.loads(downloaded["native-upgrade-acceptance.json"].read_text(encoding="utf-8"))
-        if native.get("status") != "passed":
-            raise ValueError("public native upgrade evidence is not passing")
+    if time.monotonic() > deadline:
+        raise TimeoutError("public release verification exceeded budget")
     report = dict(
         schema="mindie-public-release-verification/1", status="passed",
         repository=repository, version=version, revision=revision, tag=tag,

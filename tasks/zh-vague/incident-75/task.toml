@@ -1,0 +1,27 @@
+schema_version = "1.0"
+[task]
+instance_id = "incident-75"
+domain_category = "operator_correctness"
+difficulty = "hard"
+evidence = "verified"
+[task.source]
+repository = "vllm-project/vllm-ascend"
+fix_commit = "9d5f26eac00fc4758c429e3662fbdbb373220775"
+issue = "20120"
+validation_scope = "CPU reconstruction of MXFP8 MoE dispatch, expert permutation, E8M0 transport and BF16 combine with the A5 software profile"
+[mindie_knowledge]
+corpus_id = "ascend"
+knowledge_gradient = "compositional"
+same_origin_task_hashes = []
+target_files = ["vllm_ascend/ops/fused_moe/token_dispatcher.py", "vllm_ascend/quantization/utils.py"]
+[budget]
+max_turns = 120
+max_npu_runs = 12
+timeout_sec = 3600
+verifier_timeout_sec = 180
+[edit_scope]
+prefixes = ["vllm_ascend/"]
+
+[environment.l2]
+repo_path = "../../../repositories/vllm-ascend"
+base_commit = "5bd7714b5ef39315cc26867bc67826d42ac0760a"

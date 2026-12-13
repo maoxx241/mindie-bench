@@ -185,8 +185,8 @@ def test_edit_metrics_use_successful_edit_calls_never_a_later_read(case):
 @pytest.mark.parametrize(
     ("name", "path_key", "component"),
     [
-        ("remote_multi_edit", "path", "remote-dev"),
-        ("mcp__remote__remote_multi_edit", "file_path", "remote-dev"),
+        ("remote_edit", "path", "remote-dev"),
+        ("mcp__remote__remote_Edit", "file_path", "remote-dev"),
         ("MultiEdit", "file_path", None),
         ("Write", "file_path", None),
     ],
@@ -223,10 +223,10 @@ def test_typed_multi_edit_and_write_preserve_edit_turn_and_time(case, name, path
 @pytest.mark.parametrize(
     ("classification", "outcome"), [("business_failure", "failed"), ("unknown", "unknown")]
 )
-def test_remote_multi_edit_requires_success_and_only_uses_its_typed_path(case, classification, outcome):
+def test_remote_edit_requires_success_and_only_uses_its_typed_path(case, classification, outcome):
     edit = call(
         "remote-multi",
-        name="remote_multi_edit",
+        name="remote_edit",
         path=TARGET,
         turn=3,
         edits=[{"old_string": "old", "new_string": "new"}],
@@ -370,7 +370,7 @@ def test_union_timing_deduplicates_parent_child_and_cross_component_overlap(case
         [
             call("parent", "pytest", name="remote_bash", start=0, end=10),
             call("child", "pytest", name="remote_bash", start=3, end=8),
-            call("knowledge", name="knowledge_query", start=7, end=12),
+            call("knowledge", name="kb_query", start=7, end=12),
         ],
         wall=15,
     )
@@ -401,8 +401,8 @@ def test_poll_wait_is_removed_from_remainder_but_is_not_a_test_attempt(case):
     primary, aux = metrics(
         case,
         [
-            call("poll", name="remote_job_stdin", start=2, end=10, job_id="job", chars=""),
-            call("query", name="knowledge_query", start=7, end=12),
+            call("poll", name="remote_write_stdin", start=2, end=10, session_id="job", chars=""),
+            call("query", name="kb_query", start=7, end=12),
         ],
         wall=15,
     )
@@ -413,7 +413,7 @@ def test_poll_wait_is_removed_from_remainder_but_is_not_a_test_attempt(case):
     assert aux["validation_tail"]["total_empty_job_polls"] == 1
     assert aux["validation_tail"]["empty_job_poll_timing"]["observed_union_sec"] == 8
     assert aux["validation_tail"]["empty_job_poll_definition"] == (
-        "no chars/eof input; may return output; not an idle-poll count"
+        "status/output for one job without stdin or EOF, including polls that return output"
     )
 
 
@@ -447,7 +447,7 @@ def test_post_success_validation_and_empty_poll_are_diagnostics_not_execution_or
         case,
         [
             test,
-            call("empty-poll", name="remote_job_stdin", job_id="job", chars="", turn=2),
+            call("empty-poll", name="remote_write_stdin", session_id="job", chars="", turn=2),
             call("later-test", "python3 test_rmsnorm_npu.py", name="remote_bash", turn=3),
         ],
     )

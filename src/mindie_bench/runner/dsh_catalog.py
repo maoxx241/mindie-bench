@@ -34,7 +34,7 @@ def _catalog_identity(payload: dict) -> dict:
     mindie_tools = sorted(
         name
         for name, _ in tools
-        if name == "mindie_entry" or name.startswith(("knowledge_", "remote_"))
+        if name.startswith(("kb_", "remote_"))
     )
     mindie_skills = sorted(
         name for name, provider in skills if provider == "mindie" or name == "mindie-agent"

@@ -1,0 +1,24 @@
+--- a/vllm_ascend/models/qwen4_exp/mtp.py
++++ b/vllm_ascend/models/qwen4_exp/mtp.py
+@@ -158,6 +158,21 @@
+ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
+     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
+ 
++    def __init__(self, *, vllm_config, prefix=""):
++        from vllm.transformers_utils.config import iter_rope_parameters
++
++        super().__init__(vllm_config=vllm_config, prefix=prefix)
++        spec = vllm_config.speculative_config
++        draft = spec.draft_model_config
++        target = spec.target_model_config
++        if target is not None and "Qwen4ExpMTP" in (draft.architectures or ()):
++            text = draft.hf_text_config
++            size = getattr(text, "max_position_embeddings", None)
++            plain = all(layer.get("rope_type", "default") == "default" for layer in iter_rope_parameters(text))
++            if size is not None and plain and size < target.max_model_len:
++                text.max_position_embeddings = target.max_model_len
++                draft.max_model_len = max(draft.max_model_len, target.max_model_len)
++
+     def embed_input_ids(
+         self,
+         input_ids: torch.Tensor,

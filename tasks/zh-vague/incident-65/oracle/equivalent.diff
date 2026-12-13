@@ -1,0 +1,41 @@
+--- a/vllm_ascend/compilation/passes/muls_add_pass.py
++++ b/vllm_ascend/compilation/passes/muls_add_pass.py
+@@ -73,6 +73,26 @@
+         return replacement
+ 
+ 
++class CombineForm(MulsAddPattern):
++    def __init__(self, config, scale, shared_first, batched):
++        super().__init__(config, scale)
++        self.shared_first = shared_first
++        self.batched = batched
++
++    def pattern_key(self):
++        return f"{super().pattern_key()}_{self.shared_first}_{self.batched}"
++
++    def get_pattern(self):
++        def pattern(x, y):
++            scaled = x * self.scale
++            a, b = (y, scaled) if self.shared_first else (scaled, y)
++            if self.batched:
++                return torch._foreach_add([a], [b])[0]
++            return a + b
++
++        return pattern
++
++
+ class MulsAddFusionPass(VllmInductorPass):
+     """
+     A fusion pass that replaces simple element-wise x * scale + y patterns
+@@ -91,7 +111,10 @@
+             return
+ 
+         routed_scaling_factor = getattr(vllm_config.model_config.hf_text_config, "routed_scaling_factor", 1.0)
+-        MulsAddPattern(vllm_config, scale=routed_scaling_factor).register(self.pattern_match_passes)
++        for first in (False, True):
++            for batched in (False, True):
++                form = CombineForm(vllm_config, routed_scaling_factor, first, batched)
++                form.register(self.pattern_match_passes)
+ 
+     def __call__(self, graph: torch.fx.Graph) -> None:  # type: ignore[override]
+         self.begin()

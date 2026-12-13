@@ -1,7 +1,7 @@
-"""Orthogonal behavioral tests for `mindie-bench` verdict honesty, verifier timeout arithmetic, boundary provenance, and `mindie-harness` R3 release support.
+"""Orthogonal behavioral tests for `mindie-bench` verdict honesty, verifier timeout arithmetic, boundary provenance, and PR checklist governance.
 
 [Role]
-  Verify via real subprocess, trial runner, and consumer release-validator execution that:
+  Verify via real subprocess, trial runner, and checklist execution that:
   1. Settled `PASS`/`FAIL` oracle verdicts are never overwritten to `INFRA` when
      post-verifier trajectory scoring or workspace/service cleanup raises (`cleanup_warning`,
      `metrics_incomplete=True`).
@@ -10,9 +10,6 @@
      accepts `timeout > slot.timeout`.
   3. `run_matrix` reuses verified runtime-import provenance across identical cells in one run
      while persisting `runtime-preflight.json` in every trial directory.
-  4. `mindie-agent/harness` formal `0.1.17` baseline (`v0.1.4`) in `release-policy.json` and
-     `BIRTH_COMPONENTS` consumer compatibility (`prepare_plugin_metadata`, `validate_release`)
-     pass against `knowledge@3c478a19`.
 
 [Invariants]
   * Runs under sandboxed `tmp_path` isolation (`conftest.py`).
@@ -25,14 +22,11 @@
 """
 from __future__ import annotations
 
-import base64
-import hashlib
 import importlib.util
 import json
 import sys
 from pathlib import Path
 
-import pytest
 from test_remote_verifier import LocalJudgeTransport
 
 from mindie_bench.evaluation.oracle_freezer import freeze_oracle
@@ -151,111 +145,9 @@ def test_matrix_runner_reuses_runtime_import_boundary_across_cells(case, tmp_pat
         assert pf["status"] == "completed"
 
 
-def test_mindie_harness_birth_release_gate_and_pr_checklist_bench_profile(tmp_path):
+def test_pr_checklist_bench_profile_rejects_unfilled_template():
     repo_root = Path(__file__).resolve().parents[1]
     scripts_dir = repo_root / ".github" / "scripts"
-    sys.path.insert(0, str(scripts_dir))
-    try:
-        import consumer_contract
-        import prepare_plugin_metadata
-
-        policy = json.loads((repo_root / "release-policy.json").read_text(encoding="utf-8"))
-        harness_entry = policy["repositories"]["mindie-agent/harness"]
-        assert harness_entry == {
-            "package": "mindie-harness",
-            "version": "0.1.4",
-            "revision": "14313b8ba58c888b20c9c216ec41d14f5e62f4f7",
-        }
-        assert len(policy["repositories"]) == 18
-        assert all(
-            row.get("version") and len(str(row.get("revision") or "")) == 40
-            for row in policy["repositories"].values()
-        )
-
-        spec_mk = importlib.util.find_spec("mindie_knowledge")
-        consumer_src = (
-            Path(spec_mk.origin).resolve().parents[1]
-            if spec_mk and spec_mk.origin
-            else repo_root.parents[1] / "knowledge"
-        )
-        if not (consumer_src / "mindie_knowledge").is_dir():
-            pytest.skip("mindie_knowledge consumer package unavailable")
-
-        # 1. prepare_plugin_metadata treats mindie-agent/harness as a shared wheel component (returns None)
-        assert (
-            prepare_plugin_metadata.prepare(
-                consumer=str(consumer_src),
-                repository="mindie-agent/harness",
-                version="0.1.0",
-                revision="a" * 40,
-                source=str(tmp_path),
-                assets=str(tmp_path),
-            )
-            is None
-        )
-
-        # 2. validate_release validates mindie-agent/harness v0.1.0 via Catalog.latest and restores COMPONENTS
-        rev = "b" * 40
-        pyproject_bytes = b'[project]\nname = "mindie-harness"\nversion = "0.1.0"\n'
-        git_blob_sha = hashlib.sha1(
-            b"blob " + str(len(pyproject_bytes)).encode() + b"\0" + pyproject_bytes
-        ).hexdigest()
-        bench_json = json.dumps({
-            "schema_version": "mindie-release-benchmark/2",
-            "repository": "mindie-agent/harness",
-            "version": "0.1.0",
-            "release_gate": True,
-            "blocking_reasons": [],
-            "source": {"revision": rev, "dirty": False},
-            "source_after": {"revision": rev, "dirty": False},
-        }).encode()
-        asset_bytes = {
-            "mindie_harness-0.1.0-py3-none-any.whl": b"wheel-bytes",
-            "mindie_harness-0.1.0.tar.gz": b"sdist-bytes",
-            "benchmark-results.json": bench_json,
-            "benchmark-results.md": b"# benchmark\n",
-            "benchmark-SHA256SUMS": b"sums\n",
-        }
-        sums_txt = "".join(
-            f"{hashlib.sha256(data).hexdigest()}  {name}\n"
-            for name, data in sorted(asset_bytes.items())
-        ).encode()
-        asset_bytes["SHA256SUMS"] = sums_txt
-        release_payload = {
-            "tag_name": "v0.1.0",
-            "draft": False,
-            "prerelease": False,
-            "assets": [{"name": k, "size": len(v)} for k, v in asset_bytes.items()],
-        }
-
-        def fake_fetch(path: str):
-            if path == "repos/mindie-agent/harness/git/ref/tags/v0.1.0":
-                return {"object": {"type": "commit", "sha": rev}}
-            if path == f"repos/mindie-agent/harness/contents/pyproject.toml?ref={rev}":
-                return {
-                    "encoding": "base64",
-                    "size": len(pyproject_bytes),
-                    "sha": git_blob_sha,
-                    "content": base64.b64encode(pyproject_bytes).decode(),
-                }
-            raise AssertionError(f"unexpected GitHub API path: {path}")
-
-        _, components_ref = consumer_contract.load_consumer(consumer_src)
-        had_before = "mindie-harness" in components_ref
-        selected = consumer_contract.validate_release(
-            consumer_src, "mindie-agent/harness", "0.1.0", rev,
-            release_payload, lambda name: asset_bytes[name], fake_fetch,
-        )
-        assert selected == {
-            "repository": "mindie-agent/harness",
-            "version": "0.1.0",
-            "revision": rev,
-        }
-        assert ("mindie-harness" in components_ref) == had_before
-    finally:
-        sys.path.remove(str(scripts_dir))
-
-    # 3. Pre-PR Checklist bench profile gate
     gate_path = scripts_dir / "check_pr_checklist.py"
     spec = importlib.util.spec_from_file_location("bench_pr_gate", gate_path)
     gate = importlib.util.module_from_spec(spec)

@@ -24,6 +24,7 @@ from mindie_bench.host_acceptance.source import source_acceptance
 from mindie_bench.io import digest, sha256_file, tree_hash, write_json
 from mindie_bench.models import TerminalStatus
 from mindie_bench.runner.drivers import driver_for
+from mindie_bench.runner.drivers.dsh import is_resource_warning
 from mindie_bench.runner.handoff_task import Arm, Trial, check_ledger, evidence, prompt
 from mindie_bench.runner.termination import spawn_owned_popen, terminate_process_group
 
@@ -103,18 +104,26 @@ class Native:
     permission_mode: str | None
     reported_input_tokens: int | None
     reported_cache_read_tokens: int | None
+    resource_warnings: int = 0
+    usage_incomplete: bool = False
 
 
 def observe(host: str, path: Path) -> Native:
     driver = None if host == "agy" else driver_for(host)
     session = ""
     complete = delegated = False
+    usage_incomplete = False
     denials = 0
     tokens = inputs = cached = reported_model = permission_mode = None
-    opens = finishes = 0
+    opens = finishes = resource_warnings = 0
     with path.open("rb") as stream:
         for line in stream:
+            if host == "dsh" and is_resource_warning(line.decode("utf-8")):
+                resource_warnings += 1
+                continue
             event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError("native JSONL event is not an object")
             if driver is not None:
                 driver.consume(event, 0.0, 1)
                 opens += int(event.get("type") in {"thread.started", "session"})
@@ -156,7 +165,12 @@ def observe(host: str, path: Path) -> Native:
         trace = driver.trajectory()
         session = trace.native_session_id or ""
         complete = trace.native_completed and not trace.native_error
-        if trace.tokens.complete:
+        usage_incomplete = not trace.tokens.complete
+        # DSH can finish a turn with an empty step_end between metered steps.
+        # Preserve the driver's deduplicated subtotal without inferring the gap.
+        if trace.tokens.complete or (
+            host == "dsh" and (trace.tokens.input_uncached or trace.tokens.input_cached or trace.tokens.output)
+        ):
             tokens = trace.tokens.output
             inputs = trace.tokens.input_uncached + trace.tokens.input_cached
             cached = trace.tokens.input_cached
@@ -172,6 +186,8 @@ def observe(host: str, path: Path) -> Native:
         permission_mode,
         inputs if type(inputs) is int and inputs >= 0 else None,
         cached if type(cached) is int and cached >= 0 else None,
+        resource_warnings,
+        usage_incomplete,
     )
 
 

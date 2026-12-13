@@ -28,6 +28,15 @@ from mindie_bench.scorer.comparator import (
 def parser():
     root = argparse.ArgumentParser(prog="mindie-bench")
     commands = root.add_subparsers(dest="command", required=True)
+    plan = commands.add_parser("task-plan", help="freeze blind incident queues, budgets and private task bindings")
+    plan.add_argument("--repo", type=Path, default=Path("."))
+    plan.add_argument("--output", type=Path, required=True)
+    metrics = commands.add_parser("task-metrics", help="audit first attempts, costs and paired native outcomes")
+    metrics.add_argument("--input", type=Path, required=True, action="append", help="one frozen queue directory")
+    metrics.add_argument("--plan", type=Path, help="original task plan for a complete native study")
+    metrics.add_argument("--host", choices=("codex", "agy", "dsh"), help="predeclared single-host study")
+    metrics.add_argument("--recheck", type=Path, action="append", help="replacement L2 oracle receipts")
+    metrics.add_argument("--output", type=Path, required=True)
     validate = commands.add_parser(
         "validate", help="validate task and experiment contracts without a model call"
     )
@@ -58,13 +67,11 @@ def parser():
     audit.add_argument("--output", type=Path, required=True)
     retrieval = commands.add_parser(
         "component-retrieval",
-        help="execute frozen source-bound queries in the selected first-party component runtime",
+        help="compare frozen queries on the unified Agent and lexical retrieval",
     )
-    retrieval.add_argument("--corpus", type=Path, required=True)
-    retrieval.add_argument("--labels", type=Path, required=True)
+    retrieval.add_argument("--agent-root", type=Path, required=True)
+    retrieval.add_argument("--suite", type=Path, required=True)
     retrieval.add_argument("--output", type=Path, required=True)
-    retrieval.add_argument("--repetitions", type=int, default=3)
-    retrieval.add_argument("--k", type=int, default=3)
     soundness = commands.add_parser("soundness", help="prove base FAIL and gold PASS without a model")
     soundness.add_argument("--task", type=Path, required=True)
     soundness.add_argument("--config", type=Path, required=True)
@@ -73,6 +80,11 @@ def parser():
     proof_mode = soundness.add_mutually_exclusive_group()
     proof_mode.add_argument("--promote", action="store_true")
     proof_mode.add_argument("--recheck", action="store_true", help="save proof only under a new output root")
+    repair = commands.add_parser("verify-patch", help="replay one sealed L2 submission on a CPU worker")
+    for name in ("task", "config", "patch", "output"):
+        repair.add_argument(f"--{name}", type=Path, required=True)
+    for name in ("task", "oracle", "patch"):
+        repair.add_argument(f"--{name}-sha256", required=True)
     demo = commands.add_parser(
         "demo", help="run a fully synthetic end-to-end example with zero model calls"
     )
@@ -109,7 +121,7 @@ def parser():
     frozen.add_argument("--input", type=Path, required=True)
     frozen.add_argument("--output", type=Path, required=True)
     mine = commands.add_parser(
-        "mine", help="discover candidates or compile a hashed source-bound executable L2 recipe"
+        "mine", help="mine current unified corpus nodes or compile a CPU recipe"
     )
     mine.add_argument("--corpus", type=Path, required=True)
     mine.add_argument("--output", type=Path, required=True)
@@ -120,7 +132,7 @@ def parser():
     )
     export.add_argument("--input", type=Path, required=True)
     export.add_argument("--output", type=Path, required=True)
-    export.add_argument("--knowledge-python", type=Path, required=True)
+    export.add_argument("--agent-root", type=Path, required=True)
     export.add_argument("--gitleaks", type=Path, required=True)
     export.add_argument("--tasks-root", "--tasks", dest="tasks_root", type=Path, default=None)
     export.add_argument("--upload-repo", dest="upload_repo", type=str, default=None)
@@ -134,24 +146,11 @@ def parser():
     release.add_argument("--output", type=Path, required=True)
     release.add_argument("--python", default=sys.executable)
     collect = commands.add_parser(
-        "release-collect", help="gate product publication on exact component benchmark evidence"
+        "release-collect", help="check selected benchmark reports and runner revisions across platforms"
     )
     collect.add_argument("--manifest", type=Path, required=True)
     collect.add_argument("--input", type=Path, action="append", required=True)
     collect.add_argument("--output", type=Path, required=True)
-    value = commands.add_parser(
-        "value-collect", help="collect stable product-value tasks and component scenarios"
-    )
-    value.add_argument("--suite", type=Path, required=True)
-    value.add_argument("--manifest", type=Path, required=True)
-    value.add_argument("--output", type=Path, required=True)
-    verify_value = commands.add_parser(
-        "value-verify", help="recompute a release gate from published value observations"
-    )
-    verify_value.add_argument("--suite", type=Path, required=True)
-    verify_value.add_argument("--evidence", type=Path, required=True)
-    verify_value.add_argument("--release-manifest", type=Path)
-    verify_value.add_argument("--output", type=Path)
     replay = commands.add_parser(
         "mechanism-replay",
         help="prepare isolated learner prompt views or evaluate M1-01..M6-01 mechanism decisions",
@@ -159,6 +158,8 @@ def parser():
     replay.add_argument("--case", required=True)
     replay.add_argument("--decision", type=Path)
     replay.add_argument("--prompt-only", action="store_true")
+    replay.add_argument("--before-corpus", type=Path)
+    replay.add_argument("--after-corpus", type=Path)
     replay.add_argument("--output", type=Path, required=True)
     qual_gate = commands.add_parser(
         "qualification-gate",
@@ -169,7 +170,7 @@ def parser():
     qual_gate.add_argument("--output", type=Path, required=True)
     strategy_pilot = commands.add_parser(
         "strategy-selection-pilot",
-        help="judge Section 4.7 B/C strategy-selector decisions; no continuation is executed",
+        help="judge offline strategy decisions against current corpus nodes",
     )
     strategy_pilot.add_argument("--corpus", type=Path, action="append", required=True)
     strategy_pilot.add_argument("--repetitions", type=int, default=2)
@@ -213,6 +214,26 @@ def main(argv=None):
             from mindie_bench.host_acceptance.cli import dispatch_host_accept
 
             return dispatch_host_accept(args)
+        if args.command == "task-plan":
+            from mindie_bench.runner.acceptance_plan import task_plan
+
+            result = task_plan(args.repo)
+            write_json(args.output, result, exclusive=True)
+            print(json.dumps({k: result[k] for k in ("manifest_sha256", "sessions", "session_seconds")}))
+            return 0
+        if args.command == "task-metrics":
+            from mindie_bench.scorer.acceptance import acceptance
+            from mindie_bench.scorer.study import study
+
+            if args.plan:
+                result = study(read_json(args.plan), args.input, host=args.host, rechecks=args.recheck)
+            elif args.host:
+                raise ValueError("--host requires --plan")
+            else:
+                result = acceptance(args.input, rechecks=args.recheck)
+            write_json(args.output, result, exclusive=True)
+            print(json.dumps(result["rows"], ensure_ascii=False))
+            return 0
         if args.command in {"ablation-evaluate", "gate-check"}:
             from mindie_bench.evaluation.ablation import AblationRequest
             from mindie_bench.evaluation.gates import GateRequest
@@ -238,7 +259,10 @@ def main(argv=None):
                 print(json.dumps(result, indent=2, ensure_ascii=False))
                 return 0
             result = run_host_mechanism_replay(
-                args.case, decision_payload=read_json(args.decision)
+                args.case,
+                decision_payload=read_json(args.decision),
+                before_corpus=args.before_corpus,
+                after_corpus=args.after_corpus,
             )
             write_json(args.output, result)
             print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -279,36 +303,6 @@ def main(argv=None):
             write_json(args.output, result)
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0 if result["readiness"]["ready"] else 1
-        elif args.command == "value-collect":
-            from mindie_bench.value_release import collect
-
-            result = collect(suite=args.suite, manifest=args.manifest, output=args.output)
-        elif args.command == "value-verify":
-            from mindie_bench.value_release import (
-                evaluate,
-                verify_publication,
-                write_report,
-            )
-
-            result = (
-                verify_publication(
-                    suite=args.suite, evidence=args.evidence, manifest=args.release_manifest
-                )
-                if args.release_manifest
-                else evaluate(read_json(args.suite), read_json(args.evidence))
-            )
-            if not args.release_manifest:
-                from mindie_bench.value_controls import require_collector_source
-
-                result["collector_source"] = require_collector_source(result["runner_release"])
-            if args.output:
-                write_report(result, args.output)
-                if args.release_manifest:
-                    from mindie_bench.value_publish import write_component_views
-
-                    write_component_views(
-                        result, read_json(args.release_manifest), args.output / "components"
-                    )
         elif args.command == "release-run":
             from mindie_bench.release import run_release_suite
 
@@ -328,6 +322,16 @@ def main(argv=None):
             from mindie_bench.synthetic import demo
 
             result = demo(args.output.resolve())
+        elif args.command == "verify-patch":
+            from mindie_bench.runner.sealed_patch import verify_patch
+
+            result = verify_patch(
+                args.task, ExperimentConfig.load(args.config),
+                task_sha256=args.task_sha256, oracle_sha256=args.oracle_sha256,
+                patch=args.patch, patch_sha256=args.patch_sha256, output=args.output,
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return {"completed_pass": 0, "completed_fail": 1}.get(result["terminal_status"], 2)
         elif args.command == "soundness":
             from mindie_bench.runner.soundness import check_soundness
 
@@ -348,13 +352,7 @@ def main(argv=None):
         elif args.command == "component-retrieval":
             from mindie_bench.evaluation.retrieval import evaluate_retrieval
 
-            result = evaluate_retrieval(
-                args.corpus,
-                args.labels,
-                args.output,
-                repetitions=args.repetitions,
-                k=args.k,
-            )
+            result = evaluate_retrieval(args.agent_root, args.suite, args.output)
         elif args.command in {"run", "matrix", "validate", "coverage", "task-audit"}:
             task_args = args.tasks if isinstance(args.tasks, list) else [args.tasks]
             paths = []
@@ -464,7 +462,7 @@ def main(argv=None):
             result = export_hf(
                 args.input,
                 args.output,
-                knowledge_python=args.knowledge_python,
+                agent_root=args.agent_root,
                 gitleaks=args.gitleaks,
                 tasks_root=args.tasks_root,
                 upload_repo=args.upload_repo,

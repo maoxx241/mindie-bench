@@ -1,0 +1,11 @@
+{
+  "after_reward": 1.0,
+  "before_reward": 0.0,
+  "errors": [],
+  "model_calls": 0,
+  "schema_version": "1.0",
+  "source_commit": "9ccd283e5b6968b0e889cd816efe9a9f442fe33a",
+  "status": "completed",
+  "task_sha256": "6be036bd932d7e86c1484d2e5711ae7291a7d78adb4ae4712fd7c5fd0c53f9af",
+  "tier": "l2"
+}

@@ -8,8 +8,8 @@ budget, and receipt construction once the verifier outcome is known.
   recorded as secondary evidence and never erase `resolved`/`reward`.
 - Unknown remote effects are reported as `UNKNOWN`; the prior business verdict
   remains separately labeled in `business_terminal_status`.
-- Capture admission precedes the summary gateway; failed native admission makes
-  zero C6 calls and never changes the verified business verdict.
+- Seed distillation is private, offline and model-free. Native admission failure
+  never changes the verified business verdict.
 [Timeouts & Locks]
 - Pure in-memory scoring plus bounded gateway settlement inspection; no waits
   or locks are acquired here. A scoring `TimeoutError` is recorded and returned
@@ -21,37 +21,31 @@ budget, and receipt construction once the verifier outcome is known.
 
 from __future__ import annotations
 
-import json
-import platform
 import time
 
-from mindie_bench.evaluation.corpus_linter import CorpusLintRejected
 from mindie_bench.io import digest, tree_hash, write_json
-from mindie_bench.models import TerminalStatus, TrialReceipt, UnknownExternalEffects
-from mindie_bench.runner.drivers import driver_for
-from mindie_bench.runner.dsh_summary import optional_host
-from mindie_bench.runner.gateway import Gateway
+from mindie_bench.models import TerminalStatus, TrialReceipt
 from mindie_bench.runner.phase_budget import lifecycle_overrun
-from mindie_bench.runner.process import stream_process
-from mindie_bench.runner.sandbox import native_command
+from mindie_bench.runner.seed_capture import capture_seed
 from mindie_bench.runner.trial_preflight import native_capture_payload, require_corpus_lint
 from mindie_bench.scorer.metrics import trajectory_metrics
 
 
 def _mark_private_knowledge_unmeasured(primary, auxiliary):
-    """Native Codex shells hide private CLI and direct corpus access from MCP counters."""
+    """A missing private broker journal cannot establish zero knowledge use."""
     measurement = auxiliary["knowledge_measurement"]
     measurement.update(
         observed_named_query_count_lower_bound=measurement["query_count"],
         observed_named_explain_count_lower_bound=measurement["explain_count"],
+        observed_named_preview_count_lower_bound=measurement["preview_calls"],
+        observed_named_page_count_lower_bound=measurement["page_calls"],
+        preview_calls=None,
+        page_calls=None,
         query_count=None,
         explain_count=None,
         basis="native_private_knowledge_unmeasured/1",
         coverage="unmeasured",
-        scope=(
-            "Named MCP events are only a lower bound. Private knowledge_cli.py operations "
-            "(including describe) and direct corpus reads require a separate native trace audit."
-        ),
+        scope="The required private broker journal is unavailable. Named MCP calls give a lower bound.",
     )
     primary.update(
         foreground_knowledge_queries_count=None,
@@ -67,18 +61,15 @@ def _mark_private_knowledge_unmeasured(primary, auxiliary):
         timing_overlaps_or_missing=True,
     )
     timing = auxiliary["tool_timing"]
-    # Preserve native_* observations while withholding totals that omit private CLI calls.
+    # Preserve native_* observations while withholding totals that require the broker.
     for field in ("knowledge", "combined"):
         timing[field] = dict.fromkeys(timing[field]) | {"complete": False}
     timing.update(
         knowledge_measurement_basis=measurement["basis"],
-        remainder_reason="private_cli_and_direct_corpus_access_unmeasured",
+        remainder_reason="missing_knowledge_broker_observation",
         cross_component_overlap_sec=None,
         within_wall_clock=None,
-        scope=(
-            "native_knowledge/native_combined cover named tool events only; "
-            "private CLI calls and direct corpus reads have no measured knowledge duration"
-        ),
+        scope="Native timing covers named tools only. Private broker duration was unavailable.",
     )
 
 
@@ -132,10 +123,11 @@ def score_trial_trajectory(
                 public_root=task_root / "environment",
             )
             write_json(trial_dir / "source_visibility.json", source_visibility, exclusive=True)
+        private_knowledge = "knowledge" in fingerprint.get("components", ())
         if (
             config.backend == "native"
             and gateway
-            and not fingerprint.get("native_product")
+            and (not private_knowledge or gateway.knowledge is not None)
             and (trial_dir / "broker.jsonl").is_file()
         ):
             from mindie_bench.evaluation.broker_knowledge import summarize_broker_knowledge
@@ -150,34 +142,6 @@ def score_trial_trajectory(
                 ),
             )
             write_json(trial_dir / "broker_knowledge.json", broker_knowledge, exclusive=True)
-        knowledge_audit_records = None
-        knowledge_audit_error = None
-        audit_path = trial_dir / "profile" / "knowledge_query_audit.jsonl"
-        if audit_path.is_file():
-            try:
-                knowledge_audit_records = [
-                    json.loads(line)
-                    for line in audit_path.read_text(encoding="utf-8").splitlines()
-                    if line.strip()
-                ]
-            except TimeoutError as exc:
-                knowledge_audit_error = f"{audit_path}: {type(exc).__name__}: {exc}"
-                errors.append(
-                    dict(
-                        stage="scoring",
-                        type=type(exc).__name__,
-                        message=f"knowledge_query_audit unreadable: {knowledge_audit_error}",
-                    )
-                )
-            except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
-                knowledge_audit_error = f"{audit_path}: {type(exc).__name__}: {exc}"
-                errors.append(
-                    dict(
-                        stage="scoring",
-                        type=type(exc).__name__,
-                        message=f"knowledge_query_audit unreadable: {knowledge_audit_error}",
-                    )
-                )
         measured_primary, measured_aux = trajectory_metrics(
             trajectory,
             task,
@@ -186,41 +150,15 @@ def score_trial_trajectory(
             tier=tier,
             source_visibility=source_visibility,
             broker_knowledge=broker_knowledge,
-            knowledge_audit_records=knowledge_audit_records,
-            knowledge_audit_error=knowledge_audit_error,
         )
         primary = dict(measured_primary, **primary)
         auxiliary = dict(measured_aux, **auxiliary)
-        if fingerprint.get("native_product") and config.harness.name == "codex":
+        if config.backend == "native" and private_knowledge and broker_knowledge is None:
             _mark_private_knowledge_unmeasured(primary, auxiliary)
         if any(error["stage"] == "capture" for error in errors):
-            primary["cost_complete"] = False
-            partial = auxiliary.get("capture_provider_tokens", {})
-            primary["tokens"]["indexer_small_model_total"] = sum(
-                partial.get(field, 0) for field in ["input_uncached", "input_cached", "output"]
-            )
-            primary["tokens"]["complete"] = False
-        capture = auxiliary.get("capture")
-        if capture and capture.get("tokens") is not None:
-            metering = capture["tokens"]
-            if (
-                not isinstance(metering.get("total"), int)
-                or metering["total"] < 0
-                or type(metering.get("complete")) is not bool
-            ):
-                raise ValueError("capture adapter has invalid indexer metering")
-            primary["tokens"]["indexer_small_model_total"] = metering["total"]
-            primary["tokens"]["complete"] = primary["tokens"]["complete"] and metering["complete"]
-            capture_cost = capture.get("estimated_cost_usd")
-            if (
-                primary["estimated_cost_usd"] is not None
-                and type(capture_cost) in {int, float}
-                and capture_cost >= 0
-            ):
-                primary["estimated_cost_usd"] += capture_cost
-            else:
-                primary["cost_complete"] = False
-            primary["cost_complete"] = primary["cost_complete"] and metering["complete"]
+            auxiliary["metrics_incomplete"] = True
+        if auxiliary.get("capture_model_calls") == 0:
+            primary["tokens"]["indexer_small_model_total"] = 0
     except Exception as exc:
         errors.append(dict(stage="scoring", type=type(exc).__name__, message=str(exc)))
         auxiliary["metrics_incomplete"] = True
@@ -360,168 +298,48 @@ def run_g3_capture(
     errors,
 ):
     """Run post-verifier G3 capture without replacing the primary verdict."""
+    from mindie_bench.evaluation.edit_scope import instruction_sha256, public_instruction
+
     capture_started = time.monotonic()
     auxiliary["business_terminal_status"] = status.value
     group_config = config.groups[group]
-    public = {
-        "messages": [
-            {"role": "user", "text": (task_root / "instruction.md").read_text(encoding="utf-8")},
-            *trajectory.public_messages,
-        ],
-        "destination": str(profile.corpus),
-        "local_remote": profile.private_env["MINDIE_BENCH_LOCAL_KNOWLEDGE_REMOTE"],
-        "instance_id": task.task.instance_id,
-        "role": task.task.role,
-        "cluster": task.task.cluster,
-        "business_terminal_status": status.value,
-        "task_manifest": dict(
-            instance_id=task.task.instance_id,
-            business_terminal_status=status.value,
-            verifier=primary.get("performance_metrics"),
-            verifier_result=auxiliary.get("verifier", {}).get("result"),
-            benchmark_source_sha256=fingerprint["benchmark_source_sha256"],
-        ),
+    auxiliary["capture_model_calls"] = 0
+    auxiliary["capture"] = {
+        "stage": "native_admission",
+        "native_completed": trajectory.native_completed,
+        "status": "failed",
     }
+    if status != TerminalStatus.PASS or primary.get("reward") != 1 or primary.get("resolved") is not True:
+        raise ValueError("G3 requires a verified passing seed")
+    if not trajectory.native_completed or trajectory.native_error:
+        raise ValueError("G3 requires a completed native foreground turn")
     if config.harness.name != "fixture":
-        try:
-            public["native"] = native_capture_payload(
-                config.harness.name,
-                trajectory,
-                profile,
-                workspace,
-                native_descriptor=(
-                    driver.native_capture_payload() if config.harness.name == "dsh" else None
-                ),
-            )
-        except ValueError as exc:
-            auxiliary["capture"] = dict(
-                status="failed",
-                stage="native_admission",
-                harness=config.harness.name,
-                native_completed=trajectory.native_completed,
-                native_error=trajectory.native_error,
-                error=dict(type=type(exc).__name__, message=str(exc)),
-            )
-            auxiliary["capture_model_calls"] = 0
-            raise
-    corpus_before_capture = tree_hash(profile.corpus)
-    capture_harness = config.harness.model_copy(
-        update={"model": group_config.capture_model or config.harness.model}
+        native_capture_payload(
+            config.harness.name, trajectory, profile, workspace,
+            native_descriptor=driver.native_capture_payload() if config.harness.name == "dsh" else None,
+        )
+    answers = [
+        row["text"].strip() for row in trajectory.public_messages
+        if row.get("role") == "assistant" and isinstance(row.get("text"), str) and row["text"].strip()
+    ]
+    if not answers:
+        raise ValueError("G3 requires a public final assistant answer")
+    public = public_instruction(task_root, task=task)
+    title = " ".join(public.split())[:120]
+    if not title:
+        raise ValueError("G3 cannot distill an empty engineering request")
+    evidence = {
+        "instruction_sha256": instruction_sha256(public),
+        "answer_sha256": digest(answers[-1]),
+        "benchmark_source_sha256": fingerprint["benchmark_source_sha256"],
+        "business_terminal_status": status.value,
+    }
+    auxiliary["capture"]["stage"] = "local_distillation"
+    auxiliary["capture"] = capture_seed(
+        profile=profile, title=title, observation=answers[-1][:4096], evidence=evidence,
+        paths=knowledge_paths, timeout=group_config.capture_timeout_sec,
     )
-    capture_task = task.model_copy(deep=True)
-    capture_task.budget.max_turns = group_config.capture_max_model_calls
-    with Gateway(
-        capture_harness,
-        capture_task,
-        task_root,
-        workspace,
-        trial_dir / "capture_broker.jsonl",
-        use_unix_socket=platform.system() == "Linux",
-    ) as capture_gateway:
-        profile.env.update(
-            MINDIE_BENCH_GATEWAY=capture_gateway.url, ANTHROPIC_BASE_URL=capture_gateway.url
-        )
-        driver_for(config.harness.name).command(profile, capture_harness)
-        summary_context = optional_host(
-            profile,
-            read_paths=knowledge_paths,
-            gateway_port=capture_gateway.port,
-            gateway_socket=capture_gateway.unix_socket,
-        )
-        with summary_context as summary:
-            if summary is not None:
-                profile.env["MINDIE_DSH_STATE_DIR"] = summary.env["MINDIE_DSH_STATE_DIR"]
-            capture = native_command(
-                group_config.capture_command,
-                read=[*knowledge_paths, profile.private_root],
-                write=[profile.root, profile.private_root],
-                cwd=profile.root,
-                policy_path=trial_dir / "capture.sb",
-                gateway_port=capture_gateway.port,
-                gateway_socket=capture_gateway.unix_socket,
-                loopback_client_ports=(summary.port,) if summary is not None else (),
-            )
-            records = []
-            captured = stream_process(
-                capture,
-                env=dict(profile.env, **profile.private_env),
-                cwd=profile.root,
-                prompt=json.dumps(public),
-                output=trial_dir / "capture_events.jsonl",
-                stderr=trial_dir / "capture.stderr",
-                timeout=group_config.capture_timeout_sec,
-                max_bytes=task.budget.max_output_bytes,
-                consume=lambda event, *_: records.append(event),
-                gateway=capture_gateway,
-            )
-        if summary is not None:
-            auxiliary["capture_sdk"] = summary.receipt
-        auxiliary["capture_process"] = dict(
-            returncode=captured.returncode,
-            stop_reason=captured.stop_reason,
-            errors=captured.errors,
-            elapsed_sec=captured.elapsed,
-            started=captured.started,
-        )
-        capture_gateway.finish_inference()
-        errors.extend(captured.errors)
-        if len(records) == 1 and isinstance(records[0], dict):
-            auxiliary["capture"] = records[0]
-        auxiliary["capture_model_calls"] = capture_gateway.model_calls
-        auxiliary["capture_model"] = capture_harness.model
-        auxiliary["capture_provider_tokens"] = capture_gateway.metered_tokens().model_dump()
-        auxiliary["capture_model_delivery_failures"] = capture_gateway.model_delivery_failures
-        if (
-            capture_gateway.unknown
-            or any(record.get("status") == "unknown" for record in records)
-            or (capture_gateway.model_calls and not capture_gateway.metered_tokens().complete)
-        ):
-            raise UnknownExternalEffects("capture inference result is unknown; no retry")
-        if capture_gateway.model_calls and (captured.stop_reason or captured.errors):
-            raise UnknownExternalEffects(
-                "capture interrupted after model admission; reconcile its original receipts"
-            )
-        if (
-            captured.returncode != 0
-            or captured.errors
-            or captured.stop_reason
-            or capture_gateway.infrastructure_error
-            or len(records) != 1
-        ):
-            lint = auxiliary.get("capture", {}).get("corpus_lint", {})
-            if lint.get("status") == "rejected":
-                raise CorpusLintRejected(lint)
-            raise ValueError("required capture failed; inspect its original private receipts")
-        capture_receipt = records[0]
-    if capture_receipt.get("status") != "completed" or not isinstance(
-        capture_receipt.get("tokens"), dict
-    ):
-        raise ValueError(
-            "offline capture adapter did not provide a completion and token receipt"
-        )
-    auxiliary["capture"] = capture_receipt
-    require_corpus_lint(capture_receipt)
-    if auxiliary["capture_model_calls"] and capture_receipt["tokens"].get("total") == 0:
-        raise ValueError("capture inference occurred but its usage was reported as zero")
-    provider_tokens = auxiliary["capture_provider_tokens"]
-    provider_sum = sum(
-        provider_tokens[name] for name in ["input_uncached", "input_cached", "output"]
-    )
-    if (
-        auxiliary["capture_model_calls"]
-        and provider_tokens["complete"]
-        and capture_receipt["tokens"]["total"] != provider_sum
-    ):
-        raise ValueError("capture usage differs from the observed model-provider ledger")
+    require_corpus_lint(auxiliary["capture"])
     auxiliary["captured_corpus_sha256"] = tree_hash(profile.corpus)
-    if (
-        auxiliary["captured_corpus_sha256"] == corpus_before_capture
-        and not (
-            task.task.role == "eval"
-            and isinstance(capture_receipt.get("distill"), dict)
-            and capture_receipt["distill"].get("status") in {"noop", "review_or_unchanged"}
-        )
-    ):
-        raise ValueError("capture adapter reported completion without changing the local corpus")
     auxiliary["captured_corpus_path"] = str(profile.corpus)
     return capture_started

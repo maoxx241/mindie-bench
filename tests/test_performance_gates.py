@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import urllib.request
@@ -22,7 +22,7 @@ from mindie_bench.evaluation.performance import (
     validate_performance,
 )
 from mindie_bench.models import PerformanceContract, TaskSpec, VerifierResult
-from mindie_bench.runner.verifier import parse_verifier
+from mindie_bench.runner.verifier import _local_interpreters, parse_verifier
 
 SHAPES = [hashlib.sha256(value).hexdigest() for value in [b"private-shape-a", b"private-shape-b"]]
 NONCE, ORACLE = "owned-run-nonce-" * 2, "a" * 64
@@ -153,27 +153,20 @@ def test_host_timing_keeps_original_clock_when_operation_patches_time_module(mon
     assert all(sample.ended_ns - sample.started_ns > 1_000_000 for sample in run.samples)
 
 
-def _cpu_torch_python() -> Path:
-    explicit = os.environ.get("MINDIE_BENCH_CPU_PYTHON")
-    candidates = [Path(explicit)] if explicit else []
-    candidates.append(Path("/tmp/mindie-bench-cpu-l2-runtime-20261017/venv/bin/python"))
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    pytest.skip("actual CPU torch control requires MINDIE_BENCH_CPU_PYTHON or CPU torch runtime")
-
-
 def test_actual_cpu_torch_rejects_sync_and_clock_rebinding_before_or_after_execution(tmp_path):
-    interpreter = _cpu_torch_python()
+    interpreter = _local_interpreters().get("MINDIE_BENCH_CPU_PYTHON")
+    if interpreter is None:
+        pytest.skip("set MINDIE_BENCH_CPU_PYTHON to the locked torch CPU interpreter")
     bench = Path(__file__).resolve().parents[1]
     dependency_paths = [
         str(bench / "src"),
-        str(Path(sys.prefix) / "lib/python3.13/site-packages"),
-        str(bench / "tasks/performance/fused-rmsnorm-gate/verifier"),
+        str(bench / "tests/fixtures/performance"),
     ]
     code = f"""
 import importlib.util,json,pathlib,sys,time,types
 sys.path[:0]={dependency_paths!r}
+if sys.version_info[:2] == {sys.version_info[:2]!r}:
+    sys.path.append({sysconfig.get_path("purelib")!r})
 import torch
 from mindie_bench.evaluation.performance import MeasurementGuard
 from comparator_control import reject_oracle_tampering

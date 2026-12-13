@@ -1,0 +1,35 @@
+schema_version = "1.0"
+
+[task]
+instance_id = "incident-66"
+domain_category = "distributed_runtime"
+difficulty = "hard"
+evidence = "verified"
+role = "eval"
+
+[task.source]
+repository = "vllm-project/vllm-ascend"
+fix_commit = "401f159483ae5775313b270028c2881f6dac66fa"
+issue = "https://github.com/vllm-project/vllm-ascend/pull/20726"
+groups = ["G0", "G1", "G2"]
+validation_scope = "CPU multi-rank EPLB load accounting and source-mask collective counts across DBO microbatches"
+
+[mindie_knowledge]
+corpus_id = "ascend"
+knowledge_gradient = "analogical"
+same_origin_task_hashes = []
+analogical_task_hashes = []
+target_files = ["vllm_ascend/distributed/eplb/eplb_state.py"]
+
+[budget]
+max_turns = 100
+max_npu_runs = 6
+timeout_sec = 3600
+verifier_timeout_sec = 180
+
+[edit_scope]
+prefixes = ["vllm_ascend/"]
+
+[environment.l2]
+repo_path = "../../../repositories/vllm-ascend"
+base_commit = "079348d48abd70f1da8e995c22b5a34daff9a2cc"

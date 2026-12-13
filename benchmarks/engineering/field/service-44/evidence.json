@@ -1,0 +1,88 @@
+{
+  "schema": "field-evidence/1",
+  "source": "MindIE-Agent/corpora",
+  "corpus_tree": "9e0088884e846510636a5604fc9865053358e6d7",
+  "scope": "CPU admission replay. Public free_mib is total minus used on the observed A3 dies, in binary units. Model geometry, allocator windows, pressure events and loss are synthetic stress fixtures. No hardware OOM, capacity guarantee or speedup is claimed.",
+  "observations": [
+    {
+      "tool": "npu-smi info",
+      "source": "fleet_inventory3.log",
+      "sha256": "7db581253b852b952380ff4b146a4ef66673f81eefb935d1c20465830f98418b",
+      "lines": [
+        19,
+        32
+      ],
+      "columns": [
+        "NPU",
+        "Chip",
+        "Phy-ID",
+        "HBM used (MB)",
+        "HBM total (MB)"
+      ],
+      "rows": [
+        [
+          0,
+          0,
+          0,
+          3171,
+          65536
+        ],
+        [
+          0,
+          1,
+          1,
+          2885,
+          65536
+        ],
+        [
+          1,
+          0,
+          2,
+          3159,
+          65536
+        ],
+        [
+          1,
+          1,
+          3,
+          2897,
+          65536
+        ]
+      ]
+    }
+  ],
+  "tasks": {
+    "service-44": [
+      {
+        "ref": "mindie://vllm-ascend/_common/unit-vllm-ascend-hbm-memory-hidden-assassins-axioms@2",
+        "sha256": "e79a158756d60149a4ede0a7c1f881e608d0c97fa1ee1cd68f97e187a7248696",
+        "lines": [
+          64,
+          85
+        ],
+        "anchor": "unique live storages",
+        "check": "Check per-rank ownership, equal extra expert placement, GQA pages, communicator slab rounding, aliases, half-open lifetimes and the explicit reserve."
+      },
+      {
+        "ref": "mindie://vllm-ascend/optimizations/speculative-decoding/mtp-kv-state/unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop@2",
+        "sha256": "ed2381140fe10e5edc4442e3e7e1da69ee5373c41faf93fc654ad9c6dfa0ce17",
+        "lines": [
+          77,
+          80
+        ],
+        "anchor": "distinct KV cache layer slots",
+        "check": "The serving build maps repeated draft invocations to separate history slots while retaining just one physical draft weight layer."
+      },
+      {
+        "ref": "mindie://vllm-ascend/runbooks/compilation-and-performance/tiling-and-oom-triage/unit-vllm-ascend-compilation-tiling-whitelists-and-peak-memory-oom-sop@1",
+        "sha256": "99d2d066b264fbed8d28f12639333045eec232d10c0bf24d4b562ab0bbd08b2e",
+        "lines": [
+          80,
+          83
+        ],
+        "anchor": "first real prefill batch",
+        "check": "Cover live prefill and MTP peaks even when the initial profiling run succeeds. The rollback objective is local policy."
+      }
+    ]
+  }
+}

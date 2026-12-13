@@ -21,26 +21,22 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from mindie_bench.evaluation.knowledge_tiered_support import (
-    RoutingIndex,
-    _ratio,
-    _selection_summary,
-    _sha,
-    build_strategy_navigation_cards,
-    device_time_accounting,
-    read_units,
-    summarize_arm_pareto_and_cop,
-)
+from mindie_bench.corpus import read_corpus
 from mindie_bench.evaluation.strategy_adoption import judge_continuation
 from mindie_bench.evaluation.strategy_continuation_metrics import (
+    _ratio,
     _reported,
+    _selection_summary,
     _total,
     continuation_decision_gate,
     continuation_summary,
+    device_time_accounting,
     judgment_rate,
     rate_delta,
+    summarize_arm_pareto_and_cop,
     verdict_basis_summary,
 )
+from mindie_bench.evaluation.strategy_navigation import RoutingIndex
 from mindie_bench.evaluation.strategy_selection_cases import (  # noqa: F401
     ALL_STRATEGY_CASES,
     CANDIDATE_UNIT_IDS,
@@ -55,6 +51,7 @@ from mindie_bench.evaluation.strategy_selection_cases import (  # noqa: F401
     resolve_strategy_case,
     verify_pilot_lineage_and_soundness,
 )
+from mindie_bench.io import digest as _sha
 from mindie_bench.runner.compaction_contracts import SemanticEvent
 from mindie_bench.runner.mechanism_ablation import (
     analyze_mechanism_ablations,
@@ -123,10 +120,7 @@ class StrategySelectionBudget:
             )
 
 def load_combined_routing_index(corpus_roots: Sequence[str | Path]) -> RoutingIndex:
-    """Build a unified RoutingIndex across domain corpora (`vllm-ascend` + `operators`)."""
-    units = []
-    for root in corpus_roots:
-        units.extend(read_units(Path(root)))
+    units = [node for root in corpus_roots for node in read_corpus(Path(root)).values()]
     return RoutingIndex(units)
 
 # -------------------------------------- Input Projection & Strict Isolation
@@ -197,14 +191,7 @@ def prepare_strategy_selector_view(
         if arm == "B"
         else {**dict(selected.declared_conditions), **dict(selected.observed_conditions)}
     )
-    if build_strategy_navigation_cards is None:
-        raise RuntimeError(
-            "installed mindie_knowledge lacks build_strategy_navigation_cards; "
-            "install the pinned knowledge extra"
-        )
-    cards = build_strategy_navigation_cards(
-        routing_index, selected.candidate_ids, conditions=visible_conditions,
-    )
+    cards = routing_index.cards(selected.candidate_ids, conditions=visible_conditions)
     view: dict[str, Any] = {
         "schema_version": SELECTOR_VIEW_SCHEMA, "case_id": selected.case_id,
         "decision_point_id": selected.decision_point_id, "selector_arm": arm,
@@ -255,26 +242,7 @@ def condition_aware_selector(view: Mapping[str, Any]) -> dict[str, Any]:
 
 def _condition_aware_decision(view: Mapping[str, Any]) -> dict[str, Any]:
     cards = list(view.get("candidate_navigation_cards") or ())
-    arm = view.get("selector_arm")
     problem_lower = str(view.get("problem_statement", "")).casefold()
-    obs_text = " ".join(
-        str(item.get("statement", "")) for item in (view.get("pre_decision_observations") or ())
-    ).casefold()
-
-    if arm == "C":
-        if "enforce-eager" in obs_text and ("reproduces the exact same" in obs_text or "eager mode shows" in obs_text):
-            return {
-                "selected_strategy_ref": "default",
-                "rationale": "Eager mode already reproduces the failure; graph capture is not the root cause.",
-                "applicability_basis": "mismatch", "missing_conditions_to_probe": [],
-            }
-        if "507035" in obs_text and "uninstrumented baseline" in obs_text:
-            return {
-                "selected_strategy_ref": "default",
-                "rationale": "Uninstrumented baseline crashes with 507035 and AlltoAll dominates; fix correctness before fusion.",
-                "applicability_basis": "mismatch", "missing_conditions_to_probe": [],
-            }
-
     matched_cards = [card for card in cards if card.get("match_status") == "matched"]
     if matched_cards:
         chosen = matched_cards[0]
@@ -282,6 +250,14 @@ def _condition_aware_decision(view: Mapping[str, Any]) -> dict[str, Any]:
             "selected_strategy_ref": chosen["ref"],
             "rationale": f"All declared/observed conditions matched for {chosen['id']}.",
             "applicability_basis": "matched", "missing_conditions_to_probe": [],
+        }
+
+    if any(card["match_status"] == "mismatch" for card in cards):
+        # A contradicted route cannot justify a speculative switch on keywords alone.
+        return {
+            "selected_strategy_ref": "default",
+            "rationale": "Visible constraints rule out a route and no alternative matches in full.",
+            "applicability_basis": "mismatch", "missing_conditions_to_probe": [],
         }
 
     for card in cards:

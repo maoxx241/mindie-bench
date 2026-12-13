@@ -1,0 +1,13 @@
+diff --git a/vllm_ascend/ops/triton/kda/kda.py b/vllm_ascend/ops/triton/kda/kda.py
+index 0c18fe9..1465af7 100644
+--- a/vllm_ascend/ops/triton/kda/kda.py
++++ b/vllm_ascend/ops/triton/kda/kda.py
+@@ -59,7 +59,7 @@ def chunk_kda_varlen_mixed_continuation(
+         if seq_len <= 0:
+             continue
+         slot = seq_idx if continuation_slot_map is None else int(continuation_slot_map[seq_idx])
+-        h_state = h_init_all[slot].clone()
++        h_state = final_state[slot].clone()
+ 
+         num_chunks = cdiv(seq_len, chunk_size)
+         for chunk_idx in range(num_chunks):

@@ -8,7 +8,7 @@ evidence = "verified"
 repository = "vllm-project/vllm-ascend"
 fix_commit = "4ce367a7d12db55c3dbe9b670eff52b2e14b3b9a"
 issue = "14696"
-validation_scope = "multi-file historical vllm-ascend regression check without workspace test spoilers"
+validation_scope = "CPU PP target-hidden-state allocation and DSpark non-causal SWA storage indices"
 [mindie_knowledge]
 corpus_id = "ascend"
 knowledge_gradient = "near_exact"
@@ -17,8 +17,11 @@ target_files = ["vllm_ascend/models/deepseek_v4/model.py", "vllm_ascend/attentio
 [budget]
 max_turns = 60
 max_npu_runs = 12
-timeout_sec = 600
+timeout_sec = 900
 verifier_timeout_sec = 180
+[edit_scope]
+prefixes = ["vllm_ascend/"]
+
 [environment.l2]
-repo_path = "/Users/maoxx241/code/vllm-ascend"
+repo_path = "../../../repositories/vllm-ascend"
 base_commit = "d8268faea90dd9b999a0a82f6d133751d57b5770"

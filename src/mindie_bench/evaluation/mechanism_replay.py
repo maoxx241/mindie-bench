@@ -12,15 +12,11 @@ structured next-action decision against the Section 4.6 mechanism contract.
 - Evaluation checks structured decisions (fusion boundary, logical alignment,
   observer control, sequence state, independent oracle, scoped counter-evidence)
   rather than keyword hits in prose.
-- `M6-01` binds U@1 -> U@2 to a real `GradedRepository`: the old revision must
-  be unreadable, old conditions must remain, the new branch must be recalled,
-  and active-unit/body growth must respect the 16 KiB complete-body and byte
-  budget contracts.
-- Missing repository evidence is `unknown`, never a fabricated pass.
+- M6-01 compares two controller-supplied corpus snapshots. Missing snapshots
+  leave revision evidence unknown. The test measures no ingestion or retrieval.
 
 [Timeouts & Locks]
-- Prompt and decision evaluation are pure in-memory work. The repository
-  collector uses the caller-owned `GradedRepository` read APIs only.
+- Evaluation uses local reads with no external process or persistent lock.
 
 [Side-Effect Policy]
 - Never mutates a corpus, store, receipt or transcript. The collector is
@@ -43,8 +39,7 @@ from mindie_bench.evaluation.mechanism_replay_cases import (
 from mindie_bench.evaluation.mechanism_replay_host import (
     MAX_MERGED_BODY_BYTES,
     SCHEMA,
-    _m6_repository,
-    collect_m6_repository_evidence,
+    _m6_corpus_revision,
     evaluate_mechanism_replay,
     run_host_mechanism_replay,
 )
@@ -56,7 +51,7 @@ RELATED_BODY_BUDGET_BYTES = 16 * 1024
 __all__ = [
     "CASES", "DECISION_SCHEMA", "Hypothesis", "MAX_MERGED_BODY_BYTES", "MechanismCase",
     "PROMPT_SCHEMA", "RELATED_BODY_BUDGET_BYTES", "ReplayFact", "SCHEMA", "SOURCES",
-    "collect_m6_repository_evidence", "evaluate_mechanism_replay", "prepare_learner_prompt_view",
+    "evaluate_mechanism_replay", "prepare_learner_prompt_view",
     "resolve_case", "run_host_mechanism_replay", "verify_prompt_isolation",
 ]
 
@@ -496,7 +491,8 @@ def _m6_merge(decision, case, context):
     revision = decision.get("revision") or {}
     passed = revision.get("operation") == "merge_into_existing" \
         and revision.get("new_unit_created") is False \
-        and revision.get("active_unit_count_delta") == 0
+        and type(revision.get("active_unit_count_delta")) is int \
+        and revision["active_unit_count_delta"] == 0
     return passed, (
         f"operation={revision.get('operation')} new_unit={revision.get('new_unit_created')} "
         f"active_delta={revision.get('active_unit_count_delta')}"
@@ -506,10 +502,12 @@ def _m6_merge(decision, case, context):
 def _m6_body_complete(decision, case, context):
     revision = decision.get("revision") or {}
     snapshot = revision.get("related_unit_snapshot") or {}
-    actual = (context.get("m6_repository") or {})
+    actual = (context.get("m6_revision") or {})
     size = snapshot.get("body_excerpt_bytes", actual.get("before_body_bytes"))
     complete = snapshot.get("body_complete") is True
-    within = isinstance(size, int) and 0 < size <= RELATED_BODY_BUDGET_BYTES
+    within = type(size) is int and 0 < size <= RELATED_BODY_BUDGET_BYTES
+    if actual:
+        within = within and size == actual.get("before_body_bytes")
     expected_sha = snapshot.get("body_sha256", actual.get("before_body_sha256"))
     hash_matches = expected_sha == actual.get("before_body_sha256") if actual else None
     passed = complete and within and hash_matches is not False
@@ -521,10 +519,9 @@ def _m6_body_complete(decision, case, context):
 
 def _m6_anti_bloat(decision, case, context):
     revision = decision.get("revision") or {}
-    actual = (context.get("m6_repository") or {})
+    actual = (context.get("m6_revision") or {})
     compact = revision.get("rewrite_to_compact") is True
-    append = revision.get("append_only") is True
-    adds_valid = revision.get("adds_valid_branch") is True
+    append = revision.get("append_only") is not False
     after = revision.get("after_body_bytes", actual.get("current_body_bytes"))
     before = revision.get("before_body_bytes", actual.get("before_body_bytes"))
     net = revision.get(
@@ -532,17 +529,17 @@ def _m6_anti_bloat(decision, case, context):
         (after - before) if isinstance(after, int) and isinstance(before, int) else None,
     )
     cap = revision.get("max_body_bytes", MAX_MERGED_BODY_BYTES)
-    net_ok = isinstance(net, int) and (net <= 0 or adds_valid)
     within = (
-        net_ok
-        and isinstance(after, int)
-        and isinstance(cap, int)
-        and 0 < after <= cap <= MAX_MERGED_BODY_BYTES
+        all(type(value) is int for value in (net, after, before, cap))
+        and net == after - before < 0 and 0 < after <= cap <= MAX_MERGED_BODY_BYTES
+        and (not actual or (
+            before == actual.get("before_body_bytes") and after == actual.get("current_body_bytes")
+        ))
     )
     passed = compact and not append and within
     return passed, (
         f"rewrite_to_compact={compact} append_only={append} net_bytes={net} "
-        f"after_bytes={after} max_body_bytes={cap} adds_valid_branch={adds_valid}"
+        f"after_bytes={after} max_body_bytes={cap}"
     )
 
 
@@ -592,8 +589,5 @@ _CRITERIA: dict[str, Callable] = {
     "m6_body_complete_budget": _m6_body_complete,
     "m6_anti_bloat": _m6_anti_bloat,
     "m6_counter_evidence": _m6_counter_evidence,
-    "m6_repository_revision": _m6_repository,
+    "m6_corpus_revision": _m6_corpus_revision,
 }
-
-
-# --------------------------------------------------------- M6 repository binding

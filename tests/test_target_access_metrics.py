@@ -6,6 +6,7 @@ from mindie_bench.scorer.metrics import (
     target_access_observations,
     trajectory_metrics,
 )
+from mindie_bench.scorer.tool_observations import REMOTE_SCHEMA
 
 TARGET = "vllm_ascend/ops/layernorm.py"
 
@@ -16,6 +17,7 @@ def call(identity, command=None, *, turn=1, start=0, end=1, error=False, name="b
     return ToolCall(
         id=identity,
         name=name,
+        component="knowledge" if name in {"kb_query", "kb_explain"} else None,
         arguments=arguments,
         turn=turn,
         started_sec=start,
@@ -42,7 +44,7 @@ def pending_edit_job(*, classification="pending"):
     result.component = "remote-dev"
     result.result_observation = ToolResultObservation(
         source="codex_mcp",
-        result_schema="remote-dev.result.v1",
+        result_schema=REMOTE_SCHEMA,
         classification=classification,
         operation_kind="execution",
         job_id="owned-job",
@@ -55,16 +57,16 @@ def pending_edit_job(*, classification="pending"):
 
 
 def terminal_job(identity="confirmed", *, code=0, classification=None, **changes):
-    result = call(identity, name="remote_job_status", job_id="owned-job", turn=8, start=15, end=16)
+    result = call(identity, name="remote_job", action="status", job_id="owned-job", turn=8, start=15, end=16)
     result.component = "remote-dev"
     result.result_observation = ToolResultObservation(
         source="codex_mcp",
-        result_schema="remote-dev.result.v1",
+        result_schema=REMOTE_SCHEMA,
         classification=classification or ("business_failure" if code else "business_success"),
         operation_kind="observation",
         job_id="owned-job",
         target_id="endpoint-one",
-        remote_status="completed",
+        remote_status="failed" if code else "completed",
         exit_code=code,
         classification_reason="explicit_remote_command_exit",
     ).model_copy(update=changes)
@@ -182,20 +184,20 @@ def test_a_reused_job_identity_for_multiple_execution_calls_is_ambiguous(case):
     assert auxiliary["target_edit_attempts_by_outcome"]["unknown"] == 2
 
 
-@pytest.mark.parametrize("name", ["remote_job_stdin", "remote_job_status", "remote_job_tail"])
 @pytest.mark.parametrize(
-    "arguments",
+    "execution,name,arguments",
     [
-        {"session_id": "owned-job"},
-        {
-            "job_id": "owned-job",
-            "session_id": "owned-job",
-        },
+        ("remote_exec_command", "remote_write_stdin", {"session_id": "owned-job"}),
+        ("remote_bash", "remote_job", {"action": "status", "job_id": "owned-job"}),
+        ("remote_bash", "remote_job", {"action": "output", "job_id": "owned-job"}),
+        ("remote_run_command", "remote_manage_task", {"Action": "status", "TaskId": "owned-job"}),
+        ("remote_Bash", "remote_Task", {"action": "status", "task_id": "owned-job"}),
     ],
 )
 @pytest.mark.parametrize("code", [0, 2])
-def test_terminal_job_argument_aliases_join_only_the_same_result_job(case, name, arguments, code):
+def test_terminal_job_id_joins_the_same_host_family(case, execution, name, arguments, code):
     submitted, confirmed = pending_edit_job(), terminal_job(code=code)
+    submitted.name = execution
     confirmed.name, confirmed.arguments = name, dict(arguments)
     primary, auxiliary = metrics(case, [submitted, confirmed])
     observation = auxiliary["target_access_observations"][0]
@@ -219,7 +221,7 @@ def test_terminal_job_argument_aliases_join_only_the_same_result_job(case, name,
 )
 def test_conflicting_or_wrong_alias_cannot_be_hidden_by_another_success(case, arguments):
     invalid = terminal_job("invalid")
-    invalid.name, invalid.arguments = "remote_job_stdin", dict(arguments)
+    invalid.name, invalid.arguments = "remote_write_stdin", dict(arguments)
     primary, auxiliary = metrics(case, [pending_edit_job(), invalid, terminal_job("valid")])
     assert primary["turns_to_first_target_edit"] is None
     assert auxiliary["target_access_observations"][0]["call_outcome"] == "unknown"
@@ -227,7 +229,7 @@ def test_conflicting_or_wrong_alias_cannot_be_hidden_by_another_success(case, ar
 
 def test_session_alias_cannot_promote_original_unknown(case):
     submitted, confirmed = pending_edit_job(classification="unknown"), terminal_job()
-    confirmed.name, confirmed.arguments = "remote_job_stdin", {"session_id": "owned-job"}
+    confirmed.name, confirmed.arguments = "remote_write_stdin", {"session_id": "owned-job"}
     primary, _ = metrics(case, [submitted, confirmed])
     assert primary["turns_to_first_target_edit"] is None
     assert submitted.result_observation.classification == "unknown"
@@ -329,165 +331,42 @@ def test_extended_expression_flags_do_not_turn_patterns_into_paths(command):
     assert unresolved == []
 
 
-def test_empty_or_unreadable_knowledge_audit_does_not_fall_back_to_trajectory(case):
-    reuse_call = call(
-        "k1",
-        name="knowledge_query",
-        turn=1,
-        start=1,
-        end=2,
-        query="SparseMLA QLI-v2",
-        mode="reuse",
-    )
-    explore_call = call(
-        "k2",
-        name="knowledge_query",
-        turn=2,
-        start=3,
-        end=4,
-        query="SparseMLA QLI-v2 mutator",
-        mode="explore",
-    )
-    _primary, empty = metrics(case, [reuse_call, explore_call])
-    empty_audit = trajectory_metrics(
-        Trajectory(calls=[reuse_call, explore_call]),
-        case["spec"].model_copy(deep=True),
-        case["config"].harness,
-        20,
-        tier="l3",
-        knowledge_audit_records=[],
-    )[1]["rsi_exploration"]
-    broken = trajectory_metrics(
-        Trajectory(calls=[reuse_call, explore_call]),
-        case["spec"].model_copy(deep=True),
-        case["config"].harness,
-        20,
-        tier="l3",
-        knowledge_audit_error="/tmp/profile/knowledge_query_audit.jsonl: JSONDecodeError: boom",
-    )[1]["rsi_exploration"]
-    assert empty["rsi_exploration"]["basis"] == "tool_trajectory/1"
-    assert empty_audit["basis"] == "server_audit_log/1"
-    assert empty_audit["reuse_calls_count"] == 0
-    assert empty_audit["explore_calls_count"] == 0
-    assert broken["basis"] == "server_audit_log_unreadable/1"
-    assert broken["reuse_calls_count"] is None
-    assert broken["explore_calls_count"] is None
-    assert "JSONDecodeError" in broken["error"]
-    malformed = trajectory_metrics(
-        Trajectory(calls=[reuse_call, explore_call]),
-        case["spec"].model_copy(deep=True),
-        case["config"].harness,
-        20,
-        tier="l3",
-        knowledge_audit_records=["not-an-object", 3, None],
-    )[1]["rsi_exploration"]
-    assert malformed["basis"] == "server_audit_log_unreadable/1"
-    assert malformed["reuse_calls_count"] is None
-    assert malformed["explore_calls_count"] is None
-    assert "not objects" in malformed["error"]
-    empty_object = trajectory_metrics(
-        Trajectory(calls=[reuse_call, explore_call]),
-        case["spec"].model_copy(deep=True),
-        case["config"].harness,
-        20,
-        tier="l3",
-        knowledge_audit_records=[{}],
-    )[1]["rsi_exploration"]
-    missing_mode = trajectory_metrics(
-        Trajectory(calls=[reuse_call, explore_call]),
-        case["spec"].model_copy(deep=True),
-        case["config"].harness,
-        20,
-        tier="l3",
-        knowledge_audit_records=[{"operation": "query"}],
-    )[1]["rsi_exploration"]
-    bogus_mode = trajectory_metrics(
-        Trajectory(calls=[reuse_call, explore_call]),
-        case["spec"].model_copy(deep=True),
-        case["config"].harness,
-        20,
-        tier="l3",
-        knowledge_audit_records=[{"effective_mode": "bogus"}],
-    )[1]["rsi_exploration"]
-    mixed = trajectory_metrics(
-        Trajectory(calls=[reuse_call, explore_call]),
-        case["spec"].model_copy(deep=True),
-        case["config"].harness,
-        20,
-        tier="l3",
-        knowledge_audit_records=[{"mode": "reuse"}, {}],
-    )[1]["rsi_exploration"]
-    measured = trajectory_metrics(
-        Trajectory(calls=[reuse_call, explore_call]),
-        case["spec"].model_copy(deep=True),
-        case["config"].harness,
-        20,
-        tier="l3",
-        knowledge_audit_records=[{"mode": "reuse"}, {"effective_mode": "explore"}],
-    )[1]["rsi_exploration"]
-    for obs in (empty_object, missing_mode, bogus_mode, mixed):
-        assert obs["basis"] == "server_audit_log_unreadable/1"
-        assert obs["reuse_calls_count"] is None
-        assert obs["explore_calls_count"] is None
-    assert "unusable mode" in empty_object["error"]
-    assert measured["basis"] == "server_audit_log/1"
-    assert measured["reuse_calls_count"] == 1
-    assert measured["explore_calls_count"] == 1
-    for records in (
-        [{"effective_mode": [], "mode": "reuse"}],
-        [{"effective_mode": {}, "mode": "reuse"}],
-        [{"effective_mode": {"k": 1}}],
-        [{"mode": ["reuse"]}],
-        [{"effective_mode": False, "mode": "reuse"}],
-        [{"effective_mode": 0, "mode": "reuse"}],
-        [{"effective_mode": "reuse", "mode": []}],
-        [{"effective_mode": "reuse", "mode": {}}],
-        [{"effective_mode": "reuse", "mode": ["explore"]}],
-    ):
-        typed = trajectory_metrics(
-            Trajectory(calls=[reuse_call, explore_call]),
-            case["spec"].model_copy(deep=True),
-            case["config"].harness,
-            20,
-            tier="l3",
-            knowledge_audit_records=records,
-        )[1]["rsi_exploration"]
-        assert typed["basis"] == "server_audit_log_unreadable/1"
-        assert typed["reuse_calls_count"] is None
-        assert typed["explore_calls_count"] is None
+def test_kb_query_modes_require_verified_receipts(case):
+    def query(identity, mode):
+        entry = call(identity, name="kb_query", query="SparseMLA", mode=mode)
+        entry.result_observation = ToolResultObservation(
+            source="codex_mcp", classification="success", operation_kind="knowledge",
+            result_schema="mindie-kb-query-result/3", mcp_is_error=False, classification_reason="kb_receipt_completed",
+        )
+        return entry
 
-
-def test_rsi_reuse_to_explore_observations_and_g4_group(case):
-    from mindie_bench.models import Group
-
-    assert Group.G4.value == "G4"
-    reuse_call = call(
-        "k1",
-        name="knowledge_query",
-        turn=1,
-        start=1,
-        end=2,
-        query="SparseMLA QLI-v2",
-        mode="reuse",
-    )
-    explore_call = call(
-        "k2",
-        name="knowledge_query",
-        turn=2,
-        start=3,
-        end=4,
-        query="SparseMLA QLI-v2 mutator",
-        mode="explore",
-        bottleneck_summary={"layer": "SparseMLA", "tensor_moves": 3},
-        goal="reduce TPOT below 18 ms",
-    )
-    _primary, auxiliary = metrics(case, [reuse_call, explore_call])
+    failed = query("rejected", "explore")
+    failed.is_error = True
+    unrelated = query("another-server", "reuse")
+    unrelated.component = None
+    nav = query("r", "reuse")
+    expl = query("e", "explore")
+    _, auxiliary = metrics(case, [
+        failed, unrelated, nav, call("pending", name="kb_query", mode="explore"), expl,
+        call("opaque", command="mindie-agent kb query --mode explore --json"),
+    ])
     obs = auxiliary["rsi_exploration"]
-    assert obs["transitioned_reuse_to_explore"] is True
-    assert obs["reuse_calls_count"] == 1
-    assert obs["explore_calls_count"] == 1
     assert obs["mode_sequence"] == ["reuse", "explore"]
-    assert obs["explore_calls"][0]["has_bottleneck_summary"] is True
-    assert obs["explore_calls"][0]["goal"] == "reduce TPOT below 18 ms"
+    assert obs["transitioned_reuse_to_explore"] is True
+    assert obs["reuse_calls_count"] == obs["explore_calls_count"] == 1
+    assert obs["explore_calls"] == [
+        {"tool": "kb_query", "requested_mode": "explore", "call_id": "e", "turn": 1}
+    ]
+    assert auxiliary["knowledge_queries_count"] == 4
 
 
+def test_kb_query_invalid_mode_is_not_interpreted_as_reuse(case):
+    entry = call("bad", name="kb_query", query="a", mode="unsupported")
+    entry.result_observation = ToolResultObservation(
+        source="codex_mcp", classification="success", operation_kind="knowledge",
+        result_schema="mindie-kb-query-result/3", mcp_is_error=False, classification_reason="kb_receipt_completed",
+    )
+    obs = metrics(case, [entry])[1]["rsi_exploration"]
+    assert obs["mode_sequence"] == []
+    assert obs["unknown_mode_count"] == 1
+    assert obs["reuse_calls_count"] == obs["explore_calls_count"] == 0

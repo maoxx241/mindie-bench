@@ -151,3 +151,54 @@ def test_symlinked_destination_still_reattaches_and_cleans_up(hosted_repo, tmp_p
     slot.cleanup()
     assert not (tmp_path / "real" / "trial" / "workspace").exists()
     assert git(repo, "worktree", "list") == before
+
+
+def test_incident_preserves_checkout_and_hides_history(hosted_repo, tmp_path):
+    from pathlib import Path
+
+    from mindie_bench.models import TaskSpec
+    from mindie_bench.runner.repository_incident import RepositoryIncident, prompt
+
+    repo, rev = hosted_repo
+    (repo / "module.py").write_text("user edit\n")
+    original = git(repo, "status", "--porcelain")
+    task = Path(__file__).resolve().parents[1] / "tasks/zh-vague/incident-82"
+    spec = TaskSpec.load(task)
+    spec.environment["l2"] = SourceEnvironment(repo_path=str(repo), base_commit=rev)
+    snapshot = RepositoryIncident(task, repo, tmp_path / "view", tmp_path / "private", spec)
+    work = snapshot.prepare()
+    assert (work / "module.py").read_text().strip() == "VALUE = 1"
+    assert not (work / ".git").exists()
+    assert all(not (work / name).exists() for name in HARNESS_CONFIG_PATHS)
+    note = prompt(task, work, spec)
+    assert note.split("</environment>\n\n")[1] == (task / "instruction.md").read_text(encoding="utf-8").strip()
+    assert "mtp.py" not in note and "2700" in note
+    assert not (work / "observations.json").stat().st_mode & 0o222
+    (work / "module.py").write_bytes(b"VALUE = 4\n")
+    (work / "next.py").write_bytes(b"NEXT = 1\n")
+    patch = tmp_path / "answer.diff"
+    assert snapshot.submit(patch) == ["module.py", "next.py"]
+    assert b"observations" not in patch.read_bytes()
+    assert git(repo, "status", "--porcelain") == original
+    assert (repo / "module.py").read_text().strip() == "user edit"
+
+
+def test_incident_rejects_altered_public_evidence(hosted_repo, tmp_path):
+    from pathlib import Path
+
+    from mindie_bench.models import TaskSpec
+    from mindie_bench.runner.repository_incident import RepositoryIncident
+
+    repo, rev = hosted_repo
+    root = Path(__file__).resolve().parents[1] / "tasks/zh-vague/incident-81"
+    spec = TaskSpec.load(root)
+    spec.environment["l2"] = SourceEnvironment(repo_path=str(repo), base_commit=rev)
+    with pytest.raises(ValueError, match="intersects"):
+        RepositoryIncident(root, repo, tmp_path / "view", tmp_path / "view/index", spec)
+    view = RepositoryIncident(root, repo, tmp_path / "view", tmp_path / "private", spec)
+    obs = view.prepare() / "observations.json"
+    obs.chmod(0o600)
+    obs.write_text("{}")
+    with pytest.raises(ValueError, match="observations"):
+        view.submit(tmp_path / "answer.diff")
+    assert not (tmp_path / "answer.diff").exists()

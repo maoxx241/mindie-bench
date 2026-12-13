@@ -1,0 +1,22 @@
+--- a/vllm_ascend/models/qwen4_exp/mtp.py
++++ b/vllm_ascend/models/qwen4_exp/mtp.py
+@@ -70,6 +70,19 @@
+     vllm_config: VllmConfig,
+     mtp_start_layer_idx: int,
+ ) -> VllmConfig:
++    from vllm.transformers_utils.config import iter_rope_parameters
++
++    spec = vllm_config.speculative_config
++    draft = spec.draft_model_config if spec is not None else None
++    if draft is not None and spec.target_model_config is not None and "Qwen4ExpMTP" in (draft.architectures or []):
++        text = draft.hf_text_config
++        desired = spec.target_model_config.max_model_len
++        size = getattr(text, "max_position_embeddings", None)
++        scaled = any(layer.get("rope_type", "default") != "default" for layer in iter_rope_parameters(text))
++        if not scaled and size is not None and size < desired:
++            text.max_position_embeddings = desired
++            if draft.max_model_len < desired:
++                draft.max_model_len = desired
+     draft_vllm_config = _upstream_make_draft_vllm_config(
+         vllm_config,
+         mtp_start_layer_idx,

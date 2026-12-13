@@ -1,7 +1,7 @@
 """[Role] Publish a fully tested release from a verified private draft.
 
 [Invariants] Public releases are never edited. A new tag is created only by the
-final publish operation, after old-client upgrade and downloaded-asset validation.
+final publish operation, after installed-wheel smoke and downloaded-asset validation.
 An uncertain write is read back before any further action, never blindly replayed.
 [Timeouts & Locks] Each network call is bounded; the reusable workflow serializes releases.
 [Side-Effect Policy] Creates a draft, uploads artifacts, then publishes once.
@@ -15,7 +15,7 @@ import os
 import re
 from pathlib import Path
 
-from consumer_contract import validate_evidence, validate_release
+from release_evidence import REPOSITORY, packages, validate_directory, validate_evidence
 from release_transport import GitHub
 
 
@@ -46,7 +46,7 @@ def remove_private_asset(api, tag, revision, release_id, asset_id):
         raise ValueError("private asset deletion was not observed")
 
 
-def verify_remote(api, release, *, consumer, version, revision):
+def verify_remote(api, release, *, version, revision, expected):
     if release["tag_name"] != "v" + version or release.get("prerelease"):
         raise ValueError("release identity differs from the candidate")
     rows = release["assets"]
@@ -64,37 +64,38 @@ def verify_remote(api, release, *, consumer, version, revision):
     for filename, digest in sums.items():
         if api.asset_digest(assets[filename]) != digest:
             raise ValueError(f"uploaded artifact digest mismatch: {filename}")
-    # Draft URLs and uncreated tag refs are unavailable to an ordinary client.
-    # Adapt those reads, preserving the client's exact validation implementation.
-    advertised = dict(release, draft=False)
+    if any(sums[name] != expected[name] for name in packages(version)):
+        raise ValueError("uploaded package bytes differ from the tested candidate")
+    if release["draft"]:
+        if sums != expected or release.get("target_commitish") != revision:
+            raise ValueError("private release differs from the tested candidate")
+        return
+    tag = api.api(f"{api.prefix}/git/ref/tags/v{version}")["object"]
+    for _ in range(8):
+        if tag["type"] != "tag":
+            break
+        tag = api.api(f"{api.prefix}/git/tags/{tag['sha']}")["object"]
+    if tag["type"] != "commit" or tag["sha"] != revision:
+        raise ValueError("published tag differs from the tested revision")
 
-    def fetch(path):
-        if path == f"{api.prefix}/git/ref/tags/v{version}" and release["draft"]:
-            return {"object": {"type": "commit", "sha": revision}}
-        return api.api(path)
 
-    validate_release(consumer, api.repository, version, revision, advertised, read, fetch)
-
-
-def publish(api, directory, *, consumer, version, revision):
+def publish(api, directory, *, version, revision):
+    if api.repository != REPOSITORY:
+        raise ValueError("only the benchmark repository can be published")
     directory = Path(directory)
-    files = sorted(path for path in directory.iterdir()
-                   if path.is_file() and not path.name.startswith("."))
-    local = {path.name: path for path in files}
-    rows = [dict(name=path.name, size=path.stat().st_size) for path in files]
-    validate_evidence(api.repository, version, revision, rows,
-                      lambda filename: local[filename].read_bytes())
+    expected = validate_directory(directory, version, revision)
+    files = sorted(directory.iterdir())
     tag = "v" + version
     release = api.release(tag)
     if release is not None and not release["draft"]:
-        verify_remote(api, release, consumer=consumer, version=version, revision=revision)
+        verify_remote(api, release, version=version, revision=revision, expected=expected)
         if release.get("immutable") is not True:
             raise ValueError("the existing public release is not immutable")
         return dict(status="already_published", tag=tag, revision=revision)
     api.require_new_version(version)
     expected_marker = marker(revision)
     if release is None:
-        body_file = local.get("release-notes.md", local["benchmark-results.md"])
+        body_file = directory / "release-notes.md"
         try:
             release = api.create(tag, revision, body_file.read_text(encoding="utf-8")
                                  + "\n\n" + expected_marker)
@@ -105,15 +106,15 @@ def publish(api, directory, *, consumer, version, revision):
     release_id = release["id"]
     release = owned_draft(api, tag, revision, release_id)
     for row in release["assets"]:
-        if row["name"] not in local:
+        if row["name"] not in expected and row["name"] != "SHA256SUMS":
             remove_private_asset(api, tag, revision, release_id, row["id"])
     for path in files:
         release = owned_draft(api, tag, revision, release_id)
         existing = next((row for row in release["assets"] if row["name"] == path.name), None)
         if existing is not None:
             with path.open("rb") as stream:
-                expected = hashlib.file_digest(stream, "sha256").hexdigest()
-            if existing.get("state") == "uploaded" and api.asset_digest(existing) == expected:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if existing.get("state") == "uploaded" and api.asset_digest(existing) == digest:
                 continue
             # Reports may legitimately change when a failed run repeats the
             # same source. Only this transaction's still-private draft changes.
@@ -129,7 +130,7 @@ def publish(api, directory, *, consumer, version, revision):
                 if api.asset_digest(existing) != hashlib.file_digest(stream, "sha256").hexdigest():
                     raise
     release = owned_draft(api, tag, revision, release_id)
-    verify_remote(api, release, consumer=consumer, version=version, revision=revision)
+    verify_remote(api, release, version=version, revision=revision, expected=expected)
     api.create_tag(version, revision)
     try:
         api.publish(release["id"])
@@ -140,7 +141,7 @@ def publish(api, directory, *, consumer, version, revision):
     observed = api.api(f"{api.prefix}/releases/{release_id}")
     if observed is None or observed["draft"]:
         raise ValueError("formal publication was not observed")
-    verify_remote(api, observed, consumer=consumer, version=version, revision=revision)
+    verify_remote(api, observed, version=version, revision=revision, expected=expected)
     if observed.get("immutable") is not True:
         raise ValueError("publication succeeded but immutable-release enforcement is missing")
     return dict(status="published", tag=tag, revision=revision)
@@ -148,7 +149,7 @@ def publish(api, directory, *, consumer, version, revision):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("repository", "version", "revision", "assets", "consumer"):
+    for name in ("repository", "version", "revision", "assets"):
         parser.add_argument("--" + name, required=True)
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
@@ -156,7 +157,7 @@ def main():
     from release_key import SECRET
     if not os.environ.get(SECRET):
         raise ValueError("the main-only release deploy key is unavailable")
-    print(json.dumps(publish(GitHub(args.repository), args.assets, consumer=args.consumer,
+    print(json.dumps(publish(GitHub(args.repository), args.assets,
                              version=args.version, revision=args.revision), sort_keys=True))
 
 

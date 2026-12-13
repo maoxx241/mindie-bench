@@ -57,7 +57,6 @@ from mindie_bench.scorer.target_access import (  # noqa: F401
     _call_outcome,
     _duration_profile,
     _edit_metrics,
-    _job_argument_identity,
     _npu_test_call,
     _pending_job_outcomes,
     _validation_tail,

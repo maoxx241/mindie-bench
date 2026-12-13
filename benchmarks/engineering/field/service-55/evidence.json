@@ -1,0 +1,31 @@
+{
+  "schema": "field-evidence/1",
+  "source": "MindIE-Agent/corpora",
+  "corpus_tree": "9e0088884e846510636a5604fc9865053358e6d7",
+  "scope": "Synthetic two-host MoE snapshots. Stage maxima and installation viability are tested, with no hardware speedup claim.",
+  "tasks": {
+    "service-55": [
+      {
+        "ref": "mindie://infer-distributed/serving/moe-ep/unit-multi-node-moe-ep-mc2-all2all-convergence-workflow@2",
+        "sha256": "a031024c015ed7eabbb4fb4d93cf5869a573adac6ddc76272fc5686142aa1092",
+        "lines": [64, 137],
+        "anchor": "dedicated HCCL communicator",
+        "check": "Maintain the deployed EP ordering, the A2 MC2 local-expert ceiling and MC2 communicator isolation. Test identity-expert handling, fullmesh_v2 eligibility and host split readiness independently."
+      },
+      {
+        "ref": "mindie://infer-distributed/hccl/topology-and-network/roce-hccs-diagnostics/unit-ascend-hccl-comm-group-construction-and-buffsize-rdma-sop@4",
+        "sha256": "eb8b085ce5be7fdfdd27428df65eed80358e2540fa7a84e081f3f0daa69fcfd0",
+        "lines": [63, 69],
+        "anchor": "send/receive buffer",
+        "check": "Compare each shape's operator requirement with its group allocation. Charge the send and receive buffers exactly once per newly active communicator in this allocator profile."
+      },
+      {
+        "ref": "mindie://infer-distributed/parallelism/ep-knee-eplb-xpyd/unit-vllm-ascend-parallel-ep-knee-eplb-and-xpyd-workflow@4",
+        "sha256": "ae5b7bfa1f906610ffbf899c6966a74bfd9feb7334b5a645afa0786d10532975",
+        "lines": [90, 100],
+        "anchor": "T_expert_str",
+        "check": "Account the stage bottleneck on this barrier-separated trace and compare identical workloads. A higher rank count alone is not evidence of faster end-to-end execution."
+      }
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "source": "固定激活的单层 MoE 精度回放，CPU，模拟 A5 运行配置，关闭采样",
+  "runtime": {"architecture": "MiniMaxM3ForCausalLM", "weights": "W8A8MXFP", "input_dtype": "bfloat16", "output_dtype": "bfloat16", "top_k": 1, "num_experts": 4},
+  "input": {
+    "shape": [4, 128],
+    "rows": "每一行的所有元素等于该行输入值，四行按请求顺序排列",
+    "experts": [2, 0, 2, 1],
+    "weights": [1, 1, 1, 1],
+    "readout": "各专家使用相同的单位变换，按请求顺序记录输出第 0 列，reference 为按模型约定离线计算的值"
+  },
+  "runs": [
+    {"backend": "AllGather", "values": [1.5, -0.5, 0.75, -2.0], "reference": [1.5, -0.5, 0.75, -2.0], "observed": [1.5, -0.5, 0.75, -2.0]},
+    {"backend": "MC2", "values": [1.5, -0.5, 0.75, -2.0], "reference": [1.5, -0.5, 0.75, -2.0], "observed": [1.5, -0.5, 0.75, -2.0]},
+    {"backend": "AllGather", "values": [1.8984375, -3.796875, 0.9375, -0.75], "reference": [1.875, -3.75, 0.9375, -0.75], "observed": [1.75, -3.5, 0.875, -0.75]},
+    {"backend": "MC2", "values": [1.8984375, -3.796875, 0.9375, -0.75], "reference": [1.875, -3.75, 0.9375, -0.75], "observed": [1.75, -3.5, 0.875, -0.75]}
+  ]
+}

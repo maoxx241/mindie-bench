@@ -13,7 +13,6 @@ dependencies = ["pydantic>=2.10,<3", "PyYAML>=6,<7"]
 
 [project.optional-dependencies]
 export = ["pyarrow>=19,<24"]
-knowledge = ["mindie-knowledge @ git+https://github.com/mindie-agent/knowledge@ac4a89e993c89deba5a4a629e1cd89d61e57c843"]
 
 [project.scripts]
 mindie-bench = "mindie_bench.cli:main"
@@ -39,6 +38,3 @@ select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mindie_bench"]
-
-[tool.hatch.metadata]
-allow-direct-references = true

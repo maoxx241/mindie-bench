@@ -1,0 +1,31 @@
+{
+  "schema": "field-evidence/1",
+  "source": "MindIE-Agent/corpora",
+  "corpus_tree": "9e0088884e846510636a5604fc9865053358e6d7",
+  "scope": "Synthetic profiles for a greedy recurrent model. The estimate is confined to complete observed cycles at fixed output demand, not a live accelerator measurement.",
+  "tasks": {
+    "service-16": [
+      {
+        "ref": "mindie://vllm-ascend/optimizations/speculative-decoding/mtp-kv-state/unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop@2",
+        "sha256": "ed2381140fe10e5edc4442e3e7e1da69ee5373c41faf93fc654ad9c6dfa0ce17",
+        "lines": [77, 94],
+        "anchor": "state snapshots",
+        "check": "Validate disjoint per-invocation KV storage, checkpoint capacity, accepted-state restoration and separate graph callables and static buffers under the exposed runner."
+      },
+      {
+        "ref": "mindie://vllm-ascend/optimizations/speculative-decoding/rejection-and-metrics/unit-vllm-ascend-spec-decode-entropy-threshold-and-step-token-metrics-sop@1",
+        "sha256": "85fda39d0e931c8fc646f9d6504c48e5e7039d170d63bb77e8f41d5e2d8cc3e1",
+        "lines": [65, 75],
+        "anchor": "effective_tpot_ms",
+        "check": "Use a complete synchronized cycle and actual emitted tokens under strict greedy verification. Discard incomplete profiles or different control sequence digests."
+      },
+      {
+        "ref": "mindie://infer-distributed/parallelism/ep-knee-eplb-xpyd/unit-vllm-ascend-parallel-ep-knee-eplb-and-xpyd-workflow@4",
+        "sha256": "ae5b7bfa1f906610ffbf899c6966a74bfd9feb7334b5a645afa0786d10532975",
+        "lines": [102, 110],
+        "anchor": "first j draft tokens accepted",
+        "check": "Model the accepted prefix, verification row count and batch reversal independently across the served shapes."
+      }
+    ]
+  }
+}

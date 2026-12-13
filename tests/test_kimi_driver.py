@@ -71,12 +71,22 @@ def test_mcp_tool_stream_preserves_component_attribution():
     assert len(trajectory.calls) == 1
     call = trajectory.calls[0]
     assert call.name == "echo"
-    assert call.component == "knowledge"
+    assert call.component is None  # An unrelated MCP echo is not a MindIE KB operation.
     assert call.arguments == {"text": "hi"}
     assert call.ended_sec is not None
     remote = replay("mcp_tool.jsonl", {"probe": "remote-dev"})
     assert remote.calls[0].name == "remote_echo"
     assert remote.calls[0].component == "remote-dev"
+
+
+def test_unified_query_is_attributed_to_knowledge():
+    driver = KimiDriver()
+    driver.server_components = {"mindie": "knowledge"}
+    lines = (FIXTURES / "mcp_tool.jsonl").read_text(encoding="utf-8").splitlines()
+    for index, line in enumerate(lines):
+        driver.consume(json.loads(line.replace("mcp__probe__echo", "mcp__mindie__kb_query")), float(index), 0)
+    call, = driver.trajectory().calls
+    assert (call.name, call.component) == ("kb_query", "knowledge")
 
 
 def test_retry_failure_stream_never_completes():

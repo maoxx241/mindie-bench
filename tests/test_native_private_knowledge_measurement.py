@@ -7,17 +7,18 @@ from mindie_bench.scorer.components import summarize_five_components
 from mindie_bench.scorer.metrics import summarize
 
 
-@pytest.mark.parametrize("native_product,named_calls", [(True, False), (True, True), (False, True)])
-def test_private_cli_coverage_survives_scoring_and_aggregation(
-    case, tmp_path, native_product, named_calls
+@pytest.mark.parametrize("requires_broker,named_calls", [(True, False), (True, True), (False, True)])
+def test_knowledge_coverage_with_missing_private_journal_survives_aggregation(
+    case, tmp_path, requires_broker, named_calls
 ):
     driver = CodexDriver()
+    driver.server_components = {"knowledge": "knowledge"}
     item = {
         "id": "item_28",
         "type": "command_execution",
         "command": (
-            "python -I /plugin/scripts/knowledge_cli.py knowledge_query <<'JSON'\n"
-            '{"query":"missing invariant","domain":"vllm-ascend"}\nJSON'
+            "mindie-agent kb query --input-file - <<'JSON'\n"
+            '{"query":"missing invariant","navigation_only":true}\nJSON'
         ),
         "status": "in_progress",
     }
@@ -31,13 +32,13 @@ def test_private_cli_coverage_survives_scoring_and_aggregation(
         1,
     )
     if named_calls:
-        for index, operation in enumerate(("knowledge_query", "knowledge_explain")):
+        for index, operation in enumerate(("kb_query", "kb_explain")):
             named = dict(
                 id=f"named_{index}",
                 type="mcp_tool_call",
                 server="knowledge",
                 tool=operation,
-                arguments={"query": "invariant"} if index == 0 else {"ref": "rule@abc123"},
+                arguments={"query": "invariant"} if index == 0 else {"refs": ["unit-rule@1"]},
             )
             driver.consume({"type": "item.started", "item": named}, 2 + index / 4, 1)
             driver.consume(
@@ -64,7 +65,7 @@ def test_private_cli_coverage_survives_scoring_and_aggregation(
         }
     )
     errors = []
-    fingerprint = {"native_product": {"harness": "codex"}} if native_product else {}
+    fingerprint = {"components": ["knowledge"] if requires_broker else []}
     result = score_trial_trajectory(
         driver=driver,
         gateway=None,
@@ -92,11 +93,15 @@ def test_private_cli_coverage_survives_scoring_and_aggregation(
     assert primary["tokens"]["input_uncached"] == 10
     timing = auxiliary["tool_timing"]
     assert timing["native_knowledge"]["observed_union_sec"] == (0.5 if named_calls else 0)
-    if native_product:
+    if requires_broker:
         assert primary["foreground_knowledge_queries_count"] is None
         assert primary["foreground_knowledge_explains_count"] is None
         assert primary["knowledge_query_sec"] is None
         assert primary["llm_and_exploration_sec"] is None
+        assert auxiliary["knowledge_measurement"]["preview_calls"] is None
+        assert auxiliary["knowledge_measurement"]["page_calls"] is None
+        assert auxiliary["knowledge_measurement"]["observed_named_page_count_lower_bound"] == 0
+        assert auxiliary["knowledge_measurement"]["observed_named_preview_count_lower_bound"] == 0
         assert auxiliary["knowledge_queries_count"] is None
         assert auxiliary["knowledge_explains_count"] is None
         assert auxiliary["knowledge_measurement"]["observed_named_query_count_lower_bound"] == int(
@@ -113,7 +118,7 @@ def test_private_cli_coverage_survives_scoring_and_aggregation(
         assert primary["knowledge_query_sec"] == 0.5
         assert primary["llm_and_exploration_sec"] == 2.5
     receipt = TrialReceipt(
-        trial_id="private-cli",
+        trial_id="private-broker",
         instance_id="task",
         repetition=1,
         tier="l2",
@@ -134,7 +139,7 @@ def test_private_cli_coverage_survives_scoring_and_aggregation(
     assert observed["observed_query_count_lower_bound"] == int(named_calls)
     assert observed["observed_explain_count_lower_bound"] == int(named_calls)
     assert observed["attempts_with_observed_queries"] == int(named_calls)
-    if native_product:
+    if requires_broker:
         assert observed["state"] == "not_measured"
         assert observed["query_count"] is None
         assert observed["explain_count"] is None
@@ -154,166 +159,6 @@ def test_private_cli_coverage_survives_scoring_and_aggregation(
         assert mixed["queries_total"] is None
         assert mixed["explains_total"] is None
         assert mixed["query_count_observed_attempts"] == 1
-
-
-def test_corrupt_knowledge_audit_is_a_scoring_error_and_does_not_use_trajectory(case, tmp_path):
-    driver = CodexDriver()
-    named = dict(
-        id="named_0",
-        type="mcp_tool_call",
-        server="knowledge",
-        tool="knowledge_query",
-        arguments={"query": "invariant", "mode": "explore"},
-    )
-    driver.consume({"type": "item.started", "item": named}, 1, 1)
-    driver.consume({"type": "item.completed", "item": dict(named, status="completed")}, 2, 1)
-    driver.consume(
-        dict(type="turn.completed", usage=dict(
-            input_tokens=10, cached_input_tokens=0, output_tokens=1
-        )),
-        3,
-        1,
-    )
-    profile = tmp_path / "profile"
-    profile.mkdir()
-    (profile / "knowledge_query_audit.jsonl").write_text("{not-json\n", encoding="utf-8")
-    errors = []
-    result = score_trial_trajectory(
-        driver=driver,
-        gateway=None,
-        result=None,
-        trajectory=Trajectory(),
-        config=case["config"],
-        environment=None,
-        task=case["spec"],
-        trial_dir=tmp_path,
-        task_root=case["task"],
-        wall_clock=3,
-        tier="l2",
-        fingerprint={},
-        errors=errors,
-        primary={},
-        auxiliary={},
-        primary_verdict=TerminalStatus.PASS,
-        status=TerminalStatus.PASS,
-        reason=None,
-    )
-    assert errors
-    assert errors[0]["stage"] == "scoring"
-    assert "knowledge_query_audit unreadable" in errors[0]["message"]
-    obs = result["auxiliary"]["rsi_exploration"]
-    assert obs["basis"] == "server_audit_log_unreadable/1"
-    assert obs["explore_calls_count"] is None
-    assert obs["reuse_calls_count"] is None
-
-
-def test_malformed_audit_objects_are_unreadable_not_zero_counts(case, tmp_path):
-    profile = tmp_path / "profile"
-    profile.mkdir()
-    (profile / "knowledge_query_audit.jsonl").write_text('"not-an-object"\n3\nnull\n', encoding="utf-8")
-    errors = []
-    result = score_trial_trajectory(
-        driver=CodexDriver(),
-        gateway=None,
-        result=None,
-        trajectory=Trajectory(),
-        config=case["config"],
-        environment=None,
-        task=case["spec"],
-        trial_dir=tmp_path,
-        task_root=case["task"],
-        wall_clock=3,
-        tier="l3",
-        fingerprint={},
-        errors=errors,
-        primary={},
-        auxiliary={},
-        primary_verdict=TerminalStatus.PASS,
-        status=TerminalStatus.PASS,
-        reason=None,
-    )
-    obs = result["auxiliary"]["rsi_exploration"]
-    assert obs["basis"] == "server_audit_log_unreadable/1"
-    assert obs["reuse_calls_count"] is None
-    assert obs["explore_calls_count"] is None
-    assert "not objects" in obs["error"]
-    assert not errors
-
-
-def test_malformed_audit_dict_records_are_unreadable_not_zero_counts(case, tmp_path):
-    profile = tmp_path / "profile"
-    profile.mkdir()
-    (profile / "knowledge_query_audit.jsonl").write_text("{}\n{\"operation\":\"query\"}\n", encoding="utf-8")
-    errors = []
-    result = score_trial_trajectory(
-        driver=CodexDriver(),
-        gateway=None,
-        result=None,
-        trajectory=Trajectory(),
-        config=case["config"],
-        environment=None,
-        task=case["spec"],
-        trial_dir=tmp_path,
-        task_root=case["task"],
-        wall_clock=3,
-        tier="l3",
-        fingerprint={},
-        errors=errors,
-        primary={},
-        auxiliary={},
-        primary_verdict=TerminalStatus.PASS,
-        status=TerminalStatus.PASS,
-        reason=None,
-    )
-    obs = result["auxiliary"]["rsi_exploration"]
-    assert obs["basis"] == "server_audit_log_unreadable/1"
-    assert obs["reuse_calls_count"] is None
-    assert obs["explore_calls_count"] is None
-    assert "unusable mode" in obs["error"]
-    assert not errors
-
-
-def test_audit_read_timeout_is_recorded_and_does_not_raise(case, tmp_path, monkeypatch):
-    from pathlib import Path as PathType
-
-    profile = tmp_path / "profile"
-    profile.mkdir()
-    (profile / "knowledge_query_audit.jsonl").write_text("{}\n", encoding="utf-8")
-    real_read = PathType.read_text
-
-    def timed_out(self, *args, **kwargs):
-        if self.name == "knowledge_query_audit.jsonl":
-            raise TimeoutError("audit read timed out")
-        return real_read(self, *args, **kwargs)
-
-    monkeypatch.setattr(PathType, "read_text", timed_out)
-    errors = []
-    result = score_trial_trajectory(
-        driver=CodexDriver(),
-        gateway=None,
-        result=None,
-        trajectory=Trajectory(),
-        config=case["config"],
-        environment=None,
-        task=case["spec"],
-        trial_dir=tmp_path,
-        task_root=case["task"],
-        wall_clock=3,
-        tier="l3",
-        fingerprint={},
-        errors=errors,
-        primary={"resolved": True, "reward": 1.0},
-        auxiliary={},
-        primary_verdict=TerminalStatus.PASS,
-        status=TerminalStatus.PASS,
-        reason=None,
-    )
-    assert result["status"] is TerminalStatus.PASS
-    assert result["primary"]["resolved"] is True
-    assert any("knowledge_query_audit unreadable" in error["message"] for error in errors)
-    obs = result["auxiliary"]["rsi_exploration"]
-    assert obs["basis"] == "server_audit_log_unreadable/1"
-    assert obs["reuse_calls_count"] is None
 
 
 def test_scoring_timeout_is_recorded_and_does_not_raise(case, tmp_path, monkeypatch):

@@ -2,7 +2,7 @@ import json
 import platform
 
 import pytest
-from test_knowledge_broker import setup_profile
+from test_knowledge_broker import CATALOG, setup_profile
 
 from mindie_bench.models import Group, GroupConfig
 from mindie_bench.runner.gateway import Gateway
@@ -18,14 +18,19 @@ def test_preflight_closes_the_parent_backend_before_foreground_admission(case, c
         mcp_servers={"knowledge": config.groups[Group.G2].mcp_servers["knowledge"]}
     )
     with Gateway(
-        config.harness, case["spec"], case["task"], case["repo"], trial / "broker.jsonl",
+        config.harness,
+        case["spec"],
+        case["task"],
+        case["repo"],
+        trial / "broker.jsonl",
         use_unix_socket=platform.system() == "Linux",
     ) as gateway:
         gateway.attach_knowledge(profile, paths)
         profile.env["MINDIE_BENCH_GATEWAY"] = gateway.url
         bind_mcp_transport(profile)
         observed = probe_servers(profile, only_knowledge, paths, trial, gateway)
-        assert observed["knowledge"]["tool_names"] == ["knowledge_explain", "knowledge_query"]
+        assert observed["knowledge"]["tool_names"] == ["kb_explain", "kb_query"]
+        assert observed["knowledge"]["explain_probe"]["loaded"] is True
         assert gateway.knowledge.sessions
         assert all(
             session.closed and session.process.poll() == 0
@@ -40,25 +45,31 @@ def test_preflight_closes_the_parent_backend_before_foreground_admission(case, c
         assert gateway.infrastructure_error is None
 
 
-def test_original_catalog_failure_survives_a_separate_backend_shutdown_failure(case, corpus):
+@pytest.mark.parametrize("partial", [[], CATALOG[:1], CATALOG[1:]])
+def test_original_catalog_failure_survives_a_separate_backend_shutdown_failure(case, corpus, partial):
     config, trial, profile = setup_profile(case, corpus)
     script = case["root"] / "fixture-mcp.py"
     script.write_text(
-        script.read_text().replace('[{"name":"knowledge_query"},{"name":"knowledge_explain"}]', "[]")
-        + "\nraise SystemExit(7)\n"
+        script.read_text().replace(repr(CATALOG), repr(partial)) + "\nraise SystemExit(7)\n"
     )
     only_knowledge = GroupConfig(
         mcp_servers={"knowledge": config.groups[Group.G2].mcp_servers["knowledge"]}
     )
     paths = runtime_paths(config, profile)
     with Gateway(
-        config.harness, case["spec"], case["task"], case["repo"], trial / "broker.jsonl",
+        config.harness,
+        case["spec"],
+        case["task"],
+        case["repo"],
+        trial / "broker.jsonl",
         use_unix_socket=platform.system() == "Linux",
     ) as gateway:
         gateway.attach_knowledge(profile, paths)
         profile.env["MINDIE_BENCH_GATEWAY"] = gateway.url
         bind_mcp_transport(profile)
-        with pytest.raises(ValueError, match="lacks its declared knowledge capability") as original:
+        with pytest.raises(
+            ValueError, match="unified knowledge server lacks required tools"
+        ) as original:
             probe_servers(profile, only_knowledge, paths, trial, gateway)
         assert any("shutdown also failed" in note for note in original.value.__notes__)
         assert all(
@@ -67,8 +78,9 @@ def test_original_catalog_failure_survives_a_separate_backend_shutdown_failure(c
         )
 
 
-@pytest.mark.parametrize("hidden", ["kb_query", "kb_explain", "knowledge_query", "query", ""])
-def test_g1_uses_observed_catalog_not_only_declared_component(case, hidden):
+@pytest.mark.parametrize("arm", ["G1", "G2", "G3"])
+@pytest.mark.parametrize("hidden", ["kb_query", "kb_explain", "kb_publish", ""])
+def test_remote_surface_cannot_expose_a_second_knowledge_channel(case, hidden, arm):
     import sys
 
     from test_knowledge_broker import SERVER
@@ -80,32 +92,79 @@ def test_g1_uses_observed_catalog_not_only_declared_component(case, hidden):
     if hidden:
         tools.append({"name": hidden})
     script = case["root"] / "catalog.py"
-    script.write_text(SERVER.replace(
-        '[{"name":"knowledge_query"},{"name":"knowledge_explain"}]', json.dumps(tools)
-    ))
+    script.write_text(SERVER.replace(repr(CATALOG), json.dumps(tools)))
     config = case["config"].model_copy(deep=True)
     config.runtime_read_paths = [str(script)]
-    group = GroupConfig(mcp_servers={
-        "unified": MCPServer(
-            command=sys.executable, args=["-I", str(script)], component="remote-dev",
-            required_tools=["remote_exec_command"],
-        )
-    })
+    group = GroupConfig(
+        mcp_servers={
+            "unified": MCPServer(
+                command=sys.executable,
+                args=["-I", str(script)],
+                component="remote-dev",
+                required_tools=["remote_exec_command"],
+            )
+        }
+    )
     config.groups[Group.G1] = group
     trial = case["root"] / "g1"
     trial.mkdir()
     profile = build_profile(trial, case["spec"], Group.G1, config)
+    profile.fingerprint["group"] = arm  # exercise just the remote server in each arm
     paths = runtime_paths(config, profile)
     with Gateway(
-        config.harness, case["spec"], case["task"], case["repo"], trial / "broker.jsonl",
+        config.harness,
+        case["spec"],
+        case["task"],
+        case["repo"],
+        trial / "broker.jsonl",
         use_unix_socket=platform.system() == "Linux",
     ) as gateway:
         profile.env["MINDIE_BENCH_GATEWAY"] = gateway.url
         bind_mcp_transport(profile)
         if hidden:
-            with pytest.raises(ValueError, match="G1 MCP server .* exposes knowledge tools"):
+            with pytest.raises(ValueError, match=f"{arm} MCP server .* exposes knowledge tools"):
                 probe_servers(profile, group, paths, trial, gateway)
         else:
             assert probe_servers(profile, group, paths, trial, gateway)["unified"]["tool_names"] == [
                 "remote_exec_command"
             ]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "reason"),
+    [
+        (
+            "'navigation_only': {'type': 'boolean'}",
+            "'navigation_only': {'type': 'string'}",
+            "SDK argument types",
+        ),
+        ("'refs': {'type': 'array'", "'ref': {'type': 'array'", "SDK arguments"),
+        ("'minItems': 1", "'minItems': 0", "SDK argument types"),
+        ("'additionalProperties': False", "'additionalProperties': True", "input schema"),
+        ('"mindie-kb-query-result/3"', '"invalid"', "invalid or failed kb_query"),
+        ('"revision":1', '"revision":2', "invalid or failed kb_explain"),
+        ('"isError":"error_code" in body', '"isError":True', "invalid or failed kb_query"),
+    ],
+)
+def test_preflight_requires_valid_sdk_inputs_and_receipts(case, corpus, old, new, reason):
+    config, trial, profile = setup_profile(case, corpus)
+    backend = case["root"] / "fixture-mcp.py"
+    original = backend.read_text()
+    assert old in original
+    backend.write_text(original.replace(old, new))
+    group = GroupConfig(mcp_servers={"knowledge": config.groups[Group.G2].mcp_servers["knowledge"]})
+    paths = runtime_paths(config, profile)
+    with Gateway(
+        config.harness,
+        case["spec"],
+        case["task"],
+        case["repo"],
+        trial / "broker.jsonl",
+        use_unix_socket=platform.system() == "Linux",
+    ) as gateway:
+        gateway.attach_knowledge(profile, paths)
+        profile.env["MINDIE_BENCH_GATEWAY"] = gateway.url
+        bind_mcp_transport(profile)
+        with pytest.raises(ValueError, match=reason):
+            probe_servers(profile, group, paths, trial, gateway)
+        assert all(session.closed for session in gateway.knowledge.sessions.values())

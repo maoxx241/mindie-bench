@@ -1,0 +1,37 @@
+diff --git a/route.py b/route.py
+index 328cb0e..d7d45e7 100644
+--- a/route.py
++++ b/route.py
+@@ -11,16 +11,28 @@ def plan(request):
+     peers = request["owners"]
+     pack = [-1] * (2 * width)
+     restore = [-1] * len(request["routes"])
+-    seen = [0] * len(caps)
++    local_counts = [[request["routes"][p::2].count(e) for p in (0, 1)] for e in range(len(caps))]
++    seen = [[0, 0] for _ in caps]
+     for route, expert in enumerate(request["routes"]):
+         owner = peers[expert]
+         base = owner * width + sum(caps[i] for i in range(expert) if peers[i] == owner)
+         first = (request["step"] + expert) % 2
+-        position = 2 * seen[expert] + int(first != rank)
+-        seen[expert] += 1
++        priority = route % 2
++        peer = request["peer_counts"][expert]
++        preceding = 0
++        if priority:
++            # An unbalanced primary queue ends on its longer side.
++            primary = local_counts[expert][0]
++            preceding = primary + peer[0]
++            if primary != peer[0]:
++                first = 1 - rank if primary > peer[0] else rank
++        local = seen[expert][priority]
++        peer_prior = min(peer[priority], local + int(first != rank))
++        position = preceding + local + peer_prior
++        seen[expert][priority] += 1
+         if position < caps[expert]:
+             pack[base + position] = route
+-            restore[route] = base + position
++            restore[route] = (base + position + 1) % (2 * width)
+     return {"pack": pack, "restore": restore}
+ 
+ 

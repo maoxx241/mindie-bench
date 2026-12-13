@@ -7,7 +7,7 @@ from mindie_bench.models import ToolCall, Trajectory, TrialReceipt
 from mindie_bench.scorer.metrics import summarize, trajectory_metrics
 
 
-def event(kind, time, *, request=1, tool="knowledge_query", session="session", **values):
+def event(kind, time, *, request=1, tool="kb_query", session="session", **values):
     return dict(
         kind=kind,
         monotonic_sec=time,
@@ -25,7 +25,7 @@ def journal(tmp_path, events):
     return path
 
 
-def paired(*, start=101, end=104, tool="knowledge_query", request=1, session="session", error=False):
+def paired(*, start=101, end=104, tool="kb_query", request=1, session="session", error=False):
     return [
         event("knowledge_tool_start", start, request=request, tool=tool, session=session),
         event(
@@ -36,17 +36,18 @@ def paired(*, start=101, end=104, tool="knowledge_query", request=1, session="se
             session=session,
             elapsed_sec=end - start,
             is_error=error,
+            delivery="error" if error else "complete",
         ),
     ]
 
 
-def test_strategy_observation_excludes_preflight_and_keeps_old_broker_refs_unknown(tmp_path):
+def test_strategy_observation_excludes_preflight_and_keeps_unobserved_refs_unknown(tmp_path):
     from mindie_bench.evaluation.strategy_adoption import observe_strategy_adoption
 
-    preflight = paired(start=1, end=2, tool="knowledge_explain")
+    preflight = paired(start=1, end=2, tool="kb_explain")
     preflight[0].update(requested_refs=["unit-preflight"], requested_refs_complete=True)
     preflight[1].update(loaded_refs=["unit-preflight@1"], refs_complete=True)
-    foreground = paired(start=3, end=4, request=2, tool="knowledge_explain")
+    foreground = paired(start=3, end=4, request=2, tool="kb_explain")
     summary = summarize_broker_knowledge(
         journal(tmp_path, [*preflight, *foreground]), preflight_finished_monotonic_sec=2,
     )
@@ -94,7 +95,7 @@ def test_broker_counts_manual_sdk_call_absent_from_native_trajectory(case, tmp_p
 
 
 def test_union_uses_broker_clock_bridge_and_avoids_nested_native_double_count(case, tmp_path):
-    events = paired(start=102, end=106) + paired(start=104, end=108, request=2, tool="knowledge_explain")
+    events = paired(start=102, end=106) + paired(start=104, end=108, request=2, tool="kb_explain")
     observed = summarize_broker_knowledge(journal(tmp_path, events), process_origin_monotonic_sec=100)
     trajectory = Trajectory(
         calls=[
@@ -109,7 +110,8 @@ def test_union_uses_broker_clock_bridge_and_avoids_nested_native_double_count(ca
             ),
             ToolCall(
                 id="native-wrapper",
-                name="knowledge_query",
+                name="kb_query",
+                component="knowledge",
                 turn=1,
                 started_sec=1.5,
                 ended_sec=6.5,
@@ -150,7 +152,7 @@ def test_catalog_and_independent_consumer_do_not_count_as_foreground_knowledge(t
         tmp_path,
         [
             dict(kind="knowledge_catalog_projection", monotonic_sec=1),
-            dict(kind="consumer_query", monotonic_sec=2, tool="knowledge_query"),
+            dict(kind="consumer_query", monotonic_sec=2, tool="kb_query"),
         ],
     )
     observed = summarize_broker_knowledge(path)
@@ -179,6 +181,8 @@ def test_completed_request_id_can_be_reused_sequentially_without_collapsing_call
         paired() + paired(),
         [event("knowledge_tool_end", 2, elapsed_sec=1, is_error=False)],
         paired(start=104, end=101),
+        [paired()[0], paired()[1] | {"delivery": None}],
+        [paired()[0], paired()[1] | {"delivery": "error"}],
     ],
 )
 def test_corrupt_or_ambiguous_settlement_is_visible_not_zero(tmp_path, events):
@@ -220,3 +224,13 @@ def test_unsettled_read_is_not_hidden_by_a_preflight_boundary(tmp_path):
     assert observed["preflight"]["completed_calls"] == 0
     assert observed["incomplete_calls"] == 1
     assert observed["alignment_reason"] == "broker_call_precedes_native_process_origin"
+
+
+@pytest.mark.parametrize(
+    "extras", [{"refs_complete": True}, {"loaded_refs": ["unit-test@1"]}, {"is_error": True}]
+)
+def test_spill_preview_cannot_settle_as_load_or_error(tmp_path, extras):
+    start, end = paired(tool="kb_explain")
+    end.update(delivery="preview", **extras)
+    with pytest.raises(ValueError, match="preview contradicts"):
+        summarize_broker_knowledge(journal(tmp_path, [start, end]))

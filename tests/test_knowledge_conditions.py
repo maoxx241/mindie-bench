@@ -33,28 +33,27 @@ def test_explicit_condition_uses_single_user_gesture_without_internal_tool_coach
     assert profile.fingerprint["knowledge_mode"] == "explicit"
     prompt = knowledge_prompt(profile)
     assert prompt == "/mindie-agent\n\n"
-    assert "mindie_entry" not in prompt
-    assert "knowledge_query" not in prompt
-    assert "knowledge_explain" not in prompt
+    assert "kb_query" not in prompt
+    assert "kb_explain" not in prompt
     assert "Actual task applicability conditions" not in prompt
     assert str(profile.corpus) not in prompt
     assert profile.fingerprint["oracle_context_sha256"] is None
 
 
 def test_oracle_context_is_bound_to_allowed_corpus_material(case, corpus):
-    config = configure(case, corpus, mode="oracle", files=["tasks/analogy/materials/0001.md"])
+    config = configure(case, corpus, mode="oracle", files=["nodes/fixture/unit-analogy.md"])
     profile = build_profile(case["root"], case["spec"], Group.G2, config)
     prompt = knowledge_prompt(profile)
     assert "Controlled oracle-context condition" in prompt
     assert "Historical trace: NPU error" in prompt
     assert profile.fingerprint["oracle_context_sha256"]
     assert list(profile.fingerprint["oracle_context_files_sha256"]) == [
-        "tasks/analogy/materials/0001.md"
+        "nodes/fixture/unit-analogy.md"
     ]
 
 
 def test_oracle_cannot_reintroduce_physically_excluded_same_origin_material(case, corpus):
-    config = configure(case, corpus, mode="oracle", files=["tasks/origin/materials/0001.md"])
+    config = configure(case, corpus, mode="oracle", files=["nodes/fixture/unit-origin.md"])
     with pytest.raises(FileNotFoundError):
         build_profile(case["root"], case["spec"], Group.G2, config)
 

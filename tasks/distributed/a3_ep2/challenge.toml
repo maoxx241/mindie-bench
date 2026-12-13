@@ -1,0 +1,33 @@
+schema_version = "1.0"
+[task]
+instance_id = "a3-ep2-ragged-top2-dispatch"
+domain_category = "distributed_routing_correctness"
+difficulty = "hard"
+evidence = "synthetic"
+role = "eval"
+cluster = "a3-ep2-capacity"
+[task.source]
+task_type = "distributed_correctness"
+validation_scope = "Real HCCL EP=2 dispatch and combine across two A3 physical cards with BF16 expert matmuls, local quota overflow and inverse permutation. No model throughput or serving claim."
+runtime_requirements = "Two independently leased A3 physical cards on one host, one Die per card, torch, torch_npu, HCCL, npu-smi info -m, private loopback-only network."
+[mindie_knowledge]
+knowledge_gradient = "compositional"
+target_files = ["route.py"]
+[budget]
+max_turns = 40
+max_npu_runs = 8
+timeout_sec = 1800
+verifier_timeout_sec = 120
+[environment.l3]
+repo_path = "../source"
+base_commit = "188e64ec9014d30cce40233df85824a17d0a50af"
+npu_model = "Ascend910"
+npu_count = 2
+topology_scale = "S1"
+die_count = 2
+placement = "intra_node_hccs"
+[[oracle.probes]]
+name = "ep2-quota-and-invalid-index"
+command = ["python3", "-I", "-B", "{oracle}/verifier/judge.py", "--self-test"]
+expected_returncode = 0
+stdout_sha256 = "6b6d530a9a50281421a162f431b9394dbc5a1aa778b7de5fae36823acd48a313"

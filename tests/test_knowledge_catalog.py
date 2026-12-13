@@ -9,25 +9,32 @@ from pathlib import Path
 import pytest
 from test_knowledge_broker import request, setup_profile, start_front, stop_front
 
+from mindie_bench.evaluation.broker_knowledge import summarize_broker_knowledge
 from mindie_bench.runner.gateway import Gateway
 from mindie_bench.runner.knowledge_broker import MAX_FRAME, KnowledgeSession
 from mindie_bench.runner.orchestrator import runtime_paths
 from mindie_bench.runner.profile_builder import bind_mcp_transport
 
-FASTMCP_SERVER = """
+MCP_SERVER = """
 import sys
 from pathlib import Path
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-server = FastMCP("actual-catalog-regression")
+server = MCPServer("actual-catalog-regression")
 
-@server.tool()
-def knowledge_query(query: str) -> dict:
-    return {"query": query, "fixture": "actual-query"}
+@server.tool(structured_output=False)
+def kb_query(query: str, navigation_only: bool = True, conditions: dict | None = None) -> str:
+    import json
+    return json.dumps({"op_id":"op_actual", "schema":"mindie-kb-query-result/3",
+        "effect_state":"completed", "cards":[{"unit_id":"unit-actual-query",
+        "ref":"mindie://fixture/unit-actual-query@1"}]})
 
-@server.tool()
-def knowledge_explain(ref: str) -> str:
-    return "actual-explanation:" + ref
+@server.tool(structured_output=False)
+def kb_explain(refs: list[str], intent: str = "apply") -> str:
+    import json
+    return json.dumps({"op_id":"op_actual", "schema":"mindie-kb-explain-result/3",
+        "effect_state":"completed", "units":[{"unit_id":"unit-actual-query",
+        "ref":refs[0], "revision":1, "body":"actual explanation"}], "ready_to_apply":False})
 
 @server.tool()
 def private_admin() -> str:
@@ -52,20 +59,20 @@ def actual_mcp_python():
     if explicit:
         executable = Path(explicit).absolute()
         subprocess.run(
-            [str(executable), "-I", "-c", "from mcp.server.fastmcp import FastMCP"],
+            [str(executable), "-I", "-c", "from mcp.server.mcpserver import MCPServer"],
             check=True,
             capture_output=True,
         )
         return executable
-    pytest.importorskip("mcp.server.fastmcp", reason="requires installed MCP component runtime")
+    pytest.importorskip("mcp", reason="requires installed MCP component runtime")
     return Path(sys.executable).absolute()
 
 
-def test_actual_fastmcp_catalog_and_scoped_denials_keep_knowledge_session_usable(case, corpus):
+def test_actual_mcp_catalog_and_scoped_denials_keep_knowledge_session_usable(case, corpus):
     executable = actual_mcp_python()
     config, trial, profile = setup_profile(case, corpus)
     backend = Path(config.runtime_read_paths[0])
-    backend.write_text(FASTMCP_SERVER)
+    backend.write_text(MCP_SERVER)
     sentinel = profile.private_root / "unexpected-backend-operation"
     profile.knowledge_servers["knowledge"].update(
         command=str(executable), args=["-I", str(backend), str(sentinel)]
@@ -114,15 +121,15 @@ def test_actual_fastmcp_catalog_and_scoped_denials_keep_knowledge_session_usable
                 front,
                 9,
                 "tools/call",
-                {"name": "knowledge_query", "arguments": {"query": "current-evidence"}},
+                {"name": "kb_query", "arguments": {"query": "current-evidence"}},
             )
             assert query["result"]["isError"] is False
             assert "actual-query" in json.dumps(query)
             assert set(initialized["result"]["capabilities"]) == {"tools"}
             tools = request(front, 2, "tools/list")
             assert {tool["name"] for tool in tools["result"]["tools"]} == {
-                "knowledge_query",
-                "knowledge_explain",
+                "kb_query",
+                "kb_explain",
             }
             assert not sentinel.exists()
             assert gateway.infrastructure_error is None
@@ -130,6 +137,9 @@ def test_actual_fastmcp_catalog_and_scoped_denials_keep_knowledge_session_usable
         finally:
             stop_front(front)
     rows = [json.loads(line) for line in (trial / "broker.jsonl").read_text().splitlines()]
+    summary = summarize_broker_knowledge(trial / "broker.jsonl")
+    assert summary["admitted_calls"] == summary["successful_calls"] == 1
+    assert summary["calls"][0]["delivery"] == "complete"
     projections = [row for row in rows if row["kind"] == "knowledge_catalog_projection"]
     assert {row["method"] for row in projections} == {"initialize", "tools/list"}
     assert all(row["original_sha256"] != row["projected_sha256"] for row in projections)

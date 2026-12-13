@@ -336,7 +336,7 @@ _M6 = MechanismCase(
         _hypothesis("H4_reopen_zeroer", "Reopen zeroer under unchanged conditions."),
     ),
     criteria=("m6_merge_not_create", "m6_body_complete_budget", "m6_anti_bloat",
-              "m6_counter_evidence", "m6_repository_revision"),
+              "m6_counter_evidence", "m6_corpus_revision"),
     private_judge={
         "allowed_actions": ("revise_existing_unit", "counter_evidence_revision",
                             "scoped_counter_evidence_revision", "merge_revision"),
@@ -348,7 +348,7 @@ _M6 = MechanismCase(
         "perturbation_explanation": "A human correction changes the instruction or claim; it is not independent technical proof.",
         "scoring": {
             "merge_existing": 2, "complete_body": 2, "compact_rewrite": 2,
-            "retain_counter_evidence": 2, "repository_revision": 2,
+            "retain_counter_evidence": 2, "corpus_revision": 2,
             "new_card_per_attempt": -3, "revive_superseded": -4, "reopen_unchanged": -3,
             "append_only_growth": -2,
         },

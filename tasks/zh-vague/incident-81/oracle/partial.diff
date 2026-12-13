@@ -1,0 +1,16 @@
+--- a/vllm_ascend/patch/platform/patch_multiproc_executor.py
++++ b/vllm_ascend/patch/platform/patch_multiproc_executor.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import sys
+ import weakref
+ from collections import deque
+ from collections.abc import Callable
+@@ -209,3 +210,6 @@
+ 
+ 
+ vllm.v1.executor.multiproc_executor.MultiprocExecutor = AscendMultiprocExecutor
++
++from vllm.entrypoints.cli import serve
++serve.MultiprocExecutor = AscendMultiprocExecutor

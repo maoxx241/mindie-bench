@@ -12,7 +12,7 @@ from mindie_bench.runner.gateway import Gateway
 from mindie_bench.runner.orchestrator import _install_shims
 from mindie_bench.runner.verifier import parse_verifier
 
-TEMPLATE = Path(__file__).resolve().parents[1] / "tasks/replay/sampler-topk"
+TEMPLATE = Path(__file__).resolve().parent / "fixtures/replay-sampler"
 
 
 def digest(raw):
@@ -32,8 +32,15 @@ def tensor_case(tmp_path):
     verifier = tmp_path / "private-judge"
     shutil.copytree(TEMPLATE / "verifier", verifier)
     shutil.copy2(TEMPLATE / "environment/replay_cpu_boundary.py", verifier / "replay_cpu_boundary.py")
+    # Pin the exact installed build, including the CPU wheel's local version tag.
+    torch_version = subprocess.check_output(
+        [str(python), "-IB", "-c", "from importlib.metadata import version; print(version('torch'))"],
+        text=True,
+        timeout=15,
+    ).strip()
+    assert torch_version in {"2.10.0", "2.10.0+cpu"}
     (verifier / "runtime-binding.json").write_text(
-        json.dumps({"python": digest(python.resolve().read_bytes()), "torch": "2.10.0"})
+        json.dumps({"python": digest(python.resolve().read_bytes()), "torch": torch_version})
     )
     return python, workspace, target, verifier
 

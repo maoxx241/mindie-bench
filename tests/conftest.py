@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 import atexit
-import importlib.util
 import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
-import time
 from pathlib import Path
 
 import pytest
@@ -50,25 +47,7 @@ def noop_false() -> Path:
     return _ensure_noop_shims()[1]
 
 
-def _prune_stale_operator_snapshots() -> None:
-    """Remove abandoned corpus snapshots this user owns; active runs are untouched."""
-    getuid = getattr(os, "getuid", None)
-    cutoff = time.time() - 24 * 60 * 60
-    for candidate in Path(tempfile.gettempdir()).glob("mindie-bench-operators-clean-*"):
-        try:
-            status = candidate.stat()
-        except TimeoutError:
-            raise
-        except OSError:
-            continue
-        if getuid is not None and status.st_uid != getuid():
-            continue
-        if status.st_mtime < cutoff:
-            rmtree_force(candidate)
-
-
 def _configure_default_test_env() -> None:
-    _prune_stale_operator_snapshots()
     for proxy_key in (
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -78,109 +57,10 @@ def _configure_default_test_env() -> None:
         "all_proxy",
     ):
         os.environ.pop(proxy_key, None)
-    git_exe = which_native("git") or "git"
-    operators_repo = Path("/Volumes/data/code/knowledge-operators")
-    if not os.environ.get("MINDIE_BENCH_OPERATORS_CORPUS") and (operators_repo / ".git").exists():
-        head_proc = subprocess.run(
-            [git_exe, "-C", str(operators_repo), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=5,
-            check=False,
-            **subprocess_window_kwargs(),
-        )
-        files_proc = subprocess.run(
-            [git_exe, "-C", str(operators_repo), "ls-tree", "-r", "--name-only", "-z", "HEAD"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=5,
-            check=False,
-            **subprocess_window_kwargs(),
-        )
-        if head_proc.returncode == 0 and files_proc.returncode == 0:
-            head = head_proc.stdout.strip()[:12]
-            # Host `/tmp` must not accumulate one snapshot per source commit.
-            # Create under the isolated temp root and remove it at exit.
-            snapshot = Path(
-                tempfile.mkdtemp(prefix=f"mindie-bench-operators-clean-{head}-")
-            )
-            atexit.register(rmtree_force, snapshot)
-            for rel in files_proc.stdout.split("\0"):
-                if not rel:
-                    continue
-                src = operators_repo / rel
-                if src.is_file():
-                    dst = snapshot / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst)
-            os.environ["MINDIE_BENCH_OPERATORS_CORPUS"] = str(snapshot)
-    # Native capture must use this test environment's components, not a
-    # historical release interpreter paired with today's adapter scripts.
-    if all(
-        importlib.util.find_spec(name) is not None for name in ("mindie_knowledge", "remote_dev")
-    ):
-        os.environ.setdefault("MINDIE_BENCH_TEST_MCP_PYTHON", sys.executable)
-    for env_key, candidates in (
-        (
-            "MINDIE_BENCH_CPU_PYTHON",
-            (
-                Path("/tmp/mindie-bench-cpu-l2-runtime-20261017/venv/bin/python"),
-            ),
-        ),
-        (
-            "MINDIE_BENCH_STALE_PYTHON",
-            (
-                Path("/Volumes/data/code/mindie-release-20261014/codex-interrupt-final-env-20261016/bin/python"),
-                REPO_ROOT.parent / "knowledge/.venv/bin/python",
-            ),
-        ),
-        (
-            "MINDIE_BENCH_STALE_SOURCE_REPO",
-            (
-                REPO_ROOT / "repositories/vllm-ascend-stale-config",
-            ),
-        ),
-        (
-            "MINDIE_BENCH_TEST_CLAUDE_BIN",
-            tuple(
-                Path(p)
-                for p in (which_native("claude"), str(Path.home() / ".local/bin/claude") if os.name != "nt" else None)
-                if p
-            ),
-        ),
-        (
-            "MINDIE_BENCH_TEST_CLAUDE_SCRIPTS",
-            (
-                Path("/Volumes/data/code/mindie-release-20261014/cc/scripts"),
-                REPO_ROOT.parent / "mindie-agent-cc/plugins/mindie/scripts",
-            ),
-        ),
-        (
-            "MINDIE_BENCH_TEST_CODEX_BIN",
-            tuple(
-                Path(p)
-                for p in (
-                    which_native("codex"),
-                    *(("/opt/homebrew/bin/codex", "/usr/local/bin/codex") if os.name != "nt" else ()),
-                )
-                if p
-            ),
-        ),
-        (
-            "MINDIE_BENCH_TEST_CODEX_CATALOG",
-            (
-                (Path.home() / ".codex/models_cache.json",) if os.name != "nt" else ()
-            ),
-        ),
-    ):
-        if os.environ.get(env_key):
-            continue
-        for candidate in candidates:
-            if candidate.exists():
-                os.environ[env_key] = str(candidate)
-                break
+    # Optional product, CPU, and source roots are supplied by the caller.
+    # Never bind a test to a user's release, profile, or unrelated checkout.
+    if binary := which_native("codex"):
+        os.environ.setdefault("MINDIE_BENCH_TEST_CODEX_BIN", binary)
 
 
 _configure_default_test_env()
@@ -312,14 +192,34 @@ def _case_source_template(tmp_path_factory):
 def _corpus_source_template(tmp_path_factory):
     root = tmp_path_factory.mktemp("corpus-source-template") / "corpus-source"
     root.mkdir()
+    from mindie_bench.corpus import FORMAT
+
+    (root / "corpus-manifest.json").write_text(json.dumps(dict(FORMAT, corpus_version="0.1.0")))
+    (root / "nodes/fixture").mkdir(parents=True)
     for identity in ["origin", "analogy", "stale"]:
-        package = root / "tasks" / identity
-        (package / "materials").mkdir(parents=True)
-        (package / "PACKAGE.md").write_text(
-            f"# {identity}\nNPU ACLGraph debug pytest\n", encoding="utf-8", newline="\n"
-        )
-        (package / "materials/0001.md").write_text(
-            "Historical trace: NPU error; pytest failed then fixed.\n",
+        (root / "nodes/fixture" / f"unit-{identity}.md").write_text(
+            f"""---
+schema: mindie-graded-unit/1
+id: unit-{identity}
+revision: 1
+category: sop
+tier: L2
+title: Synthetic ACLGraph replay {identity}
+evidence_strength: single_observation
+conditions: {{}}
+inherits_from: []
+triggers:
+  keywords: [aclgraph, trace, replay]
+  error_signatures: []
+provenance:
+  source_type: ecosystem_repo
+  source_locator: example/fixture@abcdef123456:module.py
+  source_digest: "{'0' * 64 if identity == 'origin' else 'a' * 64}"
+  evidence_refs: [test-fixture]
+  supersedes: []
+---
+Historical trace: NPU error; pytest failed then fixed.
+""",
             encoding="utf-8",
             newline="\n",
         )
@@ -377,8 +277,8 @@ evidence = "synthetic"
 [mindie_knowledge]
 knowledge_gradient = "analogical"
 corpus_id = "fixture"
-same_origin_task_hashes = ["origin"]
-analogical_task_hashes = ["analogy"]
+same_origin_task_hashes = ["unit-origin"]
+analogical_task_hashes = ["unit-analogy"]
 target_files = ["module.py"]
 [budget]
 timeout_sec = 3

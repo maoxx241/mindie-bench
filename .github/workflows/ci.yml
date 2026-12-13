@@ -37,8 +37,6 @@ jobs:
           python-version: '3.13'
       - if: runner.os == 'Linux'
         run: bash .github/scripts/setup_linux_sandbox.sh
-      # Public pull requests cannot read the optional private knowledge repositories.
-      # Keep export, capture codecs and the entire public test suite in all three jobs.
       - run: uv sync --locked --extra export
       - run: uv run ruff check .
       - run: uv run pytest -m "not live_npu" --basetemp="${{ runner.temp }}/mb-ci"
@@ -72,6 +70,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: '3.13'
+      - run: bash .github/scripts/setup_linux_sandbox.sh
       - run: uv build --out-dir "$RUNNER_TEMP/dist"
       - name: Installed-wheel smoke check outside checkout
         run: |

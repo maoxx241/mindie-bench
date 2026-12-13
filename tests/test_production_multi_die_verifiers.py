@@ -3,8 +3,8 @@
 These tests exercise the verifier protocol and negative paths only: workspace
 resolution, candidate-source identity, gate recomputation from raw samples,
 private-oracle bundling, and the gold guard. They do **not** run an NPU
-workload and cannot establish hardware acceptance. The parent reviewer owns
-the live A3 execution of the dual-Die task.
+workload and cannot establish hardware acceptance. The dual-Die case is a
+private test fixture outside the runnable task bank.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -30,8 +29,7 @@ from mindie_bench.runner.host_platform import (
 from mindie_bench.runner.verifier import parse_verifier
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TASKS_ROOT = REPO_ROOT / "tasks/production-multi-die"
-DUAL = TASKS_ROOT / "a3-dual-die-tp2-allreduce-placement"
+DUAL = REPO_ROOT / "tests/fixtures/production-multi-die/a3-dual-die-tp2-allreduce-placement"
 PINNED_SOURCE = REPO_ROOT / "tests/fixtures/vllm-ascend-c3394206-parallel_state.py.txt"
 
 
@@ -110,14 +108,12 @@ def _apply_dual_patch(workspace: Path) -> None:
 
 
 @pytest.mark.tier1
-def test_verifiers_fail_closed_without_a_candidate_workspace(tmp_path):
-    fake_bin = _fake_bin(tmp_path)
-    for path in sorted(item for item in TASKS_ROOT.iterdir() if item.is_dir()):
-        completed, payload = _run_verifier(path, None, fake_bin)
-        assert completed.returncode == 1, (path.name, completed.stdout, completed.stderr)
-        assert payload["reward"] == 0.0
-        assert "workspace_unavailable" in payload["failure_reason"]
-        assert payload["warnings"]
+def test_dual_die_fails_closed_without_a_candidate_workspace(tmp_path):
+    completed, payload = _run_verifier(DUAL, None, _fake_bin(tmp_path))
+    assert completed.returncode == 1
+    assert payload["reward"] == 0.0
+    assert "workspace_unavailable" in payload["failure_reason"]
+    assert payload["warnings"]
 
 
 @pytest.mark.tier1
@@ -490,38 +486,25 @@ def test_dual_die_rejects_contradictory_runtime_statuses(
 
 
 @pytest.mark.tier0
-def test_dual_die_task_spec_loads_and_declares_no_hardware_acceptance():
-    """The task metadata must remain consumable by the production runner."""
+def test_dual_die_task_spec_loads_and_declares_no_hardware_acceptance(tmp_path):
+    """Keep the test fixture outside the executable task inventory."""
     from mindie_bench.models import TaskSpec
 
-    spec = TaskSpec.load(DUAL)
+    assert not (DUAL / "task.toml").exists()
+    root = shutil.copytree(DUAL, tmp_path / "dual")
+    (root / "fixture.toml").rename(root / "task.toml")
+    spec = TaskSpec.load(root)
     assert spec.task.evidence == "candidate"
     assert spec.environment["l3"].npu_count == 4
-    assert spec.task.source["topology"]["die_count"] == 4
+    assert not DUAL.is_relative_to(REPO_ROOT / "tasks")
+    topology = spec.task.source["topology"]
+    assert topology["scale"] and topology["placement"] and topology["hosts"]
+    assert topology["visible_phy_ids"] == []
+    assert topology["die_count"] == spec.environment["l3"].npu_count
     limitation = spec.task.source["runtime_limitation"]
     assert limitation["status"] == "not_hardware_accepted"
     assert limitation["hardware_accepted"] is False
     assert "MatmulAllReduce" in limitation["observed_error"]
-
-
-@pytest.mark.tier0
-def test_all_five_production_multi_die_tasks_load_with_topology_metadata():
-    """Discover every shipped task and load its actual TaskSpec contract."""
-    from mindie_bench.models import TaskSpec
-
-    task_roots = sorted(path.parent for path in TASKS_ROOT.glob("*/task.toml"))
-    assert len(task_roots) == 5, [path.name for path in task_roots]
-    specs = {root.name: TaskSpec.load(root) for root in task_roots}
-    assert len(specs) == 5
-    for name, spec in specs.items():
-        assert spec.task.instance_id == name
-        environment = spec.environment["l3"]
-        topology = spec.task.source["topology"]
-        assert topology["scale"]
-        assert topology["placement"]
-        assert topology["hosts"]
-        assert topology["visible_phy_ids"] == []
-        assert topology["die_count"] == environment.npu_count
 
 
 @pytest.mark.tier0
@@ -636,7 +619,7 @@ def test_private_oracle_bundle_runs_without_environment_fixture(tmp_path):
         ignore=shutil.ignore_patterns("__pycache__"),
     )
     shutil.copytree(DUAL / "oracle", oracle_root / "oracle")
-    shutil.copy2(DUAL / "task.toml", oracle_root / "task.toml")
+    shutil.copy2(DUAL / "fixture.toml", oracle_root / "task.toml")
     assert not (oracle_root / "environment").exists()
     workspace = _workspace(
         tmp_path,
@@ -674,80 +657,6 @@ def test_private_oracle_bundle_runs_without_environment_fixture(tmp_path):
     assert payload["reward"] == 0.0
     assert payload["failure_reason"].startswith("unsupported:npu_smi_unavailable")
     assert parse_verifier(completed.returncode, completed.stdout).verification_status == "unsupported"
-
-
-@pytest.mark.tier1
-@pytest.mark.parametrize(
-    "task_name",
-    [
-        "qwen35-gdn-dp2-tp2-asymmetric-aclgraph",
-        "qwen3-moe-tp2-ep4-mc2-eplb-skew",
-        "a3-16die-pd-disaggregated-mooncake-handoff",
-        "a3-2node-roce-hccl-dp4-ep8-canary",
-    ],
-)
-def test_unsupported_private_bundles_fail_closed_without_model_or_peer(tmp_path, task_name):
-    task = TASKS_ROOT / task_name
-    oracle_root = tmp_path / "oracle"
-    shutil.copytree(
-        task / "verifier",
-        oracle_root / "verifier",
-        ignore=shutil.ignore_patterns("__pycache__"),
-    )
-    shutil.copy2(task / "task.toml", oracle_root / "task.toml")
-    assert not (oracle_root / "environment").exists()
-    target_files = tuple(
-        tomllib.loads((task / "task.toml").read_text())["mindie_knowledge"]["target_files"]
-    )
-    workspace = _workspace(tmp_path, target_files)
-    fake_bin = _fake_bin(tmp_path)
-    env = dict(os.environ)
-    bash_bin = resolve_git_bash()
-    bash_dirs = [str(fake_bin)]
-    if os.name == "nt":
-        bp = Path(bash_bin).resolve().parent
-        bash_dirs.extend([str(bp), str(bp.parent / "usr" / "bin")])
-    env.update(
-        PATH=os.pathsep.join(bash_dirs),
-        MINDIE_BENCH_ORACLE_ROOT=str(oracle_root),
-        MINDIE_BENCH_WORKSPACE=str(workspace),
-    )
-    env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
-    for name in (
-        "MINDIE_BENCH_MODEL_PATH",
-        "MINDIE_BENCH_QWEN35_MODEL",
-        "MINDIE_BENCH_QWEN3_MOE_MODEL",
-        "MINDIE_BENCH_MOONCAKE_READY",
-        "MINDIE_BENCH_PEER_HOST",
-        "MINDIE_BENCH_HCCL_PEER",
-        "MINDIE_BENCH_MULTINODE_DIRECT",
-    ):
-        env.pop(name, None)
-    completed = subprocess.run(
-        [bash_bin, str(oracle_root / "verifier/test.sh")],
-        cwd=workspace,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=60,
-        check=False,
-        **subprocess_window_kwargs(),
-    )
-    assert completed.returncode == 1, (completed.stdout, completed.stderr)
-    payload = json.loads(
-        [line for line in completed.stdout.splitlines() if line.strip()][-1]
-    )
-    assert payload["reward"] == 0.0
-    assert payload["failure_reason"].startswith("unsupported:")
-    assert parse_verifier(completed.returncode, completed.stdout).verification_status == "unsupported"
-    # Missing candidate source is still a business failure, even without the runtime.
-    (workspace / target_files[0]).unlink()
-    failed, source_error = _run_verifier(task, workspace, fake_bin)
-    assert source_error["failure_reason"].startswith("source_missing:")
-    assert parse_verifier(failed.returncode, failed.stdout).verification_status == "failed"
-
-
 
 
 @pytest.mark.tier1

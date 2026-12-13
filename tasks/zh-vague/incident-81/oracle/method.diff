@@ -1,0 +1,8 @@
+--- a/vllm_ascend/patch/platform/patch_multiproc_executor.py
++++ b/vllm_ascend/patch/platform/patch_multiproc_executor.py
+@@ -208,4 +208,4 @@
+         return UnreadyWorkerProcHandle(proc, rank, ready_reader, death_writer)
+ 
+ 
+-vllm.v1.executor.multiproc_executor.MultiprocExecutor = AscendMultiprocExecutor
++MultiprocExecutor._init_executor = AscendMultiprocExecutor._init_executor

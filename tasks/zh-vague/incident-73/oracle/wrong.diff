@@ -1,0 +1,12 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+@@ -975,7 +975,7 @@
+         block_size_scale = tensor_num_blocks // self.num_blocks
+         block_len = cache[0].numel() * cache.element_size() * block_size_scale
+         block_stride = cache.stride(0) * cache.element_size() * block_size_scale
+-        region_len = (self.num_blocks - 1) * block_stride + block_len if self.num_blocks else 0
++        region_len = (tensor_num_blocks - 1) * cache.stride(0) * cache.element_size() + block_len // block_size_scale
+         return block_len, block_stride, region_len, block_size_scale
+
+     @staticmethod

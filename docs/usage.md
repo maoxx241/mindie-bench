@@ -14,16 +14,82 @@ verifier, freezes receipts, and writes JSON/Markdown identity comparisons.
 The fixture is prominently labelled synthetic. It measures no MindIE lift.
 Existing run directories are never overwritten or resumed.
 
-The public CI environment installs the export extra and development dependencies.
-The optional `knowledge` extra pins private Knowledge and Diagnostics revisions.
-Use `uv sync --locked --all-extras` with repository access for the full integration
-suite, then run `uv run --all-extras pytest -m "not live_npu"`. Tests requiring
-the released consumer, organizer or strategy index report skips in public CI.
-Public CI alone cannot establish compatibility with those components.
+Use a dedicated evaluation server for execution. The public CI environment
+installs the export extra and development dependencies. For product integration
+use one clean MindIE-Agent checkout, its dependencies, and the exact commit in
+[the unified template](../configs/unified.example.toml). The CPU source mirror
+and physical devices have separate prerequisites.
+
+## Three-host acceptance
+
+Start with [the bank and budget](acceptance.md). A plan contains private
+bindings for each audience, source commit, oracle, group, queue and repetition.
+
+```sh
+uv run mindie-bench task-plan --repo . --output runs/plan.json
+```
+
+The plan does not start a model or lease hardware. Keep it and every oracle
+outside the submitted tree. Freeze the selected CLI versions, model deployments,
+reasoning levels, skill hashes, feed digest, seed commitments and controller
+commit before starting a queue. Use a new workspace and profile per cell.
+Dispatch the independent queues concurrently within host and device limits.
+Retain the first attempt, including a timeout. Never resume a partial cell
+without establishing its terminal state.
+
+The repository runner materializes historical source via
+[`RepositoryIncident`](../src/mindie_bench/runner/repository_incident.py).
+The [field loader](../src/mindie_bench/runner/field.py) prepares the public
+service and traffic. Each receives only its symptom and operating boundaries.
+Use the [native mount](../src/mindie_bench/runner/native_mount.py) for client
+configuration and the [ACP driver](../src/mindie_bench/runner/drivers/agy_acp.py)
+for Antigravity. These interfaces require a site controller that owns the
+credentials, isolated workspace, host transport and private judge. The generic
+`run` command below uses a separate harness configuration.
+The [hardware race](../tasks/inference/qwen4_pd_decode/README.md) has its own
+admission, monotonic clock and hidden replay.
+
+### Auditing native receipts
+
+Each queue directory contains a private `plan.json` with the host schedule
+and task bindings. Inside each `<host>-<instance_id>-<group>/` store
+`started.json`, the terminal `result.json`, the external `verdict.json` for a
+judged submission, and the ordered MCP events in `tools.json`. Keep the ACP
+usage updates in `agy.json` when final usage is unavailable. Absence of a
+terminal receipt after a start is unknown. A missing start and result are
+blocked. Keep stopped queues in the plan.
+
+```sh
+uv run mindie-bench task-metrics --input runs/replay-1 --input runs/replay-2 \
+  --output runs/replay-metrics.json
+uv run mindie-bench task-metrics --input runs/source-a --recheck runs/regrade-a \
+  --output runs/source-metrics.json
+uv run mindie-bench task-metrics --plan runs/original-plan.json \
+  --input runs/source-a --input runs/source-b --input runs/source-c --input runs/source-d \
+  --input runs/replay-1 --input runs/replay-2 --output runs/native-study.json
+```
+
+With `--plan`, pass every native queue in the order frozen by `task-plan`.
+Keep the plan from before admission, including the original bindings if a
+judge was later corrected. Use `--host dsh` for an independently frozen
+DSH-only study. Model, effort, skills, product, KB feed and runner must match
+across those queues. A missing queue is an error. Within each queue, pending
+cells keep their original positions and each replay needs a distinct seed.
+The three scenario breakdowns, per-task results and repository/replay
+populations refer to the same cells. The hardware lane is reported separately.
+The all-repetitions count requires a pass on every scheduled attempt of that
+task. Paired token totals use only pairs that both passed with complete usage.
+
+Without `--plan`, multiple inputs denote independent repetitions of one matrix.
+A replacement L2 judge needs its previous binding in `binding.json` and a
+proof named `<host>-<instance_id>-<group>.json` for every affected original
+submission. The scorer compares source, task and patch hashes, keeps the
+original verdict and preserves the original costs. See the [receipt
+tests](../tests/test_task_metrics.py) for the minimum record fields.
 
 ## Task eligibility
 
-Use `task-audit --tasks tasks --tier l2 --output reports/l2.json` to inspect
+Use `task-audit --tasks tasks/zh-vague --tier l2 --output reports/l2.json` to inspect
 registered proof tiers, seed overlap, repeated cases and prompt hints. Add
 `--rechecks reports/rechecks` to require fresh zero-model L2 evidence under
 each instance ID. The [task review](task-quality.md) explains the denominators,
@@ -43,11 +109,12 @@ The isolated `run` driver and its settings below are separate.
 
 ## Native experiment
 
-The real task runbooks are `tasks/ascend/README.md` and `tasks/cpu/README.md`;
-the routing/retrieval evidence contract is `tasks/L1-L2-acceptance.md`.
-Copy an experiment template from `examples/` and fill in the exact installed
-binary version, pinned model, model endpoint, and component commands. The model
-API key must already exist in the explicitly named environment variable. The
+Use [the CPU runtime](../tasks/cpu/README.md) for L2 repairs under `tasks/zh-vague`.
+The [routing and retrieval evidence contract](../tasks/L1-L2-acceptance.md)
+covers component metrics. Copy [the unified configuration](../configs/unified.example.toml)
+to `experiment.toml`. Fill in the installed binary version, model, endpoint,
+interpreter paths, checkout and full Git commit. The remote tool and knowledge
+surfaces and the corpus must come from that revision. The model API key must already exist in the explicitly named environment variable. The
 runner neither reads nor copies personal CLI login files.
 
 ```sh
@@ -76,7 +143,7 @@ For native Codex aliases that require a custom catalog, set
 `codex debug models --bundled`; record the actual export CLI binary/version
 as well as the execution CLI, and verify the latter accepts the catalog under
 the real sandbox. A slug-only list is insufficient. The selected
-model slugs must match the configured foreground and capture routes. The
+model slugs must match the configured foreground route. The
 catalog is copied into the fresh profile and its hash enters the fingerprint.
 Cache writes are a subset of non-read input tokens; when present, they require
 an explicit `cache_creation_usd_per_million` rate. Missing cache-write pricing
@@ -96,22 +163,13 @@ and stale bytecode as well: a clean source snapshot cannot hide a solution in an
 installed runtime. Record any task-specific image projection and rerun soundness
 against that exact image.
 
-MCP server args/env support `{corpus}`, `{profile}`, and `{local_remote}`.
-These are explicit integration points for the selected component's native
-configuration, not environment variables claimed to be understood by every
-MindIE version. For example, a knowledge adapter must bind its actual retrieval
-configuration to `{corpus}` and rebuild its index from this filtered view.
-The benchmark does not install plugins or change your saved production settings.
-For knowledge servers, these substitutions refer to the trial's sibling
-`knowledge-private` directory. The controller starts the actual MCP server in
-its own OS sandbox; a foreground stdio relay exposes its query/explain protocol.
-The foreground receives neither private paths nor filesystem grants to the
-corpus, derived index, publication repository or protocol journal. Capture alone
-gets the exact private-root capability after the foreground task has ended.
-Place knowledge-only libraries or source in
-`knowledge_runtime_read_paths`, not `runtime_read_paths`; only the parent
-knowledge server and capture adapter receive those read grants. This also keeps
-fixed component source from leaking answers when a task repairs that component.
+The runner binds each MCP command to the pinned SDK and selected surface.
+The parent starts the knowledge server in a private sandbox. Its foreground
+stdio relay exposes the approved calls. The corpus, derived index and protocol
+journal stay private. Use `knowledge_runtime_read_paths` for additional
+knowledge-only dependencies. Grant the agent only its own working directory
+and the required interpreters. No plugin installation is required.
+
 On macOS the runner's Seatbelt policy supports native PTY allocation and
 termios using the sandbox's PTY extension. The regression checks actual terminal
 I/O and keeps an owned preexisting PTY, an outside secret and unauthorized
@@ -155,12 +213,9 @@ tool calls/results, per-step token counters and the terminal turn reason.
 
 The outer benchmark sandbox already confines the harness process, so the DSH
 profile is launched with `DSH_PERMISSION_MODE=danger-full-access`; a nested DSH
-Seatbelt would fail on macOS. DSH capture for G3 and capture-enabled G4
-requires a graded corpus, `capture_protocol = "graded-c6"`, an explicit
-`capture_command`, a `dsh_summary_plugin` and at least 1200 seconds for
-`capture_timeout_sec`. The completed turn must bind exactly one owned
-`session.v4.jsonl.zstd` for that session and workspace. This binding alone
-does not establish successful distillation or downstream reuse.
+Seatbelt would fail on macOS. Verify the executed CLI version and the
+resolved model route in the native receipt. A missing terminal event or a
+partial token ledger must remain visible in the results.
 
 ## Task contract
 
@@ -271,94 +326,19 @@ editing the task invalidates it. Synthetic fixtures stay synthetic.
 
 ## G3 local sequence
 
-Declare `task.role = "seed"` or `"eval"` and a shared `task.cluster`.
-Each repetition gets its own initial corpus and seed lineage. G3 requires
-`groups.G3.capture_command`, a local adapter for the selected installed native
-capture implementation. Its only optional network access is the inference
-broker; it cannot publish publicly. `capture_model` pins an indexer model
-(default: the foreground model), and `capture_max_model_calls` defaults to one.
-The adapter's native model alias, catalog entry, and capture broker model must
-agree; the installed native indexer may require its own small-model alias.
-The selected Codex component must project the unique complete summary-model
-record from the parent catalog into its own fresh home and declare
-`model_catalog_json` there. Changing only the foreground profile's catalog does
-not configure the indexer. Supplied unreadable, malformed or ambiguous metadata
-fails explicitly; native metadata warnings and error items remain visible.
+Mark separate seed and evaluation tasks with `task.role`, a shared
+`task.cluster` and the same corpus. Choose distinct repairs. The runner
+rejects evaluation patches identical to a seed solution. Prepare one private
+lineage per repetition, cluster and corpus, excluding evaluation origins.
+Within each lineage, evaluate seeds first and serialize changes to the feed.
 
-G0/G1/G2 cells and independent G3 lineages share the `--concurrency` thread pool,
-cancellation signal, and L3 device allocator. Each G3 lineage is keyed by
-repetition, cluster, and corpus ID. Its seeds run before its held-out evaluations;
-different lineages can run concurrently. A seed may be a completed engineering
-failure: its captured failure evidence remains useful reference material.
-Advancing the lineage requires a completed seed capture and a known business
-outcome, not a passing solution. Failed or unknown seed capture stops dependent
-evaluations and raises an error while preserving receipts and a partial summary.
-The final seed receipt must be `completed_pass` or `completed_fail`; a required
-postflight infrastructure failure blocks its evaluations even when capture
-completed. The matrix error reports both terminal and capture states.
-Only seed captures advance the warm corpus. An evaluation's own capture remains
-in its private trial and never becomes input to the next held-out evaluation.
-
-The adapter reads one JSON object on stdin:
-
-```json
-{"messages":[{"role":"user","text":"..."}],"destination":"/isolated/corpus",
- "local_remote":"/isolated/local_knowledge.git","instance_id":"seed","cluster":"family",
- "native":{"harness":"codex","session_id":"actual-native-id",
- "transcript_path":"/isolated/native-session.jsonl","cwd":"/isolated/workspace",
- "stop_event_path":"/isolated/native-stop.json"}}
-```
-
-For Codex, the runner enables only its event recorder in the fresh G3 profile.
-It uses the actual native thread ID to locate the transcript and requires a
-matching native `Stop` event. Personal hooks and profiles are not copied.
-The `native` object accompanies the general adapter payload; the bundled
-first-party capture adapter requires it. For Claude Code it contains the actual
-`session_id`, `prompt_id`, transcript path and native Stop event path. The runner
-checks the event identity, workspace and owned transcript location before using
-the native mindie-agent-cc extractor and organizer. Kimi requires the owned
-session's wire transcript and matching workspace state.
-
-It must deterministically redact before saving, invoke the intended installed
-capture/indexing code, write actual Markdown into `destination`, use only
-`local_remote` for any Git publication, and return:
-
-```json
-{"status":"completed","tokens":{"total":0,"complete":true},"estimated_cost_usd":0}
-```
-
-The runner checks that the corpus actually changed and includes summary/indexer
-usage in the trial's cost. Missing metering withholds cost per resolved task.
-The adapter drains the native indexer's due batches rather than treating the
-first batch as completion. Failed, cancelled, or unknown indexing cannot be
-silently skipped or resubmitted.
-
-`mindie_bench.integrations.first_party` exposes `knowledge-mcp` and `capture`.
-Run it with the selected component interpreter and source or installed runtime.
-`knowledge-mcp --corpus ... --state ...` installs the physically filtered
-Markdown view with the first-party `MaterialStore` and rebuilds ReMe retrieval.
-It records actual query and explain references in the private profile.
-`capture` takes `--codex-scripts` / `--codex-bin` or
-`--claude-scripts` / `--claude-bin`, plus `--summary-model`, `--gitleaks`
-and a consumer `--query`. It validates native event/transcript identity, invokes
-the native transcript extractor and knowledge engine, runs the native small-model
-worker with LangMem, and retains deterministic redacted bodies plus indexing
-usage. It then pushes to the profile's fresh local bare Git repository, clones
-it independently, verifies the commit and package hashes, rebuilds retrieval,
-and reads the returned references before updating the warm corpus.
-
-Before local Git publication and again before the next round, `CorpusLinter`
-checks every newly exported package. It rejects unconditional global bans,
-absolute performance claims, missing assistant-authored root-cause/evidence/
-applicability sections, and a native Markdown index longer than 50 lines.
-It leaves the material intact and reports findings. Rejection prevents corpus
-consumption and produces a completed failure with reward zero.
-
-These are separate evidence boundaries: local Git delivery is not a GitHub PR,
-Grok review, or public merge; the adapter's consumer readback is not evidence
-that a foreground evaluation queried knowledge. A custom offline adapter also
-does not establish native Stop delivery. Read `docs/acceptance.md` for completed
-real runs rather than inferring acceptance from adapter availability.
+A passing seed can add one local unit through the unified SDK. The worker
+uses separate directories for distillation and fresh readback, checks the
+pinned reference and verifies the Markdown body digest. It works offline.
+The captured corpus digest must match before use by the held-out evaluation.
+An unmet prerequisite blocks its dependents. Keep seed effort, capture status,
+consumer retrieval and task outcome separately visible. Private readback
+alone cannot establish that a later model used the seed.
 
 ## L3 remote prerequisites
 
@@ -400,21 +380,14 @@ probe_command = ["/opt/bench/bin/npu-probe-json"]
 runtime_read_paths = ["/usr/local/Ascend", "/opt/python"]
 ```
 
-Native L3 also requires `remote.component_runtime`, using the existing five
-components. Set `interpreters` for `coordinator`, `npu-top`, `diagnostics`,
-`knowledge` and `remote-dev`; optional `python_paths` select explicit source
-checkouts. Its `endpoint` must name the physical host, while `diagnostics_root`
-names an owned output directory. Declare separate `port_ranges.master` and
-`port_ranges.hccl`, a heartbeat interval and a lease TTL. The controller records
-the actual component versions and revisions in each receipt.
-
-Coordinator is the allocation authority for both the target devices and port
-pairs. Live npu-top observations must confirm no foreign process or active
-AICore use before admission and after release. Missing or conflicting telemetry
-fails admission. During execution, process ownership uses the attested PID
-namespace, boot identity and process start ticks. The receipt exposes component
-call latency, lease acknowledgements, accepted/rejected samples and diagnostics
-delivery.
+For native L3, add the runtime section from the unified template. Set
+`remote.component_runtime.python`, `agent_root` and `revision` to a verified
+SDK environment. Reserve distinct `master_port` and `hccl_port` values from
+30000 through 45999. Heartbeat interval and TTL default to 10 and 180 seconds.
+The controller owns each exclusive lease. Require a fresh device inventory
+before and after use, identify processes by observed ownership, and retain
+missing or conflicting telemetry for investigation. A driver version alone
+does not identify a faulty host.
 
 Each slot gets independent `ASCEND_CACHE_PATH`, `TORCHINDUCTOR_CACHE_DIR`,
 `TRITON_CACHE_DIR` and `TMPDIR`, as well as leased `MASTER_PORT` and
@@ -515,7 +488,7 @@ boolean `expected_trigger` and `actual_trigger`. These are secondary metrics.
 
 ```sh
 uv run mindie-bench export-hf --input reports/demo/run --output dist/hf-demo \
-  --knowledge-python /absolute/installed-knowledge-runtime/bin/python \
+  --agent-root /absolute/MindIE-Agent \
   --gitleaks /absolute/bin/gitleaks
 ```
 
@@ -528,8 +501,5 @@ must still match; a scanner pass does not establish data integrity. Missing
 dependencies, identity corruption, scan findings, corrupt input or failed
 Parquet readback leave no published output directory. This command does not
 upload anything or restore a private value removed by the redactor.
-The installed component redactor runs with Python `-I`; export does not import
-modules from the invocation directory. The actual shadow-directory export
-preflight and its six real input rows are recorded in
-`docs/archive/acceptance-pre-g-history.md`; that checkpoint is not relabeled as G
-runtime acceptance.
+The SDK redaction worker runs in a bounded subprocess. Keep private raw
+inputs separate from the export and verify the destination before any upload.

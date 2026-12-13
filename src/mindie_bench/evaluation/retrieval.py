@@ -1,30 +1,39 @@
-# [Role] Runs frozen source-bound retrieval queries against a first-party store.
-# [Invariants] Fail closed: missing or uncertain evidence is never reported as success.
-# [Timeouts & Locks] Callers bound external waits; no unbounded process or lock wait is owned here.
-# [Side-Effect Policy] Writes only explicitly owned artifacts; no network or host user-directory mutation.
+"""Run a frozen offline diagnostic against one clean unified MindIE-Agent checkout.
 
-"""Execute frozen, source-bound queries against the selected first-party store."""
+[Role] Bind the measured SDK and document snapshot to the controller's judgement.
+[Invariants] Fail on changed inputs, missing arms or invalid observations.
+[Timeouts & Locks] Git commands and the isolated worker have independent deadlines.
+[Side-Effect Policy] The child receives no user profile. Only the controller writes reports.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+import re
 import subprocess
 import sys
-import time
+import tempfile
+import tomllib
+from collections import Counter
 from pathlib import Path
 from statistics import mean
 
-from mindie_bench.corpus import read_package
-from mindie_bench.io import digest, safe_relative, tree_hash, write_json
-from mindie_bench.scorer.metrics import retrieval_metrics
+from mindie_bench.host_acceptance import build_sandbox_env
+from mindie_bench.io import digest, sha256_file, tree_hash, write_json
+from mindie_bench.runner.host_platform import subprocess_window_kwargs, which_native
+
+_WORKER = Path(__file__).with_name("retrieval_worker.py")
+_DISPATCH = "import runpy,sys;sys.path.insert(0,sys.argv[1]);runpy.run_path(sys.argv[2],run_name='__main__')"
 
 
 def latency_summary(values: list[float]) -> dict:
+    if any(type(value) not in (float, int) or not math.isfinite(value) or value < 0 for value in values):
+        raise ValueError("nonfinite or negative duration")
     ordered = sorted(values)
 
-    def quantile(fraction):
+    def quantile(fraction: float) -> float:
         index = (len(ordered) - 1) * fraction
         low, high = math.floor(index), math.ceil(index)
         return ordered[low] + (ordered[high] - ordered[low]) * (index - low)
@@ -35,293 +44,321 @@ def latency_summary(values: list[float]) -> dict:
         p50_sec=quantile(0.5) if values else None,
         p95_sec=quantile(0.95) if len(values) >= 20 else None,
         p95_reason=None if len(values) >= 20 else "fewer_than_20_observations",
-        quantile_method="linear_interpolation; repeated reads, not independent workload draws",
+        quantile_method="linear_interpolation",
     )
 
 
-def load_labels(path: Path, corpus: Path, revision: str) -> list[dict]:
-    rows = [
-        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
-    ]
-    if not rows or len({row["sample_id"] for row in rows}) != len(rows):
-        raise ValueError("retrieval workload must contain unique, nonempty samples")
-    if any(not isinstance(row["sample_id"], str) or not row["sample_id"].strip() for row in rows):
-        raise ValueError("retrieval sample IDs must be nonempty text")
-    queries = [
-        " ".join(row["query"].casefold().split()) if isinstance(row["query"], str) else ""
-        for row in rows
-    ]
-    if len(set(queries)) != len(rows):
-        raise ValueError("duplicate query text cannot count as independent retrieval samples")
-    for row in rows:
-        if row["source_commit"] != revision:
-            raise ValueError("retrieval labels refer to a different corpus commit")
-        if not isinstance(row["query"], str) or not row["query"].strip():
-            raise ValueError("retrieval query must be nonempty text")
-        if row["label_scope"] != "positive_only_target_recovery":
-            raise ValueError("declare positive-only target recovery labels explicitly")
-        for field in ["relevant_task_ids", "relevant_block_ids"]:
-            values = row[field]
-            if not values or len(values) != len(set(values)):
-                raise ValueError("retrieval targets must be nonempty and unique")
-        expected_paths = set()
-        for task_id in row["relevant_task_ids"]:
-            if safe_relative(task_id) != task_id or "/" in task_id:
-                raise ValueError("invalid retrieval task ID")
-            package = read_package(corpus / "tasks" / task_id)
-            expected_paths.add(package.navigation.relative_to(corpus).as_posix())
-        for block in row["relevant_block_ids"]:
-            task_id, block_id = block.split(":", 1)
-            if task_id not in row["relevant_task_ids"] or "/" in safe_relative(block_id):
-                raise ValueError("block target must belong to a declared task")
-            path = corpus / "tasks" / task_id / "blocks" / (block_id + ".md")
-            expected_paths.add(path.relative_to(corpus).as_posix())
-        if not expected_paths <= row["source_files_sha256"].keys():
-            raise ValueError("retrieval labels must bind their navigation and exact target blocks")
-        for relative, expected in row["source_files_sha256"].items():
-            relative = safe_relative(relative)
-            source = corpus / relative
-            if source.is_symlink() or not source.resolve().is_relative_to(corpus.resolve()):
-                raise ValueError("retrieval label source escapes the corpus")
-            if hashlib.sha256(source.read_bytes()).hexdigest() != expected:
-                raise ValueError("retrieval relevance evidence changed")
-    return rows
+def _revision(root: Path) -> str:
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            [which_native("git") or "git", "-C", str(root), *args],
+            timeout=20, encoding="utf-8", **subprocess_window_kwargs(),
+        ).strip()
+
+    if not (root / "mindie_agent/knowledge/query_engine.py").is_file() or not (root / "corpora/nodes").is_dir():
+        raise ValueError("a unified MindIE-Agent source checkout with corpora/nodes is required")
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != root or git("status", "--porcelain"):
+        raise ValueError("MindIE-Agent checkout must be clean")
+    return git("rev-parse", "HEAD")
 
 
-def _selected_identity(hit):
-    from mindie_knowledge.materials.references import parse_read_ref
-
-    parsed = parse_read_ref(hit["ref"], domain="vllm-ascend")
-    return parsed["task_id"], parsed.get("block_id")
-
-
-def _body(corpus, task_id, block_id):
-    path = corpus / "tasks" / safe_relative(task_id) / "blocks" / (safe_relative(block_id) + ".md")
-    return path.read_text(encoding="utf-8").split("\n---\n\n", 1)[1]
+def _unique(pairs: list[tuple]) -> dict:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return out
 
 
-def evaluate_retrieval(
-    corpus: Path, labels: Path, output: Path, *, repetitions: int = 3, k: int = 3
-) -> dict:
-    import mindie_knowledge
+def _public(suite: Path) -> dict:
+    """Read only instruction text and public observations for the scored engineering tasks."""
+    repo = suite.parents[1]
+    engineering = repo / "benchmarks/engineering"
+    bank = tomllib.loads((engineering / "acceptance.toml").read_text(encoding="utf-8"))
+    sources = {}
+    for group, base, subdir, files in (
+        ("repository", repo / "tasks/zh-vague", "", ("environment/observations.json",)),
+        ("replay", engineering / "field", "public", ("service.py", "traffic.json")),
+        ("hardware", repo / "tasks/inference", "", ("environment.md",)),
+    ):
+        for category in ("functional", "performance", "accuracy"):
+            for key in bank[group].get(category, []):
+                if key in sources or not re.fullmatch("[a-z0-9_-]+", key):
+                    raise ValueError("invalid or duplicate engineering task")
+                folder = base / key / subdir
+                sources[key] = {
+                    "prompt": (folder / "instruction.md").read_text(encoding="utf-8").strip(),
+                    "public_sha256": {name: sha256_file(folder / name) for name in files},
+                }
+    return sources
 
-    from mindie_bench.integrations.first_party import consumer, explain
-    from mindie_bench.runner.host_platform import subprocess_window_kwargs, which_native
 
-    if repetitions < 1 or k < 1:
-        raise ValueError("retrieval repetitions and k must be positive")
-    corpus, labels = corpus.resolve(strict=True), labels.resolve(strict=True)
-    git_exe = which_native("git") or "git"
-    revision = subprocess.check_output(
-        [git_exe, "-C", str(corpus), "rev-parse", "HEAD"],
-        text=True,
-        encoding="utf-8",
-        timeout=30,
-        **subprocess_window_kwargs(),
-    ).strip()
-    dirty = subprocess.check_output(
-        [git_exe, "-C", str(corpus), "status", "--porcelain"],
-        text=True,
-        encoding="utf-8",
-        timeout=30,
-        **subprocess_window_kwargs(),
-    )
-    if dirty:
-        raise ValueError("component retrieval requires a clean, pinned corpus")
-    rows = load_labels(labels, corpus, revision)
-    component_root = Path(mindie_knowledge.__file__).resolve().parent
-    component_sources = {
-        path.relative_to(component_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(component_root.rglob("*.py"))
+def _identity(root: Path, suite: Path, public: dict) -> dict[str, str]:
+    return {
+        "agent_sha": _revision(root),
+        "package_sha256": tree_hash(root / "mindie_agent"),
+        "corpus_sha256": tree_hash(root / "corpora"),
+        "query_engine_sha256": sha256_file(root / "mindie_agent/knowledge/query_engine.py"),
+        "controller_sha256": sha256_file(Path(__file__)),
+        "worker_sha256": sha256_file(_WORKER),
+        "labels_sha256": sha256_file(suite / "unified-targets.json"),
+        "prompts_sha256": sha256_file(suite / "unified-prompts.json"),
+        "public_sha256": digest(public),
     }
-    component_identity = dict(
-        interpreter=sys.executable,
-        python_version=sys.version,
-        source_sha256=digest(component_sources),
-        source_python_files=len(component_sources),
-        benchmark_runner_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-    )
-    original_hash = tree_hash(corpus)
-    output.mkdir(parents=True, exist_ok=False)
-    output.chmod(0o700)
-    (output / "labels.jsonl").write_bytes(labels.read_bytes())
-    write_json(
-        output / "workload.json",
-        dict(
-            schema="mindie-bench-retrieval-workload/1",
-            source_commit=revision,
-            corpus_sha256=original_hash,
-            labels_sha256=hashlib.sha256(labels.read_bytes()).hexdigest(),
-            distinct_queries=len(rows),
-            repetitions=repetitions,
-            k=k,
-            label_scope="positive_only_target_recovery",
-            component_identity=component_identity,
-        ),
-        exclusive=True,
-    )
-    observations, summaries = [], []
-    reader = None
-    primary = None
-    result = None
-    phase = "install"
-    started = time.perf_counter()
-    try:
-        reader = consumer(corpus, output / "state", revision)
-        installed_sec = time.perf_counter() - started
-        phase = "index"
-        started = time.perf_counter()
-        readiness = reader.refresh_index()
-        index_sec = time.perf_counter() - started
-        if readiness.get("complete") is not True:
-            raise RuntimeError("first-party retrieval index is not ready")
-        for row in rows:
-            samples = []
-            for repetition in range(1, repetitions + 1):
-                phase = "query"
-                started = time.perf_counter()
-                page = reader.search(query=row["query"], limit=k)
-                query_sec = time.perf_counter() - started
-                ranked = page["results"] if isinstance(page, dict) else page
-                if not isinstance(ranked, list):
-                    raise ValueError("first-party search did not return ranked results")
-                identities = [_selected_identity(hit) for hit in ranked]
-                tasks = list(dict.fromkeys(task_id for task_id, _ in identities))
-                blocks = [f"{task}:{block}" for task, block in identities if block is not None]
-                sample = dict(
-                    sample_id=row["sample_id"],
-                    repetition=repetition,
-                    request_kind=(
-                        "first_query_for_this_label" if repetition == 1 else "repeat_same_query"
-                    ),
-                    query_sec=query_sec,
-                    ranked_task_ids=tasks,
-                    ranked_block_ids=blocks,
-                    task_metrics=retrieval_metrics(tasks, set(row["relevant_task_ids"]), k=k),
-                    block_metrics=retrieval_metrics(blocks, set(row["relevant_block_ids"]), k=k),
-                    query_result_utf8_bytes=len(json.dumps(page, ensure_ascii=False).encode("utf-8")),
-                    explain_sec=None,
-                    returned_body_sha256=None,
-                )
-                if ranked:
-                    phase = "explain"
-                    started = time.perf_counter()
-                    value = explain(reader, ranked[0]["ref"])
-                    sample["explain_sec"] = time.perf_counter() - started
-                    task_id, block_id = identities[0]
-                    if block_id is not None:
-                        source = _body(corpus, task_id, block_id)
-                        if value["content"] != source:
-                            raise RuntimeError("component explain body differs from canonical Markdown")
-                        sample["returned_body_sha256"] = hashlib.sha256(source.encode()).hexdigest()
-                        sample["returned_body_utf8_bytes"] = len(source.encode())
-                    sample["explain_result_utf8_bytes"] = len(
-                        json.dumps(value, ensure_ascii=False).encode("utf-8")
-                    )
-                observations.append(sample)
-                samples.append(sample)
-                with (output / "observations.jsonl").open("a", encoding="utf-8", newline="\n") as stream:
-                    stream.write(json.dumps(sample, ensure_ascii=False) + "\n")
-            summaries.append(
-                dict(
-                    sample_id=row["sample_id"],
-                    query_kind=row.get("query_kind", "unspecified"),
-                    task_metrics={
-                        key: mean(sample["task_metrics"][key] for sample in samples)
-                        for key in samples[0]["task_metrics"]
-                    },
-                    block_metrics={
-                        key: mean(sample["block_metrics"][key] for sample in samples)
-                        for key in samples[0]["block_metrics"]
-                    },
-                    ranking_varied=len({tuple(sample["ranked_block_ids"]) for sample in samples}) > 1,
-                )
-            )
-        phase = "source_integrity"
-        if tree_hash(corpus) != original_hash:
-            raise RuntimeError("source corpus changed during component evaluation")
-        result = dict(
-            schema="mindie-bench-component-retrieval/1",
-            status="completed",
-            role="component_target_recovery_not_end_to_end_benefit",
-            distinct_queries=len(rows),
-            measured_query_calls=len(observations),
-            repetitions=repetitions,
-            k=k,
-            source_commit=revision,
-            component_identity=component_identity,
-            source_corpus_unchanged=True,
-            install_sec=installed_sec,
-            index_build_sec=index_sec,
-            query_latency=latency_summary([row["query_sec"] for row in observations]),
-            explain_latency=latency_summary(
-                [row["explain_sec"] for row in observations if row["explain_sec"] is not None]
-            ),
-            task_metrics={
-                key: mean(row["task_metrics"][key] for row in summaries)
-                for key in summaries[0]["task_metrics"]
-            },
-            block_metrics={
-                key: mean(row["block_metrics"][key] for row in summaries)
-                for key in summaries[0]["block_metrics"]
-            },
-            per_query=summaries,
-            token_reduction=None,
-            token_reduction_reason="UTF-8 payload bytes are observed; no model tokenizer supplied",
-            limits=[
-                "Positive-only target labels are not exhaustive relevance judgments.",
-                "Repeated requests do not increase the number of independent queries.",
-                "Component latency under this workload is not a production SLA.",
-                "No native Agent, Stop, paid model, network or NPU request is made by this runner.",
-            ],
+
+
+def _plan(manifest: dict, prompts: dict, public: dict) -> dict[str, list[dict]]:
+    tasks = {task["instance_id"]: task for task in manifest["tasks"]}
+    if not tasks or tasks.keys() != prompts.keys() or tasks.keys() != public.keys():
+        raise ValueError("missing or extra engineering task")
+    if len(tasks) != len(manifest["tasks"]):
+        raise ValueError("duplicate engineering task")
+    originals: dict[str, list[str]] = {}
+    observed = []
+
+    def entry(text: str, keys: list[str]) -> dict:
+        task = tasks[keys[0]]
+        unique = len(keys) == 1
+        return dict(
+            query=text,
+            query_sha256=hashlib.sha256(text.encode()).hexdigest(),
+            instance_ids=keys,
+            scope=task["scope"] if unique else "ambiguous",
+            targets=[t["unit_id"] for t in task["targets"]] if unique else [],
         )
-    except BaseException as error:
-        primary = error
-        raise
-    finally:
-        cleanup_error = None
-        if reader is not None:
-            try:
-                reader.close()
-            except BaseException as cleanup:
-                cleanup_error = cleanup
-                if primary is not None:
-                    primary.add_note(
-                        f"retrieval store close also failed: {type(cleanup).__name__}: {cleanup}"
-                    )
-        failure = primary if primary is not None else cleanup_error
-        if primary is None and cleanup_error is not None and result is not None:
-            # The retrieval evaluation already completed. Keep its measured
-            # observations and attach the close failure as secondary evidence.
-            result["cleanup_errors"] = [
-                dict(type=type(cleanup_error).__name__, message=str(cleanup_error))
-            ]
-            result["cleanup_warning"] = "retrieval store close failed after completed evaluation"
-            failure = None
-            cleanup_error = None
-        if failure is not None:
-            try:
-                write_json(
-                    output / "failure.json",
-                    dict(
-                        status="failed",
-                        phase=phase if primary is not None else "close",
-                        error=dict(type=type(failure).__name__, message=str(failure)),
-                        notes=getattr(failure, "__notes__", []),
-                        cleanup_error=(
-                            dict(type=type(cleanup_error).__name__, message=str(cleanup_error))
-                            if cleanup_error is not None
-                            else None
-                        ),
-                        completed_observations=len(observations),
-                    ),
-                )
-            except BaseException as logging_error:
-                failure.add_note(
-                    "retrieval failure recording also failed: "
-                    f"{type(logging_error).__name__}: {logging_error}"
-                )
-        if primary is None and cleanup_error is not None:
-            raise cleanup_error
-    write_json(output / "summary.json", result, exclusive=True)
+
+    for key, task in tasks.items():
+        prompt = prompts[key]
+        if (
+            not prompt
+            or prompt != public[key]["prompt"]
+            or hashlib.sha256(prompt.encode()).hexdigest() != task["prompt_sha256"]
+            or public[key]["public_sha256"] != task["public_sha256"]
+        ):
+            raise ValueError(f"public source or prompt drift: {key}")
+        originals.setdefault(prompt, []).append(key)
+        row = entry(prompt + "\n" + task["observations"], [key])
+        if not task["observations"].strip() or row["query_sha256"] != task["observed_sha256"]:
+            raise ValueError(f"observed query drift: {key}")
+        if (
+            not task["reason"].strip()
+            or row["scope"] not in ("direct", "adjacent", "unlabelled")
+            or bool(row["targets"]) != (row["scope"] != "unlabelled")
+            or len(row["targets"]) != len(set(row["targets"]))
+        ):
+            raise ValueError(f"invalid evidence label: {key}")
+        observed.append(row)
+    raw = [entry(text, keys) for text, keys in originals.items()]
+    if len({r["query_sha256"] for r in raw + observed}) != len(raw) + len(observed):
+        raise ValueError("duplicate observed query")
+    return {"original": raw, "with_observations": observed}
+
+
+def _verify_evidence(root: Path, manifest: dict, identity: dict) -> set[str]:
+    if (
+        manifest["corpus_sha256"] != identity["corpus_sha256"]
+        or not re.fullmatch("[0-9a-f]{40}", manifest["corpus_revision"])
+        or not re.fullmatch("sha256:[0-9a-f]{64}", manifest["snapshot"])
+    ):
+        raise ValueError("corpus drift: review and label the new snapshot before measuring")
+    paths = list((root / "corpora/nodes").rglob("unit-*.md"))
+    docs = {p.stem: p for p in paths}
+    if len(docs) != len(paths) or len(docs) != manifest["documents"]:
+        raise ValueError("incomplete corpus inventory")
+    targets = set()
+    for task in manifest["tasks"]:
+        for target in task["targets"]:
+            uid = target["unit_id"]
+            if uid not in docs or sha256_file(docs[uid]) != target["source_sha256"]:
+                raise ValueError(f"target document drift: {uid}")
+            body = docs[uid].read_text(encoding="utf-8").partition("\n---\n")[2]
+            if not target["evidence"].strip() or target["evidence"] not in body:
+                raise ValueError(f"unsupported passage: {uid}")
+            targets.add(uid)
+    checked = set()
+    for check in manifest["applicability"]:
+        uid, ctx, conflict = check["unit_id"], check["conditions"], check["conflict"]
+        if (
+            uid in checked
+            or uid not in targets
+            or len(conflict) != 1
+            or not conflict.keys() <= ctx.keys()
+            or ctx | conflict == ctx
+        ):
+            raise ValueError(f"invalid applicability control: {uid}")
+        checked.add(uid)
+    if not checked:
+        raise ValueError("missing applicability controls")
+    return set(docs)
+
+
+def _rank(targets: list[str], top: list[str]) -> int | None:
+    return next((i for i, uid in enumerate(top, 1) if uid in targets), None)
+
+
+def _aggregate(rows: list[dict], key: str) -> dict:
+    hits = [r[key] for r in rows if r[key] is not None]
+    return {
+        "n": len(rows),
+        "hit1": hits.count(1),
+        "hit3": sum(r <= 3 for r in hits),
+        "hit5": len(hits),
+        "mrr5": round(sum(1 / r for r in hits) / len(rows), 4) if rows else None,
+    }
+
+
+def _metrics(rows: list[dict]) -> dict:
+    explanations = [item for row in rows for item in row["explanations"]]
+    counts = {
+        "queries": len(rows),
+        "ambiguous": sum(r["scope"] == "ambiguous" for r in rows),
+        "unlabelled": sum(r["scope"] == "unlabelled" for r in rows),
+        "query_estimated_tokens": sum(r["query_estimated_tokens"] for r in rows),
+        "explain_estimated_tokens": sum(u["estimated_tokens"] for u in explanations),
+        "body_delivery": dict(
+            attempts=len(explanations),
+            exact=sum(u["delivered"] for u in explanations),
+            budget_excluded=sum(u["budget_excluded"] for u in explanations),
+        ),
+    }
+    for scope in ("direct", "adjacent"):
+        selected = [r for r in rows if r["scope"] == scope]
+        counts[scope] = dict(
+            knowledge=_aggregate(selected, "rank"),
+            naive=_aggregate(selected, "naive_rank"),
+            explained=sum(r["explained"] for r in selected),
+            ready=sum(r["ready"] for r in selected),
+        )
+    return counts
+
+
+def _paired(original: list[dict], with_observations: list[dict]) -> dict:
+    """Compare top-five recovery only where both queries share one known case."""
+    after = {r["instance_ids"][0]: r["rank"] is not None for r in with_observations}
+    result = {}
+    for scope in ("direct", "adjacent"):
+        pairs = Counter(
+            (r["rank"] is not None, after[r["instance_ids"][0]])
+            for r in original if r["scope"] == scope
+        )
+        result[scope] = dict(
+            n=pairs.total(), both=pairs[True, True], neither=pairs[False, False],
+            gained=pairs[False, True], lost=pairs[True, False],
+        )
     return result
+
+
+def _score(row: dict, planned: dict, docs: set[str]) -> dict:
+    if row["query_sha256"] != planned["query_sha256"]:
+        raise ValueError("unexpected or duplicated query")
+    for candidates in (row["top5"], row["naive_top5"]):
+        if len(candidates) > 5 or len(set(candidates)) != len(candidates) or not set(candidates) <= docs:
+            raise ValueError("invalid candidate ranking")
+    explanations = row["explanations"]
+    if row["top5"] != [item["unit_id"] for item in explanations]:
+        raise ValueError("missing or mismatched explanation")
+    tokens = [row["query_estimated_tokens"]]
+    for item in explanations:
+        tokens.extend((item["estimated_tokens"], item["minimum_tokens"]))
+        if any(type(item[k]) is not bool for k in ("delivered", "ready", "budget_excluded")):
+            raise ValueError("invalid explanation flags")
+        if item["delivered"] and item["budget_excluded"]:
+            raise ValueError("budget-excluded body counted as delivered")
+    if any(type(x) is not int or x < 0 for x in tokens):
+        raise ValueError("invalid token estimate")
+    targets = planned["targets"]
+    delivered = [item for item in explanations if item["unit_id"] in targets and item["delivered"]]
+    return dict(
+        **row,
+        instance_ids=planned["instance_ids"],
+        scope=planned["scope"],
+        targets=targets,
+        rank=_rank(targets, row["top5"]),
+        naive_rank=_rank(targets, row["naive_top5"]),
+        explained=bool(delivered) if targets else None,
+        ready=any(u["ready"] and u["states"] == ["matched"] for u in delivered) if targets else None,
+    )
+
+
+def _controls(checks: list[dict], results: list[dict]) -> list[dict]:
+    expected = []
+    for check in checks:
+        uid, ctx = check["unit_id"], check["conditions"]
+        expected.extend([
+            (uid, ctx, "matched"), (uid, {}, "unknown"), (uid, ctx | check["conflict"], "mismatch")
+        ])
+    controls = []
+    for (uid, ctx, state), item in zip(expected, results, strict=True):
+        if item["unit_id"] != uid or item["conditions"] != ctx:
+            raise ValueError("unexpected applicability control")
+        passed = (
+            item["states"] == [state]
+            and item["ready"] is (state == "matched")
+            and item["delivered"] is (state != "mismatch")
+        )
+        controls.append(dict(**item, expected=state, passed=passed))
+    return controls
+
+
+def _report(raw: dict, manifest: dict, identity: dict, plan: dict, docs: set[str]) -> dict:
+    if (
+        raw["snapshot"] != manifest["snapshot"]
+        or raw["documents"] != len(docs)
+        or raw["query_engine_sha256"] != identity["query_engine_sha256"]
+    ):
+        raise ValueError("agent or corpus drift")
+    rows = raw["rows"]
+    if len(rows) != sum(map(len, plan.values())):
+        raise ValueError("incomplete query denominator")
+    stream = iter(rows)
+    records = {
+        variant: [_score(next(stream), query, docs) for query in queries]
+        for variant, queries in plan.items()
+    }
+    return dict(
+        schema="mindie-bench-unified-retrieval/2",
+        **identity,
+        snapshot=raw["snapshot"],
+        documents=len(docs),
+        corpus_revision=manifest["corpus_revision"],
+        records=records,
+        metrics={variant: _metrics(results) for variant, results in records.items()},
+        paired_at5=_paired(**records),
+        applicability=_controls(manifest["applicability"], raw["applicability"]),
+        query_latency=latency_summary([row["query_sec"] for row in rows]),
+        explain_latency=latency_summary([item["seconds"] for row in rows for item in row["explanations"]]),
+    )
+
+
+def evaluate_retrieval(agent_root: Path, suite: Path, output: Path) -> dict:
+    root, suite, output = agent_root.resolve(strict=True), suite.resolve(strict=True), output.resolve()
+    if output.exists() or output.is_relative_to(root) or output.is_relative_to(suite):
+        raise ValueError("choose a fresh output directory outside the agent and the suite")
+    public = _public(suite)
+    identity = _identity(root, suite, public)
+    manifest = json.loads((suite / "unified-targets.json").read_bytes(), object_pairs_hook=_unique)
+    prompts = json.loads((suite / "unified-prompts.json").read_bytes(), object_pairs_hook=_unique)
+    plan = _plan(manifest, prompts, public)
+    docs = _verify_evidence(root, manifest, identity)
+    request = dict(
+        snapshot_digest=manifest["snapshot"],
+        queries=[row["query"] for queries in plan.values() for row in queries],
+        controls=manifest["applicability"],
+    )
+    with tempfile.TemporaryDirectory(prefix="mindie-retrieval-") as directory:
+        home = Path(directory).resolve()
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", "-c", _DISPATCH, str(root), str(_WORKER)],
+            env=build_sandbox_env(home),
+            cwd=home,
+            input=json.dumps(request, allow_nan=False),
+            encoding="utf-8", capture_output=True, timeout=300, **subprocess_window_kwargs(),
+        )
+    if result.returncode:
+        raise ValueError(f"retrieval probe failed ({result.returncode}): {result.stderr[-900:]}")
+    if _identity(root, suite, _public(suite)) != identity:
+        raise ValueError("retrieval inputs changed during the run")
+    raw = json.loads(result.stdout, object_pairs_hook=_unique)
+    report = _report(raw, manifest, identity, plan, docs)
+    output.mkdir(parents=True, exist_ok=False)
+    write_json(output / "report.json", report, exclusive=True)
+    return report

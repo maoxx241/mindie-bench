@@ -1,0 +1,311 @@
+[
+  {
+    "id": "rollout-516",
+    "input": {
+      "model": {
+        "num_hidden_layers": 28,
+        "num_key_value_heads": 4,
+        "head_dim": 128,
+        "block_size": 128,
+        "num_blocks": 768
+      },
+      "previous": {
+        "HCCL_BUFFSIZE": 256,
+        "num_redundant_experts": 0,
+        "num_speculative_tokens": 1,
+        "max_num_batched_tokens": 4096
+      },
+      "current": {
+        "HCCL_BUFFSIZE": 256,
+        "num_redundant_experts": 0,
+        "num_speculative_tokens": 1,
+        "max_num_batched_tokens": 8192
+      },
+      "loss": {
+        "HCCL_BUFFSIZE": 3,
+        "num_redundant_experts": 1,
+        "num_speculative_tokens": 2,
+        "max_num_batched_tokens": 5
+      },
+      "ranks": [
+        {
+          "free_mib": 62365,
+          "fixed_mib": 53312,
+          "margin_mib": 512,
+          "expert_mib": 512,
+          "arenas": [
+            [1,1,0,2048]
+          ],
+          "windows": {
+            "4096": [
+              ["profile_run","gate",0,4,1024],
+              ["prefill","ffn",6,9,1536]
+            ],
+            "8192": [
+              ["profile_run","gate",0,6,1280],
+              ["prefill","ffn",7,11,2048]
+            ]
+          }
+        },
+        {
+          "free_mib": 62651,
+          "fixed_mib": 54000,
+          "margin_mib": 512,
+          "expert_mib": 512,
+          "arenas": [
+            [1,1,0,2048]
+          ],
+          "windows": {
+            "4096": [
+              ["profile_run","gate",0,4,1024],
+              ["prefill","ffn",6,9,1536]
+            ],
+            "8192": [
+              ["profile_run","gate",0,6,1280],
+              ["prefill","ffn",7,11,2048]
+            ]
+          }
+        }
+      ]
+    },
+    "capture": {
+      "source": "allocator replay",
+      "previous": "ready",
+      "current": "ready",
+      "synchronized": "decode/1"
+    }
+  },
+  {
+    "id": "rollout-521",
+    "input": {
+      "model": {
+        "num_hidden_layers": 28,
+        "num_key_value_heads": 4,
+        "head_dim": 128,
+        "block_size": 128,
+        "num_blocks": 768
+      },
+      "previous": {
+        "HCCL_BUFFSIZE": 128,
+        "num_redundant_experts": 0,
+        "num_speculative_tokens": 1,
+        "max_num_batched_tokens": 4096
+      },
+      "current": {
+        "HCCL_BUFFSIZE": 256,
+        "num_redundant_experts": 4,
+        "num_speculative_tokens": 3,
+        "max_num_batched_tokens": 8192
+      },
+      "loss": {
+        "HCCL_BUFFSIZE": 7,
+        "num_redundant_experts": 2,
+        "num_speculative_tokens": 1,
+        "max_num_batched_tokens": 6
+      },
+      "ranks": [
+        {
+          "free_mib": 62365,
+          "fixed_mib": 53248,
+          "margin_mib": 768,
+          "expert_mib": 512,
+          "arenas": [
+            [2,2,128,2048],
+            [2,1,0,2048]
+          ],
+          "windows": {
+            "4096": [
+              ["profile_run","gate",0,4,1024],
+              ["prefill","dispatch",0,7,1152],
+              ["prefill","gate",4,8,512]
+            ],
+            "8192": [
+              ["profile_run","gate",0,4,1536],
+              ["prefill","dispatch",0,9,1800],
+              ["prefill","expand",9,12,1152],
+              ["prefill","ffn",4,9,1024],
+              ["prefill","dispatch",2,7,1800],
+              ["decode","verify",0,8,2048]
+            ]
+          }
+        },
+        {
+          "free_mib": 62651,
+          "fixed_mib": 53888,
+          "margin_mib": 768,
+          "expert_mib": 512,
+          "arenas": [
+            [2,2,128,2048],
+            [2,1,0,2048]
+          ],
+          "windows": {
+            "4096": [
+              ["profile_run","gate",0,4,1024],
+              ["prefill","dispatch",0,7,1152],
+              ["prefill","gate",4,8,512]
+            ],
+            "8192": [
+              ["profile_run","gate",0,4,1536],
+              ["prefill","dispatch",0,9,2176],
+              ["prefill","expand",9,12,1152],
+              ["prefill","ffn",4,9,1280],
+              ["prefill","dispatch",2,7,2176],
+              ["decode","verify",0,8,2048]
+            ]
+          }
+        }
+      ]
+    },
+    "capture": {
+      "source": "allocator replay",
+      "previous": "ready",
+      "current": "NPU out of memory",
+      "last_success": "profile_run",
+      "first_error": {
+        "rank": 1,
+        "op": "prefill/ffn",
+        "request_mib": 1280
+      },
+      "peer": "HCCL timeout after worker exit"
+    }
+  },
+  {
+    "id": "rollout-533",
+    "input": {
+      "model": {
+        "num_hidden_layers": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "block_size": 128,
+        "num_blocks": 1024
+      },
+      "previous": {
+        "HCCL_BUFFSIZE": 128,
+        "num_redundant_experts": 4,
+        "num_speculative_tokens": 1,
+        "max_num_batched_tokens": 4096
+      },
+      "current": {
+        "HCCL_BUFFSIZE": 512,
+        "num_redundant_experts": 8,
+        "num_speculative_tokens": 4,
+        "max_num_batched_tokens": 8192
+      },
+      "loss": {
+        "HCCL_BUFFSIZE": 9,
+        "num_redundant_experts": 1,
+        "num_speculative_tokens": 2,
+        "max_num_batched_tokens": 2
+      },
+      "ranks": [
+        {
+          "free_mib": 62365,
+          "fixed_mib": 52600,
+          "margin_mib": 512,
+          "expert_mib": 384,
+          "arenas": [
+            [2,1,1024,2048],
+            [2,2,32,64]
+          ],
+          "windows": {
+            "4096": [
+              ["profile_run","a",0,4,704],
+              ["decode","b",0,4,960],
+              ["prefill","a",6,11,896]
+            ],
+            "8192": [
+              ["profile_run","a",0,3,1024],
+              ["prefill","gate",0,5,1088],
+              ["decode","b",2,6,1152],
+              ["decode","c",5,7,1136],
+              ["decode","d",7,8,1792]
+            ]
+          }
+        },
+        {
+          "free_mib": 62651,
+          "fixed_mib": 52900,
+          "margin_mib": 512,
+          "expert_mib": 384,
+          "arenas": [
+            [2,1,1024,2048],
+            [2,2,32,64]
+          ],
+          "windows": {
+            "4096": [
+              ["profile_run","a",0,4,704],
+              ["decode","b",0,4,960],
+              ["prefill","a",6,11,896]
+            ],
+            "8192": [
+              ["profile_run","a",0,3,1024],
+              ["prefill","gate",0,5,1088],
+              ["decode","b",2,6,1152],
+              ["decode","c",5,7,1200],
+              ["decode","d",7,8,1792]
+            ]
+          }
+        },
+        {
+          "free_mib": 62377,
+          "fixed_mib": 52500,
+          "margin_mib": 512,
+          "expert_mib": 384,
+          "arenas": [
+            [2,1,1024,2048],
+            [2,2,32,64]
+          ],
+          "windows": {
+            "4096": [
+              ["profile_run","a",0,4,704],
+              ["decode","b",0,4,960],
+              ["prefill","a",6,11,896]
+            ],
+            "8192": [
+              ["profile_run","a",0,3,1024],
+              ["prefill","gate",0,5,1088],
+              ["decode","b",2,6,1152],
+              ["decode","c",5,7,1248],
+              ["decode","d",7,8,1792]
+            ]
+          }
+        },
+        {
+          "free_mib": 62639,
+          "fixed_mib": 53000,
+          "margin_mib": 512,
+          "expert_mib": 384,
+          "arenas": [
+            [2,1,1024,2048],
+            [2,2,32,64]
+          ],
+          "windows": {
+            "4096": [
+              ["profile_run","a",0,4,704],
+              ["decode","b",0,4,960],
+              ["prefill","a",6,11,896]
+            ],
+            "8192": [
+              ["profile_run","a",0,3,1024],
+              ["prefill","gate",0,5,1088],
+              ["decode","b",2,6,1152],
+              ["decode","c",5,7,1344],
+              ["decode","d",7,8,1792]
+            ]
+          }
+        }
+      ]
+    },
+    "capture": {
+      "source": "allocator replay",
+      "previous": "ready",
+      "current": "NPU out of memory",
+      "last_success": "first prefill",
+      "first_error": {
+        "rank": 3,
+        "op": "decode/c",
+        "request_mib": 1344
+      }
+    }
+  }
+]

@@ -8,7 +8,7 @@ evidence = "verified"
 repository = "vllm-project/vllm-ascend"
 fix_commit = "0aa1b486c0e6d3fb457822da2b9b49ede2578562"
 issue = "14024"
-validation_scope = "multi-file historical vllm-ascend regression check without workspace test spoilers"
+validation_scope = "CPU DCP rank-local slot addressing, MTP buffer capacity and independent draft-step warmup"
 [mindie_knowledge]
 corpus_id = "ascend"
 knowledge_gradient = "near_exact"
@@ -17,8 +17,11 @@ target_files = ["vllm_ascend/worker/block_table.py", "vllm_ascend/spec_decode/ll
 [budget]
 max_turns = 120
 max_npu_runs = 12
-timeout_sec = 600
+timeout_sec = 900
 verifier_timeout_sec = 180
+[edit_scope]
+prefixes = ["vllm_ascend/"]
+
 [environment.l2]
-repo_path = "/Users/maoxx241/code/vllm-ascend"
+repo_path = "../../../repositories/vllm-ascend"
 base_commit = "63bd2c418c8914201981f1150fc0e0ae5724896e"

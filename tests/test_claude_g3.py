@@ -2,9 +2,7 @@
 
 import json
 import os
-import platform
 import shlex
-import shutil
 import subprocess
 import sys
 import threading
@@ -14,10 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from mindie_bench.integrations import claude_stop, first_party
+from mindie_bench.integrations import claude_stop
 from mindie_bench.models import HarnessConfig
 from mindie_bench.runner.drivers.claude_code import ClaudeCodeDriver
-from mindie_bench.runner.host_platform import which_native
 from mindie_bench.runner.sandbox import native_command
 
 
@@ -120,102 +117,12 @@ def test_claude_native_stream_session_is_exact_and_cannot_change():
         ClaudeCodeDriver().consume({"type": "system", "subtype": "init"}, 0, 0)
 
 
-def test_cc_capture_selects_real_adapter_contract_and_native_prompt_not_codex(tmp_path, monkeypatch):
-    root = tmp_path / "profile"
-    root.mkdir()
-    profile = root / "claude"
-    profile.mkdir()
-    scripts = tmp_path / "cc-scripts"
-    scripts.mkdir()
-    (scripts / "organizer.py").write_text("# native component worker fixture\n")
-    event = stop_event(tmp_path)
-    stop = root / "native-stop.json"
-    stop.write_text(json.dumps(event))
-    calls = []
-    adapter = SimpleNamespace(
-        capture_source=lambda path, identity: (
-            calls.append((path, identity)) or dict(project_root=event["cwd"], created_at=1)
-        )
-    )
-    monkeypatch.setitem(sys.modules, "transcript", adapter)
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
-    monkeypatch.setenv("ANTHROPIC_MODEL", "foreground-model")
-    monkeypatch.setenv("MINDIE_CC_CONFIG", "fixture-before")
-    monkeypatch.setenv("MINDIE_CC_BIN", "fixture-before")
-    monkeypatch.syspath_prepend(str(scripts))
-    args = SimpleNamespace(
-        claude_scripts=str(scripts), claude_bin="/explicit/native/claude", summary_model="summary-model"
-    )
-    native = dict(
-        harness="claude-code",
-        session_id=event["session_id"],
-        transcript_path=event["transcript_path"],
-        cwd=event["cwd"],
-        stop_event_path=str(stop),
-    )
-    actual, source, selected, directory, worker = first_party.native_capture_inputs(args, native, root)
-    assert calls == [(event["transcript_path"], event["session_id"])]
-    assert actual["turn_id"] == event["prompt_id"]
-    assert selected is adapter and worker == "organizer.py" and directory == scripts
-    assert source["project_root"] == event["cwd"]
-    assert json.loads((root / "benchmark-cc-adapter.json").read_text()) == {
-        "claude_config_dir": str(profile)
-    }
-    assert first_party.os.environ["ANTHROPIC_MODEL"] == "summary-model"
-    with pytest.raises(ValueError, match="foreground task differ"):
-        first_party.native_capture_inputs(args, {**native, "session_id": "wrong"}, root)
-    with pytest.raises(ValueError, match="requires an actual Codex or Claude"):
-        first_party.native_capture_inputs(args, {**native, "harness": "unsupported"}, root)
-
-
-@pytest.mark.skipif(
-    platform.system() not in {"Darwin", "Linux"}
-    or (platform.system() == "Linux" and not which_native("bwrap")),
-    reason="Kernel filesystem sandbox requires macOS Seatbelt or Linux bubblewrap",
-)
-def test_native_summary_loader_reads_only_the_selected_package_and_adapter(tmp_path):
-    capsule, scripts = tmp_path / "capsule", tmp_path / "adapter"
-    capsule.mkdir()
-    package = capsule / "mindie_knowledge"
-    package.mkdir()
-    scripts.mkdir()
-    (package / "__init__.py").write_text('IDENTITY = "selected-component"\n')
-    (package / "public.py").write_text('VALUE = "component-submodule"\n')
-    private = capsule / "unrelated-private-source.py"
-    private.write_text('GOLD = "must not be readable"\n')
-    # Seatbelt denies reads; bwrap omits the unbound sibling from its namespace.
-    denied = "PermissionError" if sys.platform == "darwin" else "(PermissionError, FileNotFoundError)"
-    (scripts / "organizer.py").write_text(
-        "import json\n"
-        "from pathlib import Path\n"
-        "from mindie_knowledge import IDENTITY\n"
-        "from mindie_knowledge.public import VALUE\n"
-        f"try:\n    Path({str(private)!r}).read_text()\n"
-        f"except {denied}:\n    pass\n"
-        "else:\n    raise RuntimeError('sibling source was exposed')\n"
-        "print(json.dumps([IDENTITY, VALUE]))\n"
-    )
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    command = native_command(
-        first_party.native_summary_command(package, scripts, "organizer.py"),
-        read=[Path(sys.prefix), Path(sys.base_prefix), package, scripts],
-        write=[workspace],
-        cwd=workspace,
-        policy_path=tmp_path / "summary.sb",
-    )
-    result = subprocess.run(command, cwd=workspace, text=True, capture_output=True, timeout=5)
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == ["selected-component", "component-submodule"]
-
-
 @pytest.fixture
 def actual_claude_session(tmp_path, monkeypatch, request):
     """Real native hooks/transcript; local protocol fixture makes no paid model call."""
     executable = os.environ.get("MINDIE_BENCH_TEST_CLAUDE_BIN")
-    scripts = os.environ.get("MINDIE_BENCH_TEST_CLAUDE_SCRIPTS")
-    if not executable or not scripts:
-        pytest.skip("requires an explicit native Claude binary and component scripts")
+    if not executable:
+        pytest.skip("requires an explicit native Claude binary")
     requests = []
     reject_advice = getattr(request, "param", None) == "rejected"
     native_tool = getattr(request, "param", None) == "native_tool"
@@ -381,7 +288,7 @@ This example applies only to this isolated CPU repro and proves no NPU behavior.
             Path(executable).resolve(),
             Path(sys.prefix).resolve(),
             Path(sys.base_prefix).resolve(),
-            Path(first_party.__file__).resolve().parents[2],
+            Path(claude_stop.__file__).resolve().parents[2],
             # Native Bun/ICU maps the macOS system timezone data at startup.
             *([Path("/private/var/db/timezone")] if sys.platform == "darwin" else []),
         ],
@@ -409,13 +316,6 @@ This example applies only to this isolated CPU repro and proves no NPU behavior.
     assert actual["session_id"] == trajectory.native_session_id
     assert actual["prompt_id"] and "turn_id" not in actual
     assert requests and all(path.startswith("/v1/messages") for path, _ in requests)
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude))
-    monkeypatch.setenv("MINDIE_CC_CONFIG", "fixture-before")
-    monkeypatch.setenv("MINDIE_CC_BIN", "fixture-before")
-    monkeypatch.setenv("ANTHROPIC_MODEL", "fixture-before")
-    monkeypatch.syspath_prepend(str(scripts))
-    for name in ("transcript", "paths"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
     native = dict(
         harness="claude-code",
         session_id=trajectory.native_session_id,
@@ -423,20 +323,10 @@ This example applies only to this isolated CPU repro and proves no NPU behavior.
         transcript_path=actual["transcript_path"],
         stop_event_path=str(root / "native-stop.json"),
     )
-    args = SimpleNamespace(
-        claude_scripts=scripts, claude_bin=executable, summary_model="claude-haiku-4-5-20251001"
-    )
-    event, source, adapter, _, worker = first_party.native_capture_inputs(args, native, root)
-    assert event["turn_id"] == actual["prompt_id"]
-    assert source["session_id"] == actual["session_id"]
-    assert source["project_root"] == str(workspace)
-    assert Path(adapter.__file__).resolve() == (Path(scripts) / "transcript.py").resolve()
-    assert worker == "organizer.py"
     return dict(
         root=root,
         env=env,
         native=native,
-        args=args,
         requests=requests,
         trajectory=trajectory,
     )
@@ -461,108 +351,3 @@ def test_actual_claude_native_tool_result_reaches_its_next_provider_turn(actual_
     ]
     assert len(results) == 1
     assert "native-tool-canary" in json.dumps(results[0]["content"])
-
-
-def run_native_capture(tmp_path, case, python, gitleaks):
-    private = tmp_path / "knowledge-private"
-    corpus, remote = private / "corpus", private / "local_knowledge.git"
-    (corpus / "tasks").mkdir(parents=True)
-    env = dict(
-        case["env"],
-        MINDIE_BENCH_GIT=shutil.which("git"),
-        GIT_EXEC_PATH=subprocess.check_output(["git", "--exec-path"], text=True).strip(),
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        MINDIE_BENCH_KNOWLEDGE_PRIVATE_ROOT=str(private),
-    )
-    subprocess.run(["git", "init", "--template=", "--bare", "-q", str(remote)], env=env, check=True)
-    source = Path(first_party.__file__).resolve().parents[2]
-    loader = (
-        f"import sys,runpy;sys.path.insert(0,{str(source)!r});"
-        "runpy.run_module('mindie_bench.integrations.first_party',run_name='__main__')"
-    )
-    return subprocess.run(
-        [
-            python,
-            "-B",
-            "-I",
-            "-c",
-            loader,
-            "capture",
-            "--claude-scripts",
-            case["args"].claude_scripts,
-            "--claude-bin",
-            case["args"].claude_bin,
-            "--summary-model",
-            case["args"].summary_model,
-            "--gitleaks",
-            gitleaks,
-            "--query",
-            "CPU repro",
-        ],
-        cwd=case["root"],
-        env=env,
-        input=json.dumps(dict(native=case["native"], destination=str(corpus), local_remote=str(remote))),
-        text=True,
-        capture_output=True,
-        timeout=45,
-    )
-
-
-def capture_dependencies():
-    python = os.environ.get("MINDIE_BENCH_TEST_MCP_PYTHON")
-    gitleaks = shutil.which("gitleaks")
-    if not python or not gitleaks:
-        pytest.skip("requires the existing shared component interpreter and Gitleaks")
-    return python, gitleaks
-
-
-def test_actual_claude_organizer_capture_git_and_independent_consumer(tmp_path, request):
-    """Native CC + actual shared components; scripted metadata is not a real model result."""
-    python, gitleaks = capture_dependencies()
-    case = request.getfixturevalue("actual_claude_session")
-    result = run_native_capture(tmp_path, case, python, gitleaks)
-    corpus = tmp_path / "knowledge-private" / "corpus"
-    assert result.returncode == 0, (result.stdout, result.stderr)
-    captured = json.loads(result.stdout)
-    assert captured["status"] == "completed"
-    assert captured["native_harness"] == "claude-code"
-    assert captured["native_session_id"] == case["native"]["session_id"]
-    assert captured["corpus_lint"]["status"] == "passed"
-    assert captured["indexer_usage"]["model_calls"] == 1
-    assert captured["indexer_usage"]["unknown_calls"] == 0
-    assert captured["indexer_usage"]["cached_input_tokens"] == 3
-    assert captured["tokens"]["total"] == sum(
-        captured["indexer_usage"][key]
-        for key in ["input_tokens", "cached_input_tokens", "output_tokens"]
-    )
-    assert captured["consumer"]["revision"] == captured["publication"]["revision"]
-    assert captured["consumer"]["reads"]
-    assert len(list((corpus / "tasks").iterdir())) == 1
-    assert any(
-        tool["name"] == "StructuredOutput"
-        for _, value in case["requests"]
-        for tool in value.get("tools", [])
-    )
-
-
-@pytest.mark.parametrize("actual_claude_session", ["rejected"], indirect=True)
-def test_actual_claude_lint_rejection_preserves_body_and_blocks_publication(
-    tmp_path, actual_claude_session
-):
-    python, gitleaks = capture_dependencies()
-    case = actual_claude_session
-    result = run_native_capture(tmp_path, case, python, gitleaks)
-    assert result.returncode == 1
-    failure = json.loads(result.stdout)
-    assert failure["status"] == "failed"
-    report = failure["corpus_lint"]
-    assert report["status"] == "rejected"
-    assert "unconditional_global_ban" in {item["code"] for item in report["findings"]}
-    publication = case["root"] / "publication"
-    assert any("Never use ACLGraph on Ascend." in p.read_text() for p in publication.rglob("*.md"))
-    assert not (publication / ".git").exists()
-    assert not (case["root"] / "independent-consumer").exists()
-    assert not list((tmp_path / "knowledge-private" / "corpus" / "tasks").iterdir())
-    assert not (case["root"] / "full-loop-receipt.json").exists()
-    assert not (case["root"] / "corpus-lint.json").exists()

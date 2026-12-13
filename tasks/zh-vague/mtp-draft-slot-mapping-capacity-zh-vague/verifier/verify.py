@@ -5,13 +5,10 @@
 
 """Behavior oracle for MTP draft slot-mapping capacity (vllm-ascend #14024).
 
-Constructs the workspace BlockTable on CPU and maps the worst-case MTP draft
-expansion (max_num_batched_tokens + (num_speculative_tokens - 1) * max_num_reqs
-slots) through compute_slot_mapping_draft, for DCP 1 and DCP 4. The proposer's
-slot_mapping_group buffers must receive that slot mapping unchanged while its
-seq_lens/query_start_loc groups keep the 2 * max_num_reqs graph padding. Sources
-without the classes fail before any runtime is needed; once they exist, a missing
-torch runtime exits without a reward line and is recorded as infrastructure.
+Construct the candidate BlockTable and execute real CPU slot addressing on each
+rank. Feed whole tensor storage into the draft groups used during graph warmup.
+Legal capacities can differ when one side keeps alignment slack. No particular
+helper name, formula or exact allocation length establishes correctness.
 """
 
 import ast
@@ -26,7 +23,7 @@ BLOCK_TABLE = "vllm_ascend/worker/block_table.py"
 PROPOSER = "vllm_ascend/spec_decode/llm_base_proposer.py"
 REQUIRED = {BLOCK_TABLE: "BlockTable", PROPOSER: "AscendSpecDecodeBaseProposer"}
 BUILTIN_DECORATORS = {"staticmethod": staticmethod, "classmethod": classmethod, "property": property}
-TOKENS, REQUESTS, BLOCK = 20, 4, 16
+BLOCK = 16
 
 
 def parse(relative):
@@ -149,63 +146,75 @@ def load_class(tree, name, namespace, filename):
     return cls
 
 
-def keys(node, context, support=None, expanded=frozenset()):
-    """Track self-state through ordinary top-level helper calls for constructor slicing."""
+def keys(node, context, helpers, expanded=frozenset()):
+    """Trace ordinary helper calls and in-place construction of persistent groups."""
     found = set()
     for sub in ast.walk(node):
         if isinstance(sub, ast.Name) and isinstance(sub.ctx, context):
             found.add(("name", sub.id))
-        elif (
-            isinstance(sub, ast.Attribute) and isinstance(sub.ctx, context)
-            and isinstance(sub.value, ast.Name) and sub.value.id == "self"
-        ):
+        if (isinstance(sub, ast.Attribute) and isinstance(sub.ctx, context)
+                and isinstance(sub.value, ast.Name) and sub.value.id == "self"):
             found.add(("self", sub.attr))
-        elif isinstance(sub, ast.Call) and support is not None:
-            callee = ast.unparse(sub.func)
-            if callee in expanded:
-                continue
-            definitions = {}
-            for item in support.body:
-                if isinstance(item, ast.FunctionDef):
-                    definitions[item.name] = item
-                elif isinstance(item, ast.ClassDef):
-                    for method in item.body:
-                        if isinstance(method, ast.FunctionDef):
-                            definitions[f"{item.name}.{method.name}"] = method
-            helper = definitions.get(callee)
-            if helper is None:
-                continue
-            bindings = dict(zip((a.arg for a in helper.args.posonlyargs + helper.args.args), sub.args))
-            bindings.update((kw.arg, kw.value) for kw in sub.keywords if kw.arg)
-            class BindArguments(ast.NodeTransformer):
-                def visit_Name(self, name):
-                    return copy.deepcopy(bindings.get(name.id, name))
-            body = BindArguments().visit(ast.Module(body=copy.deepcopy(helper.body), type_ignores=[]))
-            found |= keys(body, context, support, expanded | {callee})
+        if context is ast.Store:
+            target = None
+            if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Store):
+                target = sub.value
+            if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr in {"append", "extend", "insert"}):
+                target = sub.func.value
+            if isinstance(target, ast.Name):
+                found.add(("name", target.id))
+            elif (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+                  and target.value.id == "self"):
+                found.add(("self", target.attr))
+        if not isinstance(sub, ast.Call):
+            continue
+        callee = ast.unparse(sub.func)
+        if callee in expanded or callee not in helpers:
+            continue
+        helper = helpers[callee]
+        parameters = helper.args.posonlyargs + helper.args.args
+        if callee.startswith("self.") and parameters and parameters[0].arg in ("self", "cls"):
+            parameters = parameters[1:]
+        bindings = dict(zip((a.arg for a in parameters), sub.args))
+        bindings.update((kw.arg, kw.value) for kw in sub.keywords if kw.arg)
+
+        class BindArguments(ast.NodeTransformer):
+            def visit_Name(self, name):
+                return copy.deepcopy(bindings.get(name.id, name))
+
+        body = BindArguments().visit(ast.Module(body=copy.deepcopy(helper.body), type_ignores=[]))
+        found |= keys(body, context, helpers, expanded | {callee})
     return found
 
 
 def init_slice(init, targets, provided, support):
     """Backward slice of __init__ statements that produce the target attributes."""
-    hits = [index for index, stmt in enumerate(init.body) if keys(stmt, ast.Store, support) & targets]
+    helpers = {}
+    for node in support.body:
+        if isinstance(node, ast.FunctionDef):
+            helpers[node.name] = node
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef):
+                    helpers[f"{node.name}.{item.name}"] = item
+                    if init in node.body:
+                        helpers[f"self.{item.name}"] = item
+    hits = [index for index, stmt in enumerate(init.body) if keys(stmt, ast.Store, helpers) & targets]
     if not hits:
         raise AssertionError(f"__init__ never assigns {sorted(attr for _, attr in targets)}")
     needed, picked = set(targets), []
     for stmt in reversed(init.body[: hits[-1] + 1]):
-        if keys(stmt, ast.Store, support) & needed:
+        if keys(stmt, ast.Store, helpers) & needed:
             picked.append(stmt)
-            needed |= keys(stmt, ast.Load, support) - provided
+            needed |= keys(stmt, ast.Load, helpers) - provided
     function = copy.deepcopy(init)
     function.name, function.decorator_list, function.returns = "_init_slice", [], None
     function.body = picked[::-1]
     return function
 
 
-def required_slots(speculative_tokens):
-    return TOKENS + max(speculative_tokens - 1, 0) * REQUESTS
-
-
-def block_table_factory(tree, dcp_world_size):
+def block_table_factory(tree, dcp_world_size, rank):
     import numpy as np
     import torch
 
@@ -224,146 +233,196 @@ def block_table_factory(tree, dcp_world_size):
     namespace = candidate_namespace({
         "np": np, "torch": torch, "CpuGpuBuffer": CpuGpuBuffer, "PAD_SLOT_ID": -1,
         "cdiv": lambda a, b: -(-a // b),
-        "get_dcp_group": lambda: types.SimpleNamespace(world_size=dcp_world_size, rank_in_group=0),
+        "get_dcp_group": lambda: types.SimpleNamespace(world_size=dcp_world_size, rank_in_group=rank),
         "get_decode_context_model_parallel_world_size": lambda: dcp_world_size,
         "UniformTypeKVCacheSpecs": type("UniformTypeKVCacheSpecs", (), {}),
         "MambaSpec": type("MambaSpec", (), {}),
     })
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and (function := define_function(node, namespace, BLOCK_TABLE)):
-            namespace[node.name] = function
-    return load_class(tree, "BlockTable", namespace, BLOCK_TABLE)
+    cls = load_class(tree, "BlockTable", namespace, BLOCK_TABLE)
+    namespace["BlockTable"] = cls
+    return cls, namespace
 
 
-def check_block_table(tree):
-    import numpy as np
-
-    failures = []
-    for speculative_tokens in (0, 1, 2, 5):
-        table = block_table_factory(tree, 1)(
-            block_size=BLOCK, max_num_reqs=REQUESTS, max_num_blocks_per_req=8,
-            max_num_batched_tokens=TOKENS, pin_memory=False, device="cpu", kernel_sizes=[BLOCK],
-            num_speculative_tokens=speculative_tokens,
-        )
-        capacity = table.slot_mapping.cpu.shape[0]
-        if capacity != required_slots(speculative_tokens):
-            failures.append(
-                f"BlockTable slot_mapping holds {capacity} slots for num_speculative_tokens="
-                f"{speculative_tokens}; expected {required_slots(speculative_tokens)}"
-            )
-    draft_slots = required_slots(5)
-    rows = [[3, 7], [5, 2], [9, 4], [6, 8]]
-    req_indices = np.repeat(np.arange(REQUESTS, dtype=np.int64), draft_slots // REQUESTS)
-    positions = np.tile(np.arange(12, 12 + draft_slots // REQUESTS, dtype=np.int64), REQUESTS)
-    expected = [rows[r][p // BLOCK] * BLOCK + p % BLOCK for r, p in zip(req_indices, positions)]
-    for dcp_world_size in (1, 4):
-        table = block_table_factory(tree, dcp_world_size)(
-            block_size=BLOCK, max_num_reqs=REQUESTS, max_num_blocks_per_req=8,
-            max_num_batched_tokens=TOKENS, pin_memory=False, device="cpu", kernel_sizes=[BLOCK],
-            num_speculative_tokens=5,
-        )
-        for row, block_ids in enumerate(rows):
-            table.add_row(block_ids, row)
-        try:
-            table.compute_slot_mapping_draft(req_indices.copy(), positions.copy())
-        except (ValueError, RuntimeError, IndexError) as exc:
-            failures.append(
-                f"DCP{dcp_world_size} MTP5 draft slot mapping of {draft_slots} slots overflowed: {exc}"
-            )
-            continue
-        if dcp_world_size == 1 and table.slot_mapping.np[:draft_slots].tolist() != expected:
-            failures.append("DCP1 draft slot mapping values do not address the request blocks")
-    return failures
-
-
-def check_proposer(tree, block_tree):
+def proposer_factory(tree, block_globals, world_size):
+    """Allow either a local calculation or a shared helper exported by the block table."""
     import torch
 
-    init = next(
-        (item for item in find_class(tree, "AscendSpecDecodeBaseProposer").body
-         if isinstance(item, ast.FunctionDef) and item.name == "__init__"),
-        None,
-    )
-    assert init is not None, "AscendSpecDecodeBaseProposer has no __init__"
+    name = "AscendSpecDecodeBaseProposer"
+    init = next(node for node in find_class(tree, name).body
+                if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    namespace = candidate_namespace({
+        "torch": torch,
+        "get_dcp_group": block_globals["get_dcp_group"],
+        "get_decode_context_model_parallel_world_size": lambda: world_size,
+        "cdiv": block_globals["cdiv"],
+    })
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module in (
+            "vllm_ascend.worker.block_table", "worker.block_table"
+        ):
+            for symbol in node.names:
+                if symbol.name in block_globals:
+                    namespace[symbol.asname or symbol.name] = block_globals[symbol.name]
+        if isinstance(node, ast.ImportFrom) and node.module in ("vllm_ascend.worker", "worker"):
+            for symbol in node.names:
+                if symbol.name == "block_table":
+                    namespace[symbol.asname or symbol.name] = types.SimpleNamespace(**block_globals)
+        if isinstance(node, ast.Import):
+            for symbol in node.names:
+                if symbol.name == "vllm_ascend.worker.block_table" and symbol.asname:
+                    namespace[symbol.asname] = types.SimpleNamespace(**block_globals)
+    cls = load_class(tree, name, namespace, PROPOSER)
+    namespace[name] = cls
     targets = {("self", "slot_mapping_group"), ("self", "seq_lens_group"), ("self", "query_start_loc_group")}
     provided = {
         ("name", "self"), ("name", "vllm_config"), ("name", "device"), ("name", "runner"),
         ("name", "pass_hidden_states_to_model"), ("self", "runner"), ("self", "num_speculative_tokens"),
-        ("self", "vllm_config"), ("self", "speculative_config"), ("self", "device"),
+        ("self", "vllm_config"), ("self", "speculative_config"), ("self", "device"), ("self", "dcp_size"),
     }
-    namespace = candidate_namespace({"torch": torch})
-    load_support(tree, namespace, PROPOSER)
     allocate = define_function(init_slice(init, targets, provided, tree), namespace, PROPOSER)
     assert allocate is not None, "proposer buffer statements reference unavailable names"
-    failures = []
-    for speculative_tokens in (1, 5):
-        runner = types.SimpleNamespace(max_num_tokens=TOKENS, max_num_reqs=REQUESTS, pin_memory=False)
-        proposer = types.SimpleNamespace(
-            runner=runner, num_speculative_tokens=speculative_tokens, device=torch.device("cpu"),
-            vllm_config=types.SimpleNamespace(
-                scheduler_config=types.SimpleNamespace(max_num_batched_tokens=TOKENS)
-            ),
-            speculative_config=types.SimpleNamespace(num_speculative_tokens=speculative_tokens),
-        )
-        allocate(
-            proposer, vllm_config=proposer.vllm_config, device=torch.device("cpu"),
-            pass_hidden_states_to_model=True, runner=runner,
-        )
-        groups = {
-            name: getattr(proposer, name, None)
-            for name in ("slot_mapping_group", "seq_lens_group", "query_start_loc_group")
-        }
-        for name, group in groups.items():
-            expected = required_slots(speculative_tokens) if name == "slot_mapping_group" else TOKENS + 2 * REQUESTS
-            sizes = [tensor.shape[0] for tensor in group or []]
-            if len(sizes) != speculative_tokens or set(sizes) != {expected}:
-                failures.append(
-                    f"{name} for num_speculative_tokens={speculative_tokens} has sizes {sizes}; "
-                    f"expected {speculative_tokens} x {expected}"
-                )
-    table = block_table_factory(block_tree, 1)(
-        block_size=BLOCK, max_num_reqs=REQUESTS, max_num_blocks_per_req=8,
-        max_num_batched_tokens=TOKENS, pin_memory=False, device="cpu", kernel_sizes=[BLOCK],
-        num_speculative_tokens=5,
+    return cls, allocate
+
+
+def check_mapping(table, count, reqs, world, rank, interleave):
+    """Check indices as well as admission. Include a transition between physical pages."""
+    import numpy as np
+    import torch
+
+    indices, positions, expected = [], [], []
+    for r in range(reqs):
+        pages = [r + 3, 2 * reqs + 1 - r, 3 * reqs + r + 2]
+        table.add_row(pages, r)
+        size = count // reqs + (r < count % reqs)
+        start = BLOCK * world - 3 + r % 3
+        for pos in range(start, start + size):
+            indices.append(r)
+            positions.append(pos)
+            page, offset = divmod(pos, BLOCK * world)
+            stripe, inner = divmod(offset, interleave)
+            local, owner = divmod(stripe, world)
+            expected.append(pages[page] * BLOCK + local * interleave + inner if owner == rank else -1)
+    table.commit_block_table(reqs)
+    table.slot_mapping.cpu.fill_(-33)
+    table.compute_slot_mapping_draft(np.asarray(indices, dtype=np.int64), np.asarray(positions, dtype=np.int64))
+    reference = torch.tensor(expected, dtype=torch.int32)
+    torch.testing.assert_close(table.slot_mapping.cpu[:count], reference, atol=0, rtol=0)
+    if world == 1:
+        torch.testing.assert_close(table.slot_mapping.gpu[:count], reference, atol=0, rtol=0)
+
+
+def check_draft_groups(cls, allocate, table, tokens, requests, steps, world):
+    import torch
+
+    class BatchTables(list):
+        @property
+        def block_tables(self):
+            return self
+
+    device = torch.device("cpu")
+    spec = types.SimpleNamespace(num_speculative_tokens=steps, method="mtp")
+    runner = types.SimpleNamespace(
+        max_num_tokens=tokens, max_num_reqs=requests, pin_memory=False, dcp_size=world,
+        input_batch=types.SimpleNamespace(block_table=BatchTables([table])),
     )
-    slot_mapping = table.slot_mapping.gpu
-    target = (proposer.slot_mapping_group or [None])[0]
-    # Full-graph warmup copies the whole BlockTable slot mapping into each draft-step buffer.
-    if not isinstance(target, torch.Tensor) or target.shape[0] != slot_mapping.shape[0]:
-        size = target.shape[0] if isinstance(target, torch.Tensor) else None
-        failures.append(
-            f"BlockTable slot_mapping ({slot_mapping.shape[0]}) and proposer slot_mapping_group ({size}) "
-            "differ for MTP5"
-        )
+    config = types.SimpleNamespace(
+        scheduler_config=types.SimpleNamespace(max_num_batched_tokens=tokens, max_num_seqs=requests),
+        speculative_config=spec, parallel_config=types.SimpleNamespace(decode_context_parallel_size=world),
+    )
+    runner.vllm_config = config
+    proposer = cls.__new__(cls)
+    proposer.__dict__.update(runner=runner, num_speculative_tokens=steps, device=device, dcp_size=world,
+                             speculative_config=spec, vllm_config=config, max_num_tokens=tokens)
+    allocate(proposer, vllm_config=config, device=device, pass_hidden_states_to_model=True, runner=runner)
+    mapping = table.slot_mapping.gpu
+    mapping.copy_(torch.arange(mapping.numel(), dtype=mapping.dtype))
+    # Reproduce full-width source copies and independent persistent state for every step.
+    # The metadata groups retain the existing graph padding even when drafting is short.
+    expected = []
+    for kind, minimum in (("slot_mapping_group", mapping.numel()),
+                          ("seq_lens_group", tokens + 2 * requests),
+                          ("query_start_loc_group", tokens + 2 * requests)):
+        group = getattr(proposer, kind)
+        assert len(group) == steps, f"{kind} needs one buffer per draft step"
+        for i in range(steps):
+            slot = group[i]
+            assert isinstance(slot, torch.Tensor) and slot.ndim == 1 and slot.dtype == torch.int32
+            assert slot.numel() >= minimum, f"{kind}[{i}] holds {slot.numel()}, needs at least {minimum}"
+            if kind == "slot_mapping_group":
+                slot[:minimum].copy_(mapping)
+                slot[minimum:].fill_(-1)
+                torch.testing.assert_close(slot[:minimum], mapping, atol=0, rtol=0)
+            marker = len(expected) + 1
+            slot.fill_(marker)
+            expected.append((slot, marker))
+    for slot, marker in expected:
+        assert (slot == marker).all(), "draft groups overwrite other live metadata"
+
+
+def exercise(trees):
+    import torch
+
+    failures = []
+    # Non-DCP paths consume the normal scheduler budget. DCP expands each request
+    # with the remaining draft steps before computing addresses on its own rank.
+    probes = (
+        (1, 20, 4, 0), (1, 20, 4, 1), (1, 20, 4, 5),
+        (2, 17, 3, 2), (2, 17, 3, 7), (4, 92, 6, 4), (4, 8192, 4, 5),
+    )
+    for world in (1, 2, 4):
+        for rank in range(world):
+            cls, block_globals = block_table_factory(trees[BLOCK_TABLE], world, rank)
+            if rank == 0:
+                proposer, allocate = proposer_factory(trees[PROPOSER], block_globals, world)
+            for size, tokens, reqs, steps in probes:
+                if size != world:
+                    continue
+                interleave = 2 if world == 2 else 1
+                required = tokens + (max(steps - 1, 0) * reqs if world > 1 else 0)
+                try:
+                    table = cls(
+                        block_size=BLOCK, max_num_reqs=reqs, max_num_blocks_per_req=8,
+                        max_num_batched_tokens=tokens, pin_memory=False, device="cpu", kernel_sizes=[BLOCK],
+                        num_speculative_tokens=steps, cp_kv_cache_interleave_size=interleave,
+                    )
+                    for target in (table.slot_mapping.cpu, table.slot_mapping.gpu):
+                        assert target.dtype == torch.int32 and target.ndim == 1
+                        assert target.numel() >= required, f"slot mapping holds {target.numel()}, needs {required}"
+                    if tokens < 8192:
+                        check_mapping(table, required, reqs, world, rank, interleave)
+                    if steps and rank == 0:
+                        check_draft_groups(proposer, allocate, table, tokens, reqs, steps, world)
+                except Exception as exc:
+                    failures.append(f"DCP{world} rank {rank}, MTP{steps}, batch {tokens}x{reqs}: "
+                                    f"{type(exc).__name__}: {exc}")
     return failures
 
 
 def main():
     failures, trees = [], {}
-    error_types = []
-    for relative, class_name in REQUIRED.items():
+    for relative, name in REQUIRED.items():
         try:
             trees[relative] = parse(relative)
-            find_class(trees[relative], class_name)
+            find_class(trees[relative], name)
         except (OSError, SyntaxError, AssertionError) as exc:
-            error_types.append(type(exc).__name__)
             failures.append(f"{relative}: {type(exc).__name__}: {exc}")
     if not failures:
-        import torch  # noqa: F401 - absent runtime must crash as infrastructure, never score.
+        import numpy  # noqa: F401 - absent runtime must crash as infrastructure.
+        import torch
 
-        for name, check in (
-            ("BlockTable", lambda: check_block_table(trees[BLOCK_TABLE])),
-            ("AscendSpecDecodeBaseProposer", lambda: check_proposer(trees[PROPOSER], trees[BLOCK_TABLE])),
-        ):
-            try:
-                failures.extend(check())
-            except Exception as exc:  # noqa: BLE001 - any source defect is a judged failure.
-                error_types.append(type(exc).__name__)
-                failures.append(f"{name}: {type(exc).__name__}: {exc}")
+        torch.set_num_threads(1)
+        try:
+            failures.extend(exercise(trees))
+        except Exception as exc:
+            failures.append(f"{type(exc).__name__}: {exc}")
     if failures:
-        print(json.dumps({"reward": 0.0, "error_type": error_types[0] if error_types else "AssertionError", "failure_reason": "; ".join(failures)}))
+        print(json.dumps({"reward": 0.0, "validation_scope": "cpu_behavior", "correctness_verified": False,
+                          "performance_status": "unmeasured", "error_type": "AssertionError",
+                          "failure_reason": "; ".join(failures)[:4096]}))
         raise SystemExit(1)
-    print(json.dumps({"reward": 1.0, "correctness_verified": True, "validation_scope": "cpu_behavior", "native_kernel_bound": None, "measured_npu_speedup": None, "speedup_ratio": None}))
+    print(json.dumps({"reward": 1.0, "correctness_verified": True, "validation_scope": "cpu_behavior",
+                      "performance_status": "unmeasured", "native_kernel_bound": None,
+                      "measured_npu_speedup": None, "speedup_ratio": None}))
 
 
 if __name__ == "__main__":

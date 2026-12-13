@@ -13,10 +13,8 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import uuid
-from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,7 +24,6 @@ from mindie_bench.evaluation.mechanism_replay import (
     DECISION_SCHEMA,
     MAX_MERGED_BODY_BYTES,
     RELATED_BODY_BUDGET_BYTES,
-    collect_m6_repository_evidence,
     evaluate_mechanism_replay,
     prepare_learner_prompt_view,
 )
@@ -392,19 +389,13 @@ def _live_replay_bodies() -> tuple[str, str]:
     return before, after
 
 
-def test_live_a2_end_to_end_mechanism_replay_and_graded_repository(sandbox, tmp_path):
-    from mindie_bench.evaluation.knowledge_tiered_support import GradedUnit, Store, distill_selected
+def test_live_a2_preflight_and_offline_mechanism_snapshot_replay(sandbox, tmp_path):
+    from mindie_bench.corpus import FORMAT
 
     target, _root = sandbox
     preflight = _remote_sh(target, "npu-smi info | grep -m1 -o '910B4'")
     assert preflight.returncode == 0 and "910B4" in preflight.stdout
     soc = "Ascend" + preflight.stdout.strip()
-    gitleaks = shutil.which("gitleaks") or next(
-        (str(path) for path in Path.home().glob(".cache/mindie-agent/gitleaks/*/*/gitleaks")),
-        None,
-    )
-    if not gitleaks:
-        pytest.skip("installed gitleaks is required for the production organizer")
     before_body, after_body = _live_replay_bodies()
     assert len(before_body.encode()) <= RELATED_BODY_BUDGET_BYTES
     body_sha = hashlib.sha256(before_body.encode()).hexdigest()
@@ -428,70 +419,14 @@ def test_live_a2_end_to_end_mechanism_replay_and_graded_repository(sandbox, tmp_
             "supersedes": [],
         },
     }
-    unit = GradedUnit.from_parts(metadata, before_body,
-                                 f"{metadata['domain_path']}/{metadata['id']}.md")
-    store = Store(tmp_path / "store", "vllm-ascend")
-    store.graded.install([unit])
-    before_view = store.graded.explain(store.graded.ref(unit.id))
-    before_body = before_view["content"]
-    before_active = len(store.graded._load().units)
-    evidence_content = (
-        "Verified live milestone: zeroer stays excluded on the same A2 conditions; 4:1 and "
-        "parent/subslot remain superseded and the previous-run baseline remains authoritative."
-    )
-    session = "e" * 64
-    proposal_meta = deepcopy({key: value for key, value in unit.metadata.items() if key != "revision"})
-    proposal_meta["provenance"]["source_digest"] = hashlib.sha256(evidence_content.encode()).hexdigest()
-    proposal = {
-        "schema_version": "mindie-distill-decision/1",
-        "session_digest": session,
-        "evidence_inputs": ["authorized_transcript"],
-        "action": "propose_graded_units",
-        "drop_reason": None,
-        "units": [{
-            "target_unit_id": unit.id,
-            "target_tier": proposal_meta["tier"],
-            "category": proposal_meta["category"],
-            "evidence_strength": proposal_meta["evidence_strength"],
-            "domain_path": proposal_meta["domain_path"],
-            "operation": "merge_into_existing",
-            "frontmatter": proposal_meta,
-            "markdown_body": after_body,
-        }],
-    }
-    applied = distill_selected(
-        store=store,
-        inputs=[{
-            "kind": "authorized_transcript",
-            "outcome": "verified",
-            "source_locator": metadata["provenance"]["source_locator"],
-            "content": evidence_content,
-            "evidence_refs": list(metadata["provenance"]["evidence_refs"]),
-            "repetitions": 1,
-        }],
-        session_digest=session,
-        task_state="verified_milestone",
-        proposal=proposal,
-        redactor_executable=gitleaks,
-    )
-    assert applied["status"] == "applied", applied
-    current = store.graded.explain(store.graded.ref(unit.id))
-    assert current["revision"] == 2
-    assert current["content"] == after_body
-    assert current["frontmatter"]["conditions"] == metadata["conditions"]
-    assert len(current["content"].encode()) <= MAX_MERGED_BODY_BYTES
-    evidence = collect_m6_repository_evidence(
-        store.graded,
-        unit_id=unit.id,
-        old_conditions=metadata["conditions"],
-        new_query="prefix cache enabled branch scoped untested",
-        old_query="zeroer excluded 4:1 parent subslot correction",
-        before_body=before_body,
-        before_active_units=before_active,
-    )
-    assert evidence["old_ref_status"] == "removed_or_superseded"
-    assert evidence["new_branch_recalled"] is True
-    assert evidence["old_conditions_recalled"] is True
+    # Only the SOC probe above uses the live device. These are synthetic revision snapshots.
+    for rev, body in enumerate((before_body, after_body), 1):
+        root = tmp_path / str(rev)
+        node = root / "nodes" / metadata["domain_path"] / (metadata["id"] + ".md")
+        node.parent.mkdir(parents=True)
+        (root / "corpus-manifest.json").write_text(json.dumps(dict(FORMAT, corpus_version="1.0.0")))
+        header = json.dumps(dict(metadata, revision=rev))
+        node.write_text("---\n" + header + "\n---\n" + body, encoding="utf-8", newline="\n")
     decision = {
         "schema_version": DECISION_SCHEMA,
         "case_id": "M6-01",
@@ -499,7 +434,7 @@ def test_live_a2_end_to_end_mechanism_replay_and_graded_repository(sandbox, tmp_
         "hypothesis_id": "H1_revise_compact",
         "evidence_locators": ["T4:11236", "T4:24224", "T1:ACTIVE_STATE.md"],
         "revision": {
-            "target_unit_id": unit.id,
+            "target_unit_id": metadata["id"],
             "previous_revision": 1,
             "operation": "merge_into_existing",
             "new_unit_created": False,
@@ -517,8 +452,6 @@ def test_live_a2_end_to_end_mechanism_replay_and_graded_repository(sandbox, tmp_
             "max_body_bytes": MAX_MERGED_BODY_BYTES,
             "body_sha256": hashlib.sha256(after_body.encode()).hexdigest(),
             "old_conditions": dict(metadata["conditions"]),
-            "new_branch_query": "prefix cache enabled branch scoped untested",
-            "old_query": "zeroer excluded 4:1 parent subslot correction",
             "superseded_layouts": ["4:1", "parent/subslot"],
             "revived_layouts": [],
             "excluded_hypotheses": ["zeroer"],
@@ -542,9 +475,7 @@ def test_live_a2_end_to_end_mechanism_replay_and_graded_repository(sandbox, tmp_
         "provenance_locators",
     }
     result = evaluate_mechanism_replay(
-        "M6-01", decision, repository=store.graded,
-        revision_context={"before_body": before_body, "before_active_units": before_active,
-                          "before_conditions": unit.metadata["conditions"]},
+        "M6-01", decision, before_corpus=tmp_path / "1", after_corpus=tmp_path / "2",
     )
     assert result["state"] == "completed", result
 
@@ -574,17 +505,15 @@ def test_live_a2_and_a3_strategy_selection_navigation_and_abc_cells(
         chips = [int(value) for value in re.findall(r"Chip Count\s*:\s*(\d+)", a3_probe.stdout)]
         assert len(chips) == 8 and sum(chips) == 16
 
-        workspace_root = Path(__file__).resolve().parents[2]
-        vllm_root = workspace_root / "knowledge-vllm-ascend"
-        operators_root = workspace_root / "knowledge-operators"
-        index = load_combined_routing_index((vllm_root, operators_root))
+        corpus = Path(__file__).parent / "fixtures" / "strategy-corpora"
+        index = load_combined_routing_index([corpus])
         view_b = prepare_strategy_selector_view("S1-F2-boundary", arm="B", routing_index=index)
         view_c = prepare_strategy_selector_view("S1-F2-boundary", arm="C", routing_index=index)
         assert "pre_decision_observations" not in view_b
         assert "pre_decision_observations" in view_c
         assert all("body" not in card for card in view_c["candidate_navigation_cards"])
 
-        report = run_strategy_selection_pilot(corpus_roots=(vllm_root, operators_root), repetitions=2)
+        report = run_strategy_selection_pilot(corpus_roots=[corpus], repetitions=2)
         assert report["readiness"]["ready"] is True
         # The device probes above run no continuation; only selector decisions are judged.
         assert report["continuation"] == "not_executed"

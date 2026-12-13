@@ -6,7 +6,7 @@
 
 - [ ] **BENCH-ORACLE** — Sealed oracle bundles, negative-control probes, and candidate workspaces remain strictly isolated, with `outer_timeout >= inner_budget + 20s` on remote private verifiers.
 - [ ] **BENCH-VERDICT** — `completed_pass`, `completed_fail`, `infra_failed`, and `unknown` remain distinct in every denominator, and post-verifier cleanup/metric exceptions never overwrite a confirmed `PASS`/`FAIL` verdict (`cleanup_warning` / `metrics_incomplete`).
-- [ ] **BENCH-PROVENANCE** — Cross-boundary SHA-256/Git provenance (candidate, runner, sealed oracle, release assets, `mindie-harness` birth-release gate) remains verified without redundant per-trial internal source re-walks.
+- [ ] **BENCH-PROVENANCE** — Cross-boundary SHA-256/Git provenance (candidate, runner, sealed oracle, release assets, installed benchmark wheel and release evidence) remains verified without redundant per-trial internal source re-walks.
 - [ ] **BENCH-ISOLATION** — G0–G3 ablation groups, credential scopes, temporary worktrees/containers, and benchmark-only rules stay strictly isolated from production plugins, with Unix `LF` line endings across all files.
 
 ## 证据记录 (Evidence)

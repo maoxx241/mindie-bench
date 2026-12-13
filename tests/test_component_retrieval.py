@@ -1,198 +1,235 @@
+"""Offline controls for the unified retrieval controller and its denominators."""
+
 import hashlib
 import json
-import sys
-from types import ModuleType
+import os
+from pathlib import Path
 
 import pytest
 
-from mindie_bench.evaluation.retrieval import latency_summary, load_labels
-from mindie_bench.io import read_json
+from mindie_bench.cli import parser
+from mindie_bench.evaluation import retrieval
+from mindie_bench.evaluation.retrieval import evaluate_retrieval, latency_summary
+
+SUITE = Path(__file__).resolve().parents[1] / "benchmarks/retrieval"
 
 
-def write_case(tmp_path):
-    corpus = tmp_path / "corpus"
-    task = corpus / "tasks/example"
-    (task / "blocks").mkdir(parents=True)
-    (task / "index.md").write_text("navigation")
-    block = task / "blocks/target.md"
-    block.write_text("canonical body")
-    row = dict(
-        sample_id="paraphrase",
-        query="Why does an explicit rotary width allocate a full-width cache?",
-        relevant_task_ids=["example"],
-        relevant_block_ids=["example:target"],
-        source_commit="a" * 40,
-        label_scope="positive_only_target_recovery",
-        source_files_sha256={
-            path.relative_to(corpus).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in [task / "index.md", block]
-        },
-    )
-    labels = tmp_path / "labels.jsonl"
-    labels.write_text(json.dumps(row) + "\n")
-    return corpus, labels, row
-
-
-def package_reader(root):
-    from types import SimpleNamespace
-
-    return SimpleNamespace(navigation=root / "index.md")
-
-
-def test_retrieval_labels_bind_actual_relevance_files(tmp_path, monkeypatch):
-    from mindie_bench.evaluation import retrieval
-
-    corpus, labels, row = write_case(tmp_path)
-    monkeypatch.setattr(retrieval, "read_package", package_reader)
-    assert load_labels(labels, corpus, "a" * 40) == [row]
-    (corpus / "tasks/example/blocks/target.md").write_text("new content")
-    with pytest.raises(ValueError, match="evidence changed"):
-        load_labels(labels, corpus, "a" * 40)
-
-
-def test_missing_target_provenance_is_not_treated_as_valid_labels(tmp_path, monkeypatch):
-    from mindie_bench.evaluation import retrieval
-
-    corpus, labels, row = write_case(tmp_path)
-    monkeypatch.setattr(retrieval, "read_package", package_reader)
-    row["source_files_sha256"].pop("tasks/example/blocks/target.md")
-    labels.write_text(json.dumps(row) + "\n")
-    with pytest.raises(ValueError, match="exact target blocks"):
-        load_labels(labels, corpus, "a" * 40)
-
-
-def test_relevance_labels_cannot_escape_the_selected_corpus(tmp_path, monkeypatch):
-    from mindie_bench.evaluation import retrieval
-
-    corpus, labels, row = write_case(tmp_path)
-    monkeypatch.setattr(retrieval, "read_package", package_reader)
-    row["source_files_sha256"]["../private"] = "b" * 64
-    labels.write_text(json.dumps(row) + "\n")
-    with pytest.raises(ValueError, match="confined relative"):
-        load_labels(labels, corpus, "a" * 40)
-
-
-def test_different_sample_ids_cannot_inflate_the_number_of_independent_queries(tmp_path, monkeypatch):
-    from mindie_bench.evaluation import retrieval
-
-    corpus, labels, row = write_case(tmp_path)
-    monkeypatch.setattr(retrieval, "read_package", package_reader)
-    duplicate = dict(row, sample_id="other-label", query="  " + row["query"].upper() + "   ")
-    labels.write_text(json.dumps(row) + "\n" + json.dumps(duplicate) + "\n")
-    with pytest.raises(ValueError, match="independent retrieval"):
-        load_labels(labels, corpus, "a" * 40)
-
-
-def test_tiny_latency_samples_do_not_report_p95():
+def test_latency_excludes_unsubstantiated_percentiles():
+    assert latency_summary([])["mean_sec"] is None
     small = latency_summary([0.004, 0.009])
-    assert small["samples"] == 2
     assert small["p50_sec"] == pytest.approx(0.0065)
     assert small["p95_sec"] is None
     assert latency_summary(list(range(20)))["p95_sec"] == pytest.approx(18.05)
 
 
-def runtime(tmp_path, monkeypatch, *, query_error=None, close_error=None, wrong_body=False):
-    from mindie_bench.evaluation import retrieval
-    from mindie_bench.integrations import first_party
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), -0.1, True])
+def test_bad_timer_cannot_raise_or_lower_a_rate(bad):
+    with pytest.raises(ValueError, match="duration"):
+        latency_summary([bad])
 
-    corpus, labels, row = write_case(tmp_path)
-    body = corpus / "tasks/example/blocks/target.md"
-    body.write_text("---\nschema: fixture\n---\n\ncanonical body")
-    row["source_files_sha256"]["tasks/example/blocks/target.md"] = hashlib.sha256(
-        body.read_bytes()
+
+def test_one_unified_source_and_frozen_suite_are_required(tmp_path):
+    opts = ["component-retrieval", "--agent-root", "agent", "--suite", str(SUITE), "--output", "new"]
+    assert parser().parse_args(opts).suite == SUITE
+    for old in ("--corpus", "--labels", "--k"):
+        with pytest.raises(SystemExit):
+            parser().parse_args([*opts, old, "1"])
+    with pytest.raises(ValueError, match="unified"):
+        evaluate_retrieval(tmp_path, SUITE, tmp_path.parent / "result")
+
+
+def test_reports_never_overwrite_inputs_or_existing_output(tmp_path):
+    occupied = tmp_path / "existing"
+    occupied.mkdir()
+    for output in (occupied, tmp_path / "nested", SUITE / "results"):
+        with pytest.raises(ValueError, match="fresh"):
+            evaluate_retrieval(tmp_path, SUITE, output)
+
+
+def inputs():
+    manifest = json.loads((SUITE / "unified-targets.json").read_bytes(), object_pairs_hook=retrieval._unique)
+    prompts = json.loads((SUITE / "unified-prompts.json").read_bytes(), object_pairs_hook=retrieval._unique)
+    return manifest, prompts, retrieval._public(SUITE)
+
+
+def test_originals_are_literal_and_deduplicated_without_an_answer_for_ambiguous_queries():
+    manifest, prompts, public = inputs()
+    assert prompts == {k: record["prompt"] for k, record in public.items()}
+    plan = retrieval._plan(manifest, prompts, public)
+    raw = {row["query"]: row for row in plan["original"]}
+    assert len(raw) == len(plan["original"]) == len(set(prompts.values()))
+    precision = raw["这个模型输出精度不对"]
+    assert set(precision["instance_ids"]) == {k for k, t in prompts.items() if t == precision["query"]}
+    assert len(precision["instance_ids"]) > 1
+    for row in raw.values():
+        if len(row["instance_ids"]) > 1:
+            assert row["scope"] == "ambiguous"
+            assert row["targets"] == []
+    observed = plan["with_observations"]
+    assert len(observed) == len(public)
+    assert {row["instance_ids"][0] for row in observed} == public.keys()
+    for row, task in zip(observed, manifest["tasks"], strict=True):
+        assert row["query"] == prompts[task["instance_id"]] + "\n" + task["observations"]
+        assert row["targets"] == [target["unit_id"] for target in task["targets"]]
+
+
+def test_duplicate_json_key_is_not_last_writer_wins():
+    with pytest.raises(ValueError, match="duplicate"):
+        json.loads('{"case":"a","case":"b"}', object_pairs_hook=retrieval._unique)
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "duplicate", "drift", "public_sha256", "observations", "observed_sha256",
+    "targets", "reason", "scope", "unsupported", "duplicate_unit",
+])
+def test_label_drift_cannot_change_the_cohort(fault):
+    manifest, prompts, public = inputs()
+    task = next(t for t in manifest["tasks"] if t["scope"] == "direct")
+    key = task["instance_id"]
+    if fault == "missing":
+        del prompts[key]
+    elif fault == "duplicate":
+        manifest["tasks"].append(task)
+    elif fault == "drift":
+        prompts[key] += " changed"
+        task["prompt_sha256"] = hashlib.sha256(prompts[key].encode()).hexdigest()
+    elif fault == "unsupported":
+        task["scope"] = "unlabelled"
+    elif fault == "duplicate_unit":
+        task["targets"].append(task["targets"][0])
+    else:
+        task[fault] = {"targets": [], "public_sha256": {}, "scope": "unknown"}.get(fault, "")
+    with pytest.raises(ValueError):
+        retrieval._plan(manifest, prompts, public)
+
+
+@pytest.mark.parametrize("fault", ["inventory", "passage", "document", "corpus", "condition"])
+def test_require_literal_body_evidence_and_one_conflict(tmp_path, fault):
+    path = tmp_path / "corpora/nodes/unit-a.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("---\ntitle: not evidence\n---\nsource body\n", encoding="utf-8")
+    target = dict(unit_id=path.stem, source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                  evidence="source body")
+    control = dict(unit_id=path.stem, conditions={"soc": "A3"}, conflict={"soc": "A5"})
+    manifest = dict(corpus_sha256="d" * 64, corpus_revision="a" * 40, snapshot="sha256:" + "c" * 64,
+                    documents=1, tasks=[dict(targets=[target])], applicability=[control])
+    identity = {"corpus_sha256": manifest["corpus_sha256"]}
+    assert retrieval._verify_evidence(tmp_path, manifest, identity) == {path.stem}
+    if fault == "inventory":
+        manifest["documents"] += 1
+    elif fault == "passage":
+        target["evidence"] = "not evidence"
+    elif fault == "document":
+        path.write_text(path.read_text() + "extra")
+    elif fault == "corpus":
+        identity["corpus_sha256"] = "b" * 64
+    else:
+        control["conflict"] = control["conditions"]
+    with pytest.raises(ValueError):
+        retrieval._verify_evidence(tmp_path, manifest, identity)
+
+
+def sample(case, candidates, scope="direct", targets=("a", "b")):
+    return dict(
+        query_sha256=case, instance_ids=[case], scope=scope, targets=list(targets),
+        query_sec=0.01, query_estimated_tokens=2, naive_top5=[], top5=candidates,
+        explanations=[
+            dict(unit_id=uid, states=["matched"], ready=True, delivered=True, budget_excluded=False,
+                 estimated_tokens=3, minimum_tokens=2, seconds=0.02)
+            for uid in candidates
+        ],
+    )
+
+
+def score(row):
+    expected = {k: row[k] for k in ("query_sha256", "instance_ids", "scope", "targets")}
+    raw = {k: v for k, v in row.items() if k not in ("instance_ids", "scope", "targets")}
+    return retrieval._score(raw, expected, {"a", "b", "c"})
+
+
+def test_equivalent_evidence_scores_once_and_unrelated_success_never_counts():
+    hit = score(sample("one", ["c", "b", "a"]))
+    lost = sample("two", ["c", "a"])
+    lost["explanations"][1].update(delivered=False, ready=False, budget_excluded=True)
+    body_miss = score(lost)
+    miss = score(sample("three", ["c"]))
+    unknown = score(sample("four", ["b"], "unlabelled", ()))
+    ambiguous = score(sample("five", ["a"], "ambiguous", ()))
+    assert hit["rank"] == 2 and hit["explained"] and hit["ready"]
+    assert body_miss["rank"] == 2 and not body_miss["explained"] and not body_miss["ready"]
+    assert not miss["explained"] and not miss["ready"]
+    unresolved = sample("unknown_conditions", ["b"])
+    unresolved["explanations"][0]["states"] = ["unknown"]
+    assert not score(unresolved)["ready"]
+    assert unknown["explained"] is None and ambiguous["ready"] is None
+    summary = retrieval._metrics([hit, body_miss, miss, unknown, ambiguous])
+    assert summary["direct"]["knowledge"] == dict(n=3, hit1=0, hit3=2, hit5=2, mrr5=0.3333)
+    assert summary["direct"]["explained"] == summary["direct"]["ready"] == 1
+    assert summary["unlabelled"] == summary["ambiguous"] == 1
+    assert summary["adjacent"]["knowledge"]["mrr5"] is None
+    assert summary["query_estimated_tokens"] == 10 and summary["explain_estimated_tokens"] == 24
+    assert summary["body_delivery"] == dict(attempts=8, exact=7, budget_excluded=1)
+    observed = [score(sample("one", [])), score(sample("two", ["a"])), score(sample("three", ["b"]))]
+    paired = retrieval._paired([hit, body_miss, miss, unknown, ambiguous], observed)
+    assert paired["direct"] == dict(n=3, both=1, gained=1, lost=1, neither=0)
+
+
+@pytest.mark.parametrize("fault", [
+    "snapshot", "query_engine_sha256", "documents", "query_sha256", "extra", "duplicate", "unknown",
+    "explanations", "seconds", "estimated_tokens", "minimum_tokens", "budget_excluded", "control",
+])
+def test_bad_measurements_fail_closed(fault):
+    plan = {"original": [sample("q", ["a"])], "with_observations": [sample("q", [])]}
+    plan["with_observations"][0]["query_sha256"] = "r"
+    rows = [
+        {k: v for k, v in row.items() if k not in ("instance_ids", "scope", "targets")}
+        for group in plan.values() for row in group
+    ]
+    manifest = dict(snapshot="snapshot", corpus_revision="agent", applicability=[])
+    identity = {"query_engine_sha256": "engine"}
+    raw = dict(**identity, snapshot="snapshot", documents=2, rows=rows, applicability=[])
+    retrieval._report(raw, manifest, identity, plan, {"a", "b"})
+    if fault in ("snapshot", "query_engine_sha256", "documents"):
+        raw[fault] = "different"
+    elif fault == "query_sha256":
+        rows[0]["query_sha256"] = "r"
+    elif fault == "extra":
+        rows.append(rows[0])
+    elif fault in ("duplicate", "unknown"):
+        rows[0]["top5"].append("a" if fault == "duplicate" else "other")
+    elif fault == "explanations":
+        rows[0]["explanations"].clear()
+    elif fault == "budget_excluded":
+        rows[0]["explanations"][0]["budget_excluded"] = True
+    elif fault == "control":
+        raw["applicability"].append({})
+    else:
+        rows[0]["explanations"][0][fault] = -1
+    with pytest.raises(ValueError):
+        retrieval._report(raw, manifest, identity, plan, {"a", "b"})
+
+
+def test_real_unified_engine_query_explanation_and_controls(tmp_path):
+    agent = os.environ.get("MINDIE_BENCH_TEST_AGENT_ROOT")
+    if not agent:
+        pytest.skip("set MINDIE_BENCH_TEST_AGENT_ROOT for a real unified-engine run")
+    result = evaluate_retrieval(Path(agent), SUITE, tmp_path / "result")
+    manifest, prompts, public = inputs()
+    assert json.loads((tmp_path / "result/report.json").read_text()) == result
+    assert result["snapshot"] == manifest["snapshot"]
+    assert result["corpus_sha256"] == manifest["corpus_sha256"]
+    assert result["query_latency"]["samples"] == len(set(prompts.values())) + len(public)
+    assert result["query_engine_sha256"] == hashlib.sha256(
+        (Path(agent) / "mindie_agent/knowledge/query_engine.py").read_bytes()
     ).hexdigest()
-    labels.write_text(json.dumps(row) + "\n")
-    component = tmp_path / "component"
-    component.mkdir()
-    (component / "__init__.py").write_text("# fixture component\n")
-    module = ModuleType("mindie_knowledge")
-    module.__file__ = str(component / "__init__.py")
-    monkeypatch.setitem(sys.modules, "mindie_knowledge", module)
-    monkeypatch.setattr(retrieval, "read_package", package_reader)
-    monkeypatch.setattr(
-        retrieval.subprocess,
-        "check_output",
-        lambda args, **kw: "a" * 40 + "\n" if args[-1] == "HEAD" else "",
-    )
-    monkeypatch.setattr(retrieval, "_selected_identity", lambda hit: ("example", "target"))
-    closed = []
-
-    class Reader:
-        def refresh_index(self):
-            return {"complete": True}
-
-        def search(self, **kwargs):
-            if query_error is not None:
-                raise query_error
-            return [{"ref": "example:target"}]
-
-        def close(self):
-            closed.append(True)
-            if close_error is not None:
-                raise close_error
-
-    monkeypatch.setattr(first_party, "consumer", lambda *a: Reader())
-    monkeypatch.setattr(
-        first_party,
-        "explain",
-        lambda *a: {"content": "wrong body" if wrong_body else "canonical body"},
-    )
-    return corpus, labels, closed
-
-
-def test_component_runner_measures_calls_without_inflating_independent_queries(tmp_path, monkeypatch):
-    from mindie_bench.evaluation.retrieval import evaluate_retrieval
-
-    corpus, labels, closed = runtime(tmp_path, monkeypatch)
-    result = evaluate_retrieval(corpus, labels, tmp_path / "run", repetitions=3)
-    assert result["distinct_queries"] == 1
-    assert result["measured_query_calls"] == 3
-    assert result["task_metrics"]["recall_at_k"] == 1
-    assert result["block_metrics"]["reciprocal_rank"] == 1
-    assert result["query_latency"]["p95_sec"] is None
-    assert result["token_reduction"] is None
-    assert closed == [True]
-
-
-def test_component_body_mismatch_fails_instead_of_publishing_a_score(tmp_path, monkeypatch):
-    from mindie_bench.evaluation.retrieval import evaluate_retrieval
-
-    corpus, labels, closed = runtime(tmp_path, monkeypatch, wrong_body=True)
-    output = tmp_path / "run"
-    with pytest.raises(RuntimeError, match="canonical Markdown"):
-        evaluate_retrieval(corpus, labels, output)
-    assert closed == [True]
-    assert read_json(output / "failure.json")["phase"] == "explain"
-    assert not (output / "summary.json").exists()
-
-
-def test_component_original_failure_and_cleanup_failure_are_both_durable(tmp_path, monkeypatch):
-    from mindie_bench.evaluation.retrieval import evaluate_retrieval
-
-    original = ValueError("required query failed")
-    corpus, labels, closed = runtime(
-        tmp_path, monkeypatch, query_error=original, close_error=OSError("close failed")
-    )
-    output = tmp_path / "run"
-    with pytest.raises(ValueError) as caught:
-        evaluate_retrieval(corpus, labels, output)
-    assert caught.value is original
-    failure = read_json(output / "failure.json")
-    assert failure["error"]["message"] == "required query failed"
-    assert failure["cleanup_error"]["message"] == "close failed"
-    assert closed == [True]
-
-
-def test_component_successful_queries_attach_close_failure_as_secondary(tmp_path, monkeypatch):
-    from mindie_bench.evaluation.retrieval import evaluate_retrieval
-
-    corpus, labels, closed = runtime(tmp_path, monkeypatch, close_error=OSError("close failed"))
-    output = tmp_path / "run"
-    result = evaluate_retrieval(corpus, labels, output)
-    assert result["status"] == "completed"
-    assert result["cleanup_errors"] == [{"type": "OSError", "message": "close failed"}]
-    assert result["cleanup_warning"] == "retrieval store close failed after completed evaluation"
-    summary = read_json(output / "summary.json")
-    assert summary["status"] == "completed"
-    assert not (output / "failure.json").exists()
-    assert closed == [True]
+    assert len(result["applicability"]) == 3 * len(manifest["applicability"])
+    assert all(c["passed"] for c in result["applicability"])
+    for arm, metrics in result["metrics"].items():
+        assert metrics["queries"] == len(result["records"][arm])
+        assert metrics["queries"] == (
+            metrics["ambiguous"] + metrics["unlabelled"]
+            + sum(metrics[scope]["knowledge"]["n"] for scope in ("direct", "adjacent"))
+        )
+        assert metrics["query_estimated_tokens"] > 0 and metrics["explain_estimated_tokens"] > 0
+    assert any(item["delivered"] for rows in result["records"].values() for row in rows
+               for item in row["explanations"])

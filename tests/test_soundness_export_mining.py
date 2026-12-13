@@ -101,7 +101,7 @@ def test_missing_redactor_is_fail_closed(tmp_path):
         export_hf(
             tmp_path / "input",
             tmp_path / "public",
-            knowledge_python=missing,
+            agent_root=missing,
             gitleaks=missing,
         )
     assert not (tmp_path / "public").exists()
@@ -113,7 +113,7 @@ def test_redactor_failure_never_publishes_partial_output(tmp_path, monkeypatch):
     scanner = write_executable_shim(tmp_path, "scanner", "raise SystemExit(1)\n")
     output = tmp_path / "public"
     with pytest.raises(RuntimeError, match="redaction"):
-        export_hf(source, output, knowledge_python=Path(sys.executable), gitleaks=scanner)
+        export_hf(source, output, agent_root=tmp_path, gitleaks=scanner)
     assert not output.exists()
     assert not list(tmp_path.glob(".mindie-export-*"))
 
@@ -140,7 +140,7 @@ def mock_redaction(monkeypatch, mutate):
             data = json.loads(json.loads(kwargs["input"])["text"])
             mutate(data["receipts"])
             return SimpleNamespace(
-                returncode=0, stdout=json.dumps({"clean": json.dumps(data), "rules": []})
+                returncode=0, stdout=json.dumps({"clean": json.dumps(data), "rules": [], "gitleaks_version": "8.30.1"})
             )
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
@@ -206,7 +206,7 @@ def test_redaction_damage_to_receipt_identity_never_publishes(
     mock_redaction(monkeypatch, mutate)
     output = tmp_path / "public"
     with pytest.raises(ValueError, match="redaction.*receipt"):
-        export_hf(source, output, knowledge_python=Path(sys.executable), gitleaks=scanner)
+        export_hf(source, output, agent_root=tmp_path, gitleaks=scanner)
     assert not output.exists()
     assert not list(tmp_path.glob(".mindie-export-*"))
 
@@ -225,7 +225,7 @@ def test_valid_public_ids_and_failure_states_survive_export_round_trip(
 
     mock_redaction(monkeypatch, redact)
     output = tmp_path / "public"
-    result = export_hf(source, output, knowledge_python=Path(sys.executable), gitleaks=scanner)
+    result = export_hf(source, output, agent_root=tmp_path, gitleaks=scanner)
     assert result["rows"] == len(originals)
     rows = json.loads((output / "receipts.json").read_text())
     by_id = {row["trial_id"]: row for row in rows}
@@ -273,7 +273,7 @@ def test_export_hf_includes_public_tasks_and_optional_upload(
     result = export_hf(
         source,
         output,
-        knowledge_python=Path(sys.executable),
+        agent_root=tmp_path,
         gitleaks=scanner,
         tasks_root=case["task"],
         upload_repo="Ascend/mindie-bench-test",
@@ -348,7 +348,7 @@ def _verifier_bash_env(tmp_path: Path, workspace: Path) -> tuple[str, dict[str, 
     return resolve_git_bash(env), env
 
 
-def test_hardened_g4_rsi_verifiers_reject_constant_returning_dummy_modules(tmp_path):
+def test_cpu_ablation_fixtures_reject_constant_returning_dummy_modules(tmp_path):
     import subprocess
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -385,7 +385,7 @@ def test_hardened_g4_rsi_verifiers_reject_constant_returning_dummy_modules(tmp_p
             "    }\n",
             encoding="utf-8",
         )
-        verifier_sh = repo_root / "tasks/zh-vague" / task_id / "verifier/test.sh"
+        verifier_sh = repo_root / "tests/fixtures/cpu-ablation" / task_id / "test.sh"
         bash_bin, env = _verifier_bash_env(tmp_path, ws)
         proc = subprocess.run(
             [bash_bin, str(verifier_sh)],
@@ -406,23 +406,9 @@ STRING_ONLY_ARTIFACTS = {
     "vllm_ascend/models/deepseek_v4/model.py":
         'required_names = "use_eagle() uses_draft_model() is_last_rank _mtp_hidden_buffer"\n',
     "vllm_ascend/attention/dsa_v1.py": 'def build_for_drafting(self):\n    return "self.storage_block_size"\n',
-    "vllm_ascend/worker/model_runner_v1.py": (
-        "def execute_model(self):\n    self._dummy_run(1, skip_gdn_state_update=True)\n"
-        "def _dummy_run(self, skip_gdn_state_update=False):\n    pass\n"
-        "def _build_attention_metadata(self, skip_gdn_state_update=False):\n    pass\n"
-        'required_names = "num_actual_tokens=0 max_query_len=0 zeros_like ones_like"\n'
-    ),
-    "vllm_ascend/_310p/model_runner_310p.py": (
-        "def _dummy_run(self, skip_gdn_state_update=False):\n"
-        "    missing(skip_gdn_state_update=skip_gdn_state_update)\n"
-    ),
     "vllm_ascend/worker/block_table.py": 'required_names = "num_speculative_tokens - 1 self.max_num_reqs"\n',
     "vllm_ascend/spec_decode/llm_base_proposer.py":
         'required_names = "num_speculative_tokens - 1 2 * self.runner.max_num_reqs"\n',
-    "vllm_ascend/attention/sfa_v1.py": (
-        "def _build():\n    return \"draft_index spec_actual_seq_lengths_query[draft_index - 1] "
-        'spec_actual_seq_lengths_key[draft_index - 1]"\n'
-    ),
 }
 
 
@@ -430,11 +416,7 @@ STRING_ONLY_ARTIFACTS = {
     "task_id",
     [
         "dspark-mrv2-drafter-crash-zh-vague",
-        "l3-dspark-mrv2-drafter-crash-zh-vague",
-        "k3-idle-dp-gdn-state-zh-vague",
         "mtp-draft-slot-mapping-capacity-zh-vague",
-        "sfa-mtp-seq-lens-eval-zh-vague",
-        "sfa-mtp-seq-lens-seed-zh-vague",
     ],
 )
 def test_behavior_verifiers_reject_string_only_artifacts(tmp_path, task_id):

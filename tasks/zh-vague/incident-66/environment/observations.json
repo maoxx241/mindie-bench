@@ -1,0 +1,80 @@
+{
+  "service": {
+    "model": "Qwen3-30B-A3B-Instruct-2507",
+    "hardware_profile": "A5",
+    "dtype": "bfloat16",
+    "runner": "v2",
+    "phase": "prefill",
+    "expert_parallel": true,
+    "expert_load_balancing": true,
+    "sequence_parallel": false,
+    "moe_layers": 48,
+    "physical_experts": 128,
+    "top_k": 8,
+    "communication": "ALLGATHER"
+  },
+  "capture": {
+    "method": "CPU replay with emulated peer collective transport",
+    "scope": "One prefill forward, EPLB traffic only, no activation or router gathers",
+    "global_rows": 4096,
+    "forward_microbatches": 1,
+    "group": "DP",
+    "operation": "all_gather",
+    "payload_dtype": "int32",
+    "device_latency_ms": null
+  },
+  "samples": [
+    {
+      "cards": 2,
+      "tp": 2,
+      "dp": 1,
+      "rows_per_dp": 4096,
+      "collective_calls_by_rank": [
+        0,
+        0
+      ]
+    },
+    {
+      "cards": 4,
+      "tp": 2,
+      "dp": 2,
+      "rows_per_dp": 2048,
+      "collective_calls_by_rank": [
+        48,
+        48,
+        48,
+        48
+      ]
+    }
+  ],
+  "window": [
+    {
+      "rank": 0,
+      "layer": 0,
+      "elements": 2048,
+      "event": "all_gather"
+    },
+    {
+      "rank": 0,
+      "layer": 1,
+      "elements": 2048,
+      "event": "all_gather"
+    },
+    {
+      "rank": 0,
+      "layer": 2,
+      "elements": 2048,
+      "event": "all_gather"
+    }
+  ],
+  "reference": {
+    "method": "Same four-card CPU replay on known-good build",
+    "collective_calls_by_rank": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "layers_with_equal_expert_counts": 48
+  }
+}

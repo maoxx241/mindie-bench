@@ -89,8 +89,8 @@ def test_claude_result_usage_is_authoritative():
 def test_native_mcp_names_preserve_component_attribution():
     components = {"remote": "remote-dev", "knowledge": "knowledge"}
     assert normalize_tool("mcp__remote__bash", None, components) == ("remote_bash", "remote-dev")
-    assert normalize_tool("query", "knowledge", components) == ("knowledge_query", "knowledge")
-    assert normalize_tool("query", "unrelated", components) == ("query", None)
+    assert normalize_tool("kb_query", "knowledge", components) == ("kb_query", "knowledge")
+    assert normalize_tool("kb_query", "unrelated", components) == ("kb_query", None)
 
 
 def test_claude_preserves_distinct_public_blocks_with_shared_message_id():

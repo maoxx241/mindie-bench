@@ -138,6 +138,22 @@ def test_native_completion_requires_identity_and_terminal_event(tmp_path, host, 
     assert not read(events[1:]).completed
 
 
+def test_dsh_keeps_only_the_observed_usage_when_a_step_has_no_receipt(tmp_path):
+    path = tmp_path / "events.jsonl"
+    usage = dict(inputTokens=100, cacheReadTokens=50, cacheWriteTokens=4, outputTokens=12, totalTokens=166)
+    events = [
+        {"type": "session", "sessionId": "parent"},
+        {"type": "status", "phase": "turn_start", "turn": 1},
+        *[dict(type="status", phase="step_end", turn=1, step=i, usage=part)
+          for i, part in [(1, usage), (2, None), (3, usage), (3, usage)]],
+        {"type": "status", "phase": "turn_end", "turn": 1, "reason": {"kind": "completed"}},
+    ]
+    path.write_text("".join(json.dumps(x) + "\n" for x in events), encoding="utf-8")
+    result = observe("dsh", path)
+    assert result.completed and result.usage_incomplete
+    assert (result.reported_input_tokens, result.reported_cache_read_tokens, result.output_tokens) == (308, 100, 24)
+
+
 def test_agy_delegation_and_mismatched_session(tmp_path):
     path = tmp_path / "events.jsonl"
     events = [
@@ -304,7 +320,9 @@ def test_source_mode_does_not_claim_legacy_upgrade_or_other_host(tmp_path):
         ["--host", "cc"],
         ["--host", "codex", "--scenarios", "upgrade_cutover"],
     ):
-        assert main(["host-accept", "--agent-root", str(tmp_path), *flags]) == 2
+        with pytest.raises(SystemExit) as rejected:
+            main(["host-accept", "--agent-root", str(tmp_path), *flags])
+        assert rejected.value.code == 2
 
 
 def test_agy_terminal_root_is_the_trial_after_adding_the_source(tmp_path):

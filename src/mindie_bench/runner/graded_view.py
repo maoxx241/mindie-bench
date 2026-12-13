@@ -1,84 +1,84 @@
-"""[Role] Physically project authoritative graded Markdown into a trial.
-
-[Invariants] The explicit publication contract selects the format. Excluded
-units and descendants cannot reach the agent through derived files or docs.
-The selected knowledge runtime validates complete C5 units before retrieval.
-[Timeouts & Locks] Local bounded file reads; no subprocess or locks.
-[Side-Effect Policy] Copies selected Markdown and the format contract only.
-"""
+"""Project a private MindIE-Agent corpus/3 feed, excluding dependent units as a closure."""
 
 from __future__ import annotations
 
 import json
+import re
+import stat
 from pathlib import Path
 
-import yaml
+from mindie_bench.corpus import manifest, units
+from mindie_bench.io import tree_hash, write_json
 
-from mindie_bench.io import tree_hash
-
-
-def is_graded(source: Path) -> bool:
-    contract = source / "publication-contract.json"
-    if not contract.is_file():
-        return False
-    value = json.loads(contract.read_text(encoding="utf-8"))
-    schema = value.get("schema")
-    if schema not in {"mindie-publication-contract/1", "mindie-publication-contract/2"}:
-        raise ValueError("corpus publication contract has an unsupported format")
-    return schema == "mindie-publication-contract/2"
+VOCAB_FILES = ("ascend_compounds.yaml", "cjk_en_aliases.yaml", "stopwords.yaml")
 
 
-def units(source: Path) -> dict[str, tuple[Path, dict]]:
-    selected = {}
-    if (source / "tasks").exists():
-        raise ValueError("graded corpus cannot contain the legacy tasks layout")
-    for path in sorted(source.rglob("unit-*.md")):
-        relative = path.relative_to(source)
-        if relative.parts[0] in {"docs", ".github"}:
-            continue
-        if path.is_symlink() or not path.resolve(strict=True).is_relative_to(source.resolve()):
-            raise ValueError("graded unit escapes the selected corpus")
-        raw = path.read_text(encoding="utf-8")
-        if not raw.startswith("---\n") or "\n---\n" not in raw:
-            raise ValueError("graded unit requires its authoritative frontmatter")
-        metadata = yaml.safe_load(raw.split("\n---\n", 1)[0][4:])
-        identity = metadata["id"]
-        if metadata.get("schema") != "mindie-graded-unit/1" or (
-            relative.as_posix() != f"{metadata['domain_path']}/{identity}.md"
-        ):
-            raise ValueError("graded unit path and identity disagree")
-        if identity in selected:
-            raise ValueError("graded corpus repeats a stable unit identity")
-        selected[identity] = (path, metadata)
-    return selected
+def _vocabulary(source: Path) -> dict[str, bytes]:
+    """Use the SDK's public tokenizer data. Never traverse a path supplied by a manifest."""
+    root = source / "vocab"
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ValueError("expected a regular vocabulary directory")
+    if not root.exists():
+        return {}
+    entries = {item.name: item for item in root.iterdir()}
+    if not entries:
+        return {}
+    assets = {}
+    for name in ("vocab-manifest.json", *VOCAB_FILES):
+        path = entries.get(name)
+        if path is None or not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"expected regular vocabulary member {name}")
+        limit = 65536 if name == "vocab-manifest.json" else 2 * 1024 * 1024
+        with path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(f"vocabulary member exceeds SDK limit: {name}")
+        assets[name] = raw
+    spec = json.loads(assets["vocab-manifest.json"].decode("utf-8"))
+    if (not isinstance(spec, dict) or spec.get("schema") != "mindie-vocab/1"
+            or not isinstance(spec.get("version"), str) or not spec["version"].strip()
+            or not isinstance(spec.get("files"), list) or len(spec["files"]) != len(VOCAB_FILES)
+            or not all(name in spec["files"] for name in VOCAB_FILES)):
+        raise ValueError("invalid public vocabulary manifest")
+    return assets
+
+
+def _identities(uid: str, meta: dict) -> set[str]:
+    values = {uid}
+    for digest in (meta.get("content_digest"), meta.get("provenance", {}).get("source_digest")):
+        if isinstance(digest, str) and re.fullmatch(r"(sha256:)?[a-f0-9]{64}", digest):
+            values.add(digest.removeprefix("sha256:"))
+    return values
 
 
 def identifiers(source: Path) -> set[str]:
-    if is_graded(source):
-        return set(units(source))
-    return {path.name for path in (source / "tasks").iterdir() if path.is_dir()}
+    return {key for uid, (_, meta) in units(source).items() for key in _identities(uid, meta)}
 
 
 def project(source: Path, destination: Path, excluded: set[str]) -> str:
+    """Project authoritative units and public tokenizer data without evidence, indexes or history."""
     selected = units(source)
-    removed = set(excluded)
+    vocabulary = _vocabulary(source)
+    removed = {
+        uid for uid, (_, meta) in selected.items()
+        if excluded.intersection(_identities(uid, meta))
+    }
     while True:
         inherited = {
-            identity
-            for identity, (_, meta) in selected.items()
-            if set(meta.get("inherits_from", [])) & removed
+            uid for uid, (_, meta) in selected.items() if removed.intersection(meta.get("inherits_from", []))
         }
         if inherited <= removed:
             break
         removed.update(inherited)
-    destination.mkdir()
-    (destination / "publication-contract.json").write_bytes(
-        (source / "publication-contract.json").read_bytes()
-    )
+    destination.mkdir(mode=0o700)
+    for name in ("nodes", "vocab", "evidence"):
+        (destination / name).mkdir()
+    write_json(destination / "corpus-manifest.json", manifest(source), exclusive=True)
+    for name, raw in vocabulary.items():
+        (destination / "vocab" / name).write_bytes(raw)
     for identity, (path, _) in selected.items():
-        if identity in removed:
-            continue
-        target = destination / path.relative_to(source)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(path.read_bytes())
+        if identity not in removed:
+            target = destination / path.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(path.read_bytes())
     return tree_hash(destination)

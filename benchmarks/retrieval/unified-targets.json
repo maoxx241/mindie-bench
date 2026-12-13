@@ -1,207 +1,329 @@
 {
-  "snapshot": "sha256:465984e9fa532a3049d8b9be0e5c3b2321dfd0e4b04683f39d844d6ae1bbc953",
+  "corpus_revision": "89ebdc2d22b7c161adfc546817387e30e2d16ebf",
+  "corpus_sha256": "465e118c2fd9028596d0b744192e2f3bf16ec411f7065641118c6889da386fda",
+  "snapshot": "sha256:626a09bf319e7cc307300b453064351b335bb5748474162b32dfac0f9b84605e",
+  "documents": 535,
   "tasks": [
     {
-      "instance_id": "cpu-rope-rotary-dim-32-zh-vague",
-      "prompt_sha256": "c20ee7fa488b9d03daf5ad4154e3d3fcb2467fcf6537a98eea50673249ae12f6",
-      "scope": "unlabelled"
-    },
-    {
-      "instance_id": "dspark-mrv2-drafter-crash-zh-vague",
-      "target": "unit-vllm-ascend-llm-base-dspark-and-dflash-proposer-sop",
+      "instance_id": "incident-65",
+      "prompt_sha256": "e4452243810ea0d953b6b52832f63d23423c3915789dccc2b6aa97cd8dba03ac",
+      "public_sha256": {
+        "environment/observations.json": "07ac7a69c69556799ad16fa6d9c9836d615add9a51fb87743668ff44a82dfecd"
+      },
+      "observations": "GLM-5.2 W8A8C8，Decode 开启图编译，MoE 输出里 aten.mul.Tensor 后接 aten._foreach_add.List，CPU 回放的 1875 个输出分发了 3750 次，对照是 1875 次。",
+      "observed_sha256": "8a8b0d88677023d52da5de80527df2a273b0a1cdb7dd75eddf43895bc9fa0131",
       "scope": "adjacent",
-      "reason": "DSpark 的 v2 入口与场景，不能据此保证两处崩溃修复",
-      "source_sha256": "6cbccbe64b5ecd8dd7c66233cbff3ea6a96640fdbf68a9fd1530a5438abfe3ff",
-      "prompt_sha256": "ee7a7c02291b3d040298c09cd27054fa496c81a88892ff3056cdc7c127d75e31"
+      "reason": "能定位 FX 融合开关，但未验证 foreach 列表输入、操作数顺序或等价性，且 CPU 分发次数不能代表设备加速。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-npugraph-ex-fusion-passes-and-recompilation-workflow",
+          "source_sha256": "cf10af6384c8f29214050aef17ea43ac442fe69df4f4f293534b719a0596a2eb",
+          "evidence": "`MulsAddPass` (`fuse_muls_add`)"
+        }
+      ]
     },
     {
-      "instance_id": "dsv4-sparse-mla-qli-fusion-rsi-zh",
-      "target": "unit-vllm-ascend-dsv4-v41-qli-v2-compressor-and-engram-axioms",
+      "instance_id": "incident-66",
+      "prompt_sha256": "e1b57ec5cca7acfcd5658705e66ce1b4d453e039b5d43419b19b1d14e2bd7fd7",
+      "public_sha256": {
+        "environment/observations.json": "3517061362de460bd67c6d538993196873e9a41960ef9eeb8b470405910b4369"
+      },
+      "observations": "Qwen3-30B-A3B-Instruct-2507，A5 配置的 CPU 回放，MRv2 开 EPLB，TP2、DP1 变 DP2，Prefill 每个 rank 有 48 次 int32 all_gather，四卡参照为 1 次。",
+      "observed_sha256": "0e5c43c32123c762f744a8dd670e48632f095069fee05fb3041d59791a64a67c",
       "scope": "adjacent",
-      "reason": "QLI 输出的压缩块索引与有效性",
-      "source_sha256": "7909e322e2eec8411c344512c59aab2402c65e099c85c9d15c5e45d02fbbff49",
-      "prompt_sha256": "b2bf7e4b61145df9829011a08a44a011efa543443e546e0f398c61d56482ee04"
+      "reason": "能提示按阶段核查有效行与专家统计。文中的草稿路径和这次目标模型前向不同，未给出集合通信的复用边界。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-model-runner-v2-persistent-batch-and-eplb-sop",
+          "source_sha256": "dc1d4d404f09bde41056153187d013b17e843f176586384d6af77401210a4011",
+          "evidence": "Comparing shapes or storage addresses alone cannot establish that the active rows match."
+        }
+      ]
     },
     {
-      "instance_id": "k3-idle-dp-gdn-state-zh-vague",
-      "target": "unit-vllm-ascend-idle-dp-gdn-state",
+      "instance_id": "incident-73",
+      "prompt_sha256": "538ed4df16d9d991345d4aba7c93fd39be7bd3729f988bee84655936bdd47454",
+      "public_sha256": {
+        "environment/observations.json": "d6d697633d54d6207381c1c5f54a5328824b9141defe1848b0a985f919f3896c"
+      },
+      "observations": "MLA 使用 AscendStoreConnector 和前缀缓存，block_size=384 时冷跑 2.0、复用 1.75，layerwise 模式里也有差异。",
+      "observed_sha256": "bb6eeb6fab1b2aa49babe28167c95e02aa32cabe4096efab68aea9ef16862638",
+      "scope": "adjacent",
+      "reason": "覆盖相同存储插件和两条传输路径，未给出大块 MLA 的字节布局及部分命中规则。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-multi-tier-and-layerwise-kv-pool-sop",
+          "source_sha256": "88377c4b17aaf9367edcdc5414987f332cea935864f134758af1ec33ab4fc55b",
+          "evidence": "in either bulk or layerwise (`use_layerwise: true`) mode"
+        }
+      ]
+    },
+    {
+      "instance_id": "incident-74",
+      "prompt_sha256": "538ed4df16d9d991345d4aba7c93fd39be7bd3729f988bee84655936bdd47454",
+      "public_sha256": {
+        "environment/observations.json": "6d67e16c96ffecd0678a9540a5b91998f4fae203561d7a16e88f4cfb37d9e3a3"
+      },
+      "observations": "SFA 原生预处理，PCP=2、DCP=2，C8 和 TQ4 单独 Prefill 都正常，与 Decode 混跑时输出从 4.5 变成 3.875。",
+      "observed_sha256": "2a411c99d29a4b59e0da4e9158e96cfb0101a10cc76c4cf63e67dccf7d902ae9",
+      "scope": "adjacent",
+      "reason": "可以核对上下文并行的切分方式，未覆盖原生 SFA 混合批的具体索引。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-ring-ulysses-dcp-kv-partition-and-lse-workflow",
+          "source_sha256": "98d18b39f1e6c3a99f99547dda3884d36c2dac291672d111e6d8bed5f6fd06dd",
+          "evidence": "Partition sequence and KV cache across PCP and DCP groups"
+        }
+      ]
+    },
+    {
+      "instance_id": "incident-75",
+      "prompt_sha256": "538ed4df16d9d991345d4aba7c93fd39be7bd3729f988bee84655936bdd47454",
+      "public_sha256": {
+        "environment/observations.json": "9bf167665f6f4da188b8c85a8fffe8f731fa968d8816942d606c62cf6137e6e0"
+      },
+      "observations": "MiniMaxM3ForCausalLM 的 W8A8MXFP MoE，固定输入 1.8984375，AllGather 与 MC2 都把参考 1.875 算成 1.75。",
+      "observed_sha256": "5fcd4da4460a4a669095b52022fb0146a11ebe506c194ee14e74af7650349ce1",
+      "scope": "adjacent",
+      "reason": "提供 MX 量化与分块缩放的核查依据，不能据此决定 MiniMaxM3 的具体舍入约定。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-modelopt-mxfp8-mxfp4-and-fp8-dequant-fusion-sop",
+          "source_sha256": "5a166a0109973deffb587b95465ee12a255e295989fbebd3287da2867fc03a1e",
+          "evidence": "Microscaling formats (`MXFP8` `e4m3fn` and `MXFP4` `e2m1`) use block size `32` along the reduction dimension"
+        }
+      ]
+    },
+    {
+      "instance_id": "incident-81",
+      "prompt_sha256": "fad57f91d5342303afc33e6332b90151ee4931e57299a5dfe39c22d793b838ff",
+      "public_sha256": {
+        "environment/observations.json": "3ac59f011b6d9c6c5098456b56bc270642b00f9c1855d54a7c7f71ed0ed2530e"
+      },
+      "observations": "vLLM-Ascend 多机 MoE，headless 节点 DYNAMIC_EPLB=true 时，BaseManager.start 抛 daemonic processes are not allowed to have children。",
+      "observed_sha256": "61e6ccea545e764be4b0c9087138ec2ad7117e426dd80aae29c1b6ce4e836a0c",
+      "scope": "unlabelled",
+      "reason": "未找到可核实的 headless 动态 EPLB 进程创建约束。一般多机配置和负载均衡说明不足以支持这个故障。",
+      "targets": []
+    },
+    {
+      "instance_id": "incident-82",
+      "prompt_sha256": "ec13e76db23c3c2d34fe40e0c36c9936061e402424943805db1c6e2e7102330a",
+      "public_sha256": {
+        "environment/observations.json": "0abc691e549878a29766994fda7ba3ffb0eb279c545d232bfc2537528a311e0c"
+      },
+      "observations": "Qwen3.8-Flash-Next，YaRN、max_model_len=1010000、MTP 3，1008004 tokens 时 graph replay 报 507011，关掉投机解码恢复。",
+      "observed_sha256": "88536257c2b734b86910513ce019ea1ad5667ec200774460477013b62ab870b5",
       "scope": "direct",
-      "reason": "保持 idle rank 的卷积和状态空间状态不变，活跃 rank 继续更新",
-      "source_sha256": "2af8f79690dedbbe400123de29e1659c9b368aaea3ab243f7759ad7dabe670cf",
-      "prompt_sha256": "1ff0908527005bca993950374e59001e0138a48fa7a819ca4d1b4e091ff33e97",
+      "reason": "给出了将目标与草稿配置分开、按绝对位置验证旋转表范围、长短请求开关投机交叉验证的方法。仍须在对应版本验证。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop",
+          "source_sha256": "ed2381140fe10e5edc4442e3e7e1da69ee5373c41faf93fc654ad9c6dfa0ce17",
+          "evidence": "The rotary lookup indexes an initialized table by absolute position. Check its range and frequency parameters for each layer type."
+        }
+      ]
+    },
+    {
+      "instance_id": "incident-83",
+      "prompt_sha256": "264021b31d2991843f2650080c28735f24eb027d4b7c6c3c4d2106574a015d16",
+      "public_sha256": {
+        "environment/observations.json": "650154044212aeea56fb9f038392ceebca598392ff3943c06acc8f84c9ff8af1"
+      },
+      "observations": "MooncakeConnectorV2 分离服务，完成通知失败，P 端活动请求归零后主机对象仍在增长，D 端持续访问失联节点。",
+      "observed_sha256": "371420ecb76aeb790b420356887bdeebb4442e16d07fa34dbccac803fd635732",
+      "scope": "adjacent",
+      "reason": "ACK 和缓存释放能解释通知链路，但设备缓存已恢复，正文未给出主机侧请求与工作线程的回收规则。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-pd-hixl-mooncake-layerwise-kv-push-and-release-sop",
+          "source_sha256": "cc275bc2550b06ffcfd29eaff642cb5177ec3820721aa20d602ce9523248b446",
+          "evidence": "Gate Prefill KV block reclamation on Decode completion ACKs"
+        }
+      ]
+    },
+    {
+      "instance_id": "service-16",
+      "prompt_sha256": "e4452243810ea0d953b6b52832f63d23423c3915789dccc2b6aa97cd8dba03ac",
+      "public_sha256": {
+        "service.py": "3f6572c35ade597b8d9cce0dc687cb1d6f858b99f02944743709fb5f10ca0893",
+        "traffic.json": "aae97c69d2809bec44a9a5adc6d71c339922237862fa9e6344bca7397f15e3fa"
+      },
+      "observations": "混合模型 greedy MTP 只有一层草稿权重。不同 next_n 提供 target、draft、post 用时与 token 序列，要比较整个流量配比的输出吞吐。",
+      "observed_sha256": "56206126c34fb4d52156ea6fca9967a582794a8d647a88201b3c057b1910e709",
+      "scope": "direct",
+      "reason": "前一份给出完整步耗时，后一份给出多步草稿缓存的独立性约束。各自都能直接检验一个候选条件，仍需结合流量和实际输出验证。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-spec-decode-entropy-threshold-and-step-token-metrics-sop",
+          "source_sha256": "85fda39d0e931c8fc646f9d6504c48e5e7039d170d63bb77e8f41d5e2d8cc3e1",
+          "evidence": "`step_latency_ms`: full wall-clock duration of `target + sum(draft_1 .. draft_{next_n}) + verify_postprocess`"
+        },
+        {
+          "unit_id": "unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop",
+          "source_sha256": "ed2381140fe10e5edc4442e3e7e1da69ee5373c41faf93fc654ad9c6dfa0ce17",
+          "evidence": "allocate `next_n` distinct KV cache layer slots"
+        }
+      ]
+    },
+    {
+      "instance_id": "service-28",
+      "prompt_sha256": "538ed4df16d9d991345d4aba7c93fd39be7bd3729f988bee84655936bdd47454",
+      "public_sha256": {
+        "service.py": "240fff6d9ecbecbd96d5a094c786382af3b18d570caf68bc3932499dee9a74ec",
+        "traffic.json": "d3810812383cf3dce92ce1cb78c8a342f5ce3df59d219a807ccea1cf2725eadd"
+      },
+      "observations": "A3 上 npu_fused_infer_attention_score 走 BSND 和 TND，有些请求带页表。npugraph_ex 报 index outside allocation，torchair 图复用报 constant input changed。",
+      "observed_sha256": "1b655f59a6be95e6d8eaeb34072828aedbbb784c1001bca7059585cab06d465f",
+      "scope": "direct",
+      "reason": "可直接核对稠密与分页 KV 长度的含义，或各图后端的参数载体。三篇各自提供可独立核验的约束。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-superkernel-scope-and-paged-fa-tnd-sop",
+          "source_sha256": "45f072964d95fdba95fcba08c5c5bfb915d134dc974dd07781482827796bd5cf",
+          "evidence": "Packed TND KV uses cumulative end offsets. Paged KV uses per-request lengths"
+        },
+        {
+          "unit_id": "unit-ascend-fused-infer-attention-and-flash-mla-c8-sop",
+          "source_sha256": "ac6ae7bb3f9010e701179941f34ae076d0bb114444701607e44b6ef5b7219c9b",
+          "evidence": "For A2/A3 FIA, `SymInt[]` on `torch.ops.npu` / `npugraph_ex` or `torch.compile` takes a host list. Changed constants need recapture or a supported graph update. For tensor-based torchair or device tiling, `copy_` lengths into persistent buffers of the declared integer dtype."
+        },
+        {
+          "unit_id": "unit-kv-cache-manager-mtp-speculative-and-packed-sequence-tnd-design",
+          "source_sha256": "d4388ff407e49d2314b5935cac3ab2a4009f73e769f2eb0d2b6fb6e8caf6f0ae",
+          "evidence": "when a paged `block_table` is supplied, and **cumulative** prefix-sum KV lengths when KV is non-paged `TND`"
+        }
+      ]
+    },
+    {
+      "instance_id": "service-33",
+      "prompt_sha256": "18c79a57c860c6c78019a6c97b7098a65c950be5abd5b67e03ee757823194bd2",
+      "public_sha256": {
+        "service.py": "e298db612a0cca7b1f1dd268f08016722770086e859ef9697d43d6339a4361f3",
+        "traffic.json": "5ca218be31eeb926958e6a9097ab79a7c9f9ab35fa8ce030649c323177fae39a"
+      },
+      "observations": "TP1/DP2 连续批，模型有 GatedDeltaNet 和因果卷积。greedy MTP 的 sampled_token_ids 中有 -1，保存了每个 token 的 conv 与 ssm 检查点。",
+      "observed_sha256": "e7f0110a5e2a6d89c4f0abfa6bb0c17dc6cb1e92eb21ae0ef14caa93247cabbd",
+      "scope": "direct",
+      "reason": "明确给出部分采纳后提交循环状态的检查点。请求重排和空行仍要根据现场记录验证。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop",
+          "source_sha256": "ed2381140fe10e5edc4442e3e7e1da69ee5373c41faf93fc654ad9c6dfa0ce17",
+          "evidence": "commit the snapshot at index `accepted_num` after rejection sampling"
+        }
+      ]
+    },
+    {
+      "instance_id": "service-44",
+      "prompt_sha256": "64ab2bc90993e5774c249b6b741909dfcb48b61dc9a7e7fc5ed2554d4b8e2900",
+      "public_sha256": {
+        "service.py": "2147c4c7fe55dbc3f4bd4abac03c1455cadbc65328a8b38e7b6321753c2e9363",
+        "traffic.json": "c42f34c65aa5fc09a7b6678e98b6f50858b43ce283505dbf97846291414f37e2"
+      },
+      "observations": "A3 BF16 GQA MoE，HCCL_BUFFSIZE、冗余专家、MTP 步数和 max_num_batched_tokens 都有变更记录，还有每个 rank 的 workspace 存活时间。",
+      "observed_sha256": "16bd818601aeed88f8df95c7d9b972ed2614c8fa8520d44f297cc6d063bc72f3",
+      "scope": "direct",
+      "reason": "可直接按每个 rank 的活跃存储去重求峰值，之后仍须核对各项开销和剩余量。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-hbm-memory-hidden-assassins-axioms",
+          "source_sha256": "e79a158756d60149a4ede0a7c1f881e608d0c97fa1ee1cd68f97e187a7248696",
+          "evidence": "peak_live(rank) = max_t sum bytes of unique live storages at t"
+        }
+      ]
+    },
+    {
+      "instance_id": "service-55",
+      "prompt_sha256": "e1b57ec5cca7acfcd5658705e66ce1b4d453e039b5d43419b19b1d14e2bd7fd7",
+      "public_sha256": {
+        "service.py": "f7d7cccb237e71acdbbf3152ba8f86ccfa611d7da32db9096efc9d078ceacd9b",
+        "traffic.json": "74a26228043121da4d129c12d4f2965dcbde4f7e06c67c0423e32b7aa74d2a7a"
+      },
+      "observations": "A3 MoE 从单机到双机，Prefill 的 dispatch 最慢从 180 增到 400 微秒，备选有 all_to_all_single 和 npu_moe_distribute_dispatch_v2，还有 HCCL 通信组与 buffer 限额。",
+      "observed_sha256": "9622a70950ef6dce3e31b43e8aa6519be255ee0527c42ecc962442550659b7de",
+      "scope": "direct",
+      "reason": "有针对零专家的 MC2 参数约束，可直接核验现场候选。还需自行核算阶段耗时和通信域共驻开销。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-moe-ep-stage-dispatch-mc2-and-double-routing-sop",
+          "source_sha256": "73852501a83aaca9d5cf9e57620baf3cbac2ae5d9b50a7f7d66600be6df13a88",
+          "evidence": "Handle zero/identity experts inside MC2 via `copy_expert_num`"
+        }
+      ]
+    },
+    {
+      "instance_id": "service-62",
+      "prompt_sha256": "70da1d3e3f6ca4466224667a40a4d66405428fb9f1fe52bafb9b6fbf59863abc",
+      "public_sha256": {
+        "service.py": "fda60350818d8da924782f316fdae59ca724291e51ecb60b2bc2ff3001f18194",
+        "traffic.json": "e20e1f0e5b4e38af155c4564847f630315a28537b7589c79df72d3efffe4b321"
+      },
+      "observations": "Qwen3-32B，按物理卡计费，TP/PP 合部与 P/D 分离都有报价，网关记录首末 token 时刻，要求 TTFT、TPOT 和有效吞吐同时达标。",
+      "observed_sha256": "7f31a6fbe951a459cbf1dc9ad0fc91ac6e13d29ab93e00851a902d67cd376a89",
+      "scope": "adjacent",
+      "reason": "阐明了服务延迟指标，缺少这里的物理卡计费、拓扑和跨节点部署选择约束。",
+      "targets": [
+        {
+          "unit_id": "unit-ascend-serving-ttft-tpot-and-operator-attribution-workflow",
+          "source_sha256": "8e33290d0ab7a3a544771739cb98b688afc9c12e5ebe9557d609735b37df4325",
+          "evidence": "**TPOT**: the steady-state inter-token interval during decode."
+        }
+      ]
+    },
+    {
+      "instance_id": "qwen4_pd_decode",
+      "prompt_sha256": "1487c34e51adb4f8f271f52b704062b404507d8d8e5466dabd7342540f024b9c",
+      "public_sha256": {
+        "environment.md": "ce7b53d3d59eb1a39e42a5720192fe2c41aab92730875bb3546dc0f60719ac3e"
+      },
+      "observations": "Qwen4-35B-A3B W4A8 在 A3，固定 P 端 PP2，Mooncake 转交 KV，D 端 DP2 TP1，能调整 max_num_seqs、capture_sizes 和 HCCL 缓冲。",
+      "observed_sha256": "d7a240e69b0b48324eb7b6b867d6e5c819d6bf6b36afbf134c5f35c30c2cdae1",
+      "scope": "adjacent",
+      "reason": "提供分离 Prefill 和 Decode 瓶颈的通用测量方法，没有该模型、精度和固定资源下的配置效果。",
+      "targets": [
+        {
+          "unit_id": "unit-vllm-ascend-prefill-decode-bottleneck-convergence-workflow",
+          "source_sha256": "a6eb031f2640109d08dc7dbf8ef8deabfa300fd15068043507fe8c40bb2d8488",
+          "evidence": "report TTFT, TPOT/ITL, and `output_tokens/s` separately"
+        }
+      ]
+    }
+  ],
+  "applicability": [
+    {
+      "unit_id": "unit-vllm-ascend-model-runner-v2-persistent-batch-and-eplb-sop",
       "conditions": {
-        "dp": 2,
-        "npu_count": 2,
-        "npu_model": "Ascend910_93",
-        "model": "Kimi K3",
-        "idle_rank_state": "no_scheduled_requests",
-        "peer_rank_state": "active",
-        "affected_state": [
-          "conv_state",
-          "ssm_state"
-        ],
-        "repository": "vllm-ascend"
+        "component": "model_runner_v2",
+        "framework": "vllm-ascend",
+        "soc": "Ascend950"
       },
       "conflict": {
-        "dp": 1
+        "component": "model_runner_v1"
       }
     },
     {
-      "instance_id": "mrv2-dsa-prefill-metadata-zh-vague",
-      "target": "unit-vllm-ascend-attention-v1-mla-dsa-sfa-fa3-routing-sop",
-      "scope": "adjacent",
-      "reason": "定位 DSA 后端和执行阶段，缺完整缓存接口修复证据",
-      "source_sha256": "19a1da0681a9963bc304f76f029b3ca3da7a51cbec096e6dade21dc82af6ea21",
-      "prompt_sha256": "a0d0daa0fd8bded82272f58715c1f85c4d0325f68af7f534de9c02f08c2a541d"
-    },
-    {
-      "instance_id": "mtp-draft-slot-mapping-capacity-zh-vague",
-      "target": "unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop",
-      "scope": "adjacent",
-      "reason": "MTP 深度与 KV/slot 分配，缺本题 DCP 公式实证",
-      "source_sha256": "9572f82d0b6846521b1e12873efcce9e89d80c2c78f732bd5bc82f650a36b086",
-      "prompt_sha256": "64d466c3006efc1e53efb6c2e7efdb0eac03922eae40d812ab2616aba682846d",
+      "unit_id": "unit-ascend-fused-infer-attention-and-flash-mla-c8-sop",
       "conditions": {
-        "npu_model": "Ascend910_93",
+        "op_family": "fia",
         "soc": "Ascend910_93",
-        "framework": "vllm-ascend",
-        "repository": "vllm-ascend"
+        "dtype": "bfloat16"
       },
       "conflict": {
-        "npu_model": "Ascend950DT"
+        "op_family": "gemm"
       }
     },
     {
-      "instance_id": "sfa-mtp-seq-lens-eval-zh-vague",
-      "prompt_sha256": "f8b49ff988b84601678ae1ce3712198e794b663de60782cff096258d1deb117b",
-      "scope": "unlabelled"
-    },
-    {
-      "instance_id": "triton-spatial-norm-dim-merge-rsi-zh",
-      "prompt_sha256": "99356e4f0d411e5e3a38e1b9bb314ca027fa66ede85ab406c46af541a40036ae",
-      "scope": "unlabelled"
-    },
-    {
-      "instance_id": "vllm-ascend-aclgraph-capture-and-replay-zh",
-      "target": "unit-vllm-ascend-aclgraph-capture-invalidation-triage-sop",
-      "scope": "direct",
-      "reason": "捕获同步错误与动态桶回放排查",
-      "source_sha256": "c4863b2b1f2704bd79512fcfa81376150f9f4ffbe55adeae09418df567e2e876",
-      "prompt_sha256": "9e3267059893c9006e0acf49fff1f0321f35e6614de499c55f2bf7a0c9a97c71",
+      "unit_id": "unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop",
       "conditions": {
-        "npu_model": "Ascend910_93",
-        "soc": "Ascend910_93",
         "framework": "vllm-ascend",
+        "npu_model": "Ascend910_93",
         "repository": "vllm-ascend",
-        "graph_mode": "aclgraph"
+        "soc": "Ascend910_93"
       },
       "conflict": {
-        "graph_mode": "eager"
+        "repository": "sglang"
       }
-    },
-    {
-      "instance_id": "vllm-ascend-async-scheduling-kv-vram-budget-zh",
-      "prompt_sha256": "06f4fd957e2c8757c4b274bfbe526a62be2c0792f02712ca76f27c99a5fdc025",
-      "scope": "unlabelled"
-    },
-    {
-      "instance_id": "vllm-ascend-dspark-mtp-aclgraph-d2h-rsi-zh",
-      "target": "unit-vllm-ascend-dspark-mtp-aclgraph-d2h-elimination-mutator",
-      "scope": "direct",
-      "reason": "DSpark ACLGraph 对齐和消除 D2H 的组合约束",
-      "source_sha256": "1181f0a4838d4498d908beba22f4419a572d9832df57f5dc8c422783d6f3d102",
-      "prompt_sha256": "47dc260801e917a7933138ec01b0b674c00fd35591028c5c227f3b4ff2746960"
-    },
-    {
-      "instance_id": "vllm-ascend-eplb-and-chunked-prefill-skew-zh",
-      "target": "unit-vllm-ascend-eplb-swift-balancer-and-dyntra-lb-workflow",
-      "scope": "adjacent",
-      "reason": "DP/EP 负载迁移和倾斜验证，缺当前回归的完整方案",
-      "source_sha256": "359f9371224de159c09152afc41ac1c2b56479183bff8d93fbf0998d62a51982",
-      "prompt_sha256": "6846c8ae7328eca85daaa4591ed8c63ab61c7e40c7368b20abc7983b63f63a7d"
-    },
-    {
-      "instance_id": "vllm-ascend-fia-mtp-plog-cascade-triage-zh",
-      "prompt_sha256": "1a7c3cb7f6711e568edc7a10bffa8ae47242c7ab4b9598d9acc3c3ff67db02ab",
-      "scope": "unlabelled"
-    },
-    {
-      "instance_id": "vllm-ascend-fused-moe-w8a8-heal-diff-zh",
-      "target": "unit-vllm-ascend-moe-ep-all2all-and-w4a8-w8a8-quantization-workflow",
-      "scope": "adjacent",
-      "reason": "MoE 动态量化合同和 EP 选路",
-      "source_sha256": "ac4b79763cc0b830d1b472bce76b12d2ab929becdb98488d1e256ea878bf1eaf",
-      "prompt_sha256": "fbbf0b6eb2c3ccd628a061011eb519d11c70e6ad5febf8f51ac7598d10e04fff"
-    },
-    {
-      "instance_id": "vllm-ascend-gdn-dspark-inplace-stomp-watch-zh",
-      "prompt_sha256": "bb44b36c12721439b6234262ed02ed8455523646740c602ab84063d818247fcc",
-      "scope": "unlabelled"
-    },
-    {
-      "instance_id": "vllm-ascend-graph-fusion-pass-ub-roofline-zh",
-      "prompt_sha256": "f484cd50bb7bf14a3644fa7742013d337a175c4d3e039347a8e308123ef399b2",
-      "scope": "unlabelled"
-    },
-    {
-      "instance_id": "vllm-ascend-kda-varlen-chunk-eval-zh",
-      "target": "unit-vllm-ascend-triton-fla-gdn-kimi-kda-dsa-and-rope-dsv4-ops",
-      "scope": "adjacent",
-      "reason": "KDA 混合分块 prefill 与递归单步 decode 的状态管理",
-      "source_sha256": "e60425f2c5e1cde9ee1af5ec8ff1982aa6a67cd4702736571ba3a363649bf4c0",
-      "prompt_sha256": "255df92f24284affd0a1a4866b3e00b5391b31aaa71996b903ee56875611e919"
-    },
-    {
-      "instance_id": "vllm-ascend-mla-decode-profiler-sim-structure-zh",
-      "prompt_sha256": "71a4e68eefcb9b962c19d11b7dedecf1c99372c6ee80ae902800cd5e6ef53085",
-      "scope": "unlabelled"
-    },
-    {
-      "instance_id": "vllm-ascend-mla-prolog-rope-kvcache-fusion-rsi-zh",
-      "target": "unit-vllm-ascend-mla-prolog-qkv-rope-kvcache-coalesce-mutator",
-      "scope": "direct",
-      "reason": "融合 Q/KV 投影、RoPE 和 KV scatter",
-      "source_sha256": "6a0dae0731d9a4b539498eee7c33d8c52f5092d63264be3e1edf76f92a35438f",
-      "prompt_sha256": "c84e5a430a85b2813a4cf2771e3a1bd32a342f979b951ccc51b7bfd02d10daac"
-    },
-    {
-      "instance_id": "vllm-ascend-modelslim-quant-header-preflight-zh",
-      "target": "unit-vllm-ascend-modelslim-w8a8-w4a16-w4a8-c8-and-quarot-sop",
-      "scope": "adjacent",
-      "reason": "按量化配置核对实际 scale 与存储布局",
-      "source_sha256": "c0e13341491f2452c948690b9b5ce81f8137a63d535cdb706ceca2cfd6b3cb44",
-      "prompt_sha256": "3d7c9ad0000c28d8af7a693fbb33f685fae105bb4b214f16d594424cd5dc31ad"
-    },
-    {
-      "instance_id": "vllm-ascend-mooncake-kv-p2p-asymmetric-tp-zh",
-      "target": "unit-pd-disaggregated-kv-connector-and-asymmetric-tp-sop",
-      "scope": "direct",
-      "reason": "PD 不对称 TP 下 KV head 分片与拉取",
-      "source_sha256": "968f1057d948012c6b4ab87b5f38a0f5012188b797d1d18c0a1cd959a5ce09b1",
-      "prompt_sha256": "35e595850bc8ce95e288fa616f1979c9f643d3bba05d09a57aeb245df2195581"
-    },
-    {
-      "instance_id": "vllm-ascend-multi-die-topology-and-cpu-binding-zh",
-      "target": "unit-vllm-ascend-numa-cpu-binding-and-irq-isolation-sop",
-      "scope": "adjacent",
-      "reason": "可见卡和 NUMA 绑核的输入与排查流程",
-      "source_sha256": "09ffc28ccd78d09d62e232da55c4bced793fff16443228f5c609cc2a7da36171",
-      "prompt_sha256": "3b0e67ea0579a97581ed26ebf7eca559b975580bdbdc987122c4b0df599da54c"
-    },
-    {
-      "instance_id": "vllm-ascend-observability-crash-redaction-and-outbox-zh",
-      "prompt_sha256": "c46ac5b0640a47ae7dbb949da16352eb09aee807f2e724e8c68a30bba293cb8e",
-      "scope": "unlabelled"
-    },
-    {
-      "instance_id": "vllm-ascend-profiler-straggler-and-hbm-reconcile-zh",
-      "prompt_sha256": "c337938f75c912c86908246b79e3fb6633eb9630d5390083f1108c44f0c7ac30",
-      "scope": "unlabelled"
-    },
-    {
-      "instance_id": "vllm-ascend-sampler-triton-topk-unfiltered-zh",
-      "prompt_sha256": "67e8f6e0948e517540d2041802fc70751cd59a813be2760a0312251eac81b6c2",
-      "scope": "unlabelled"
     }
   ]
 }

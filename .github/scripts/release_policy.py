@@ -16,14 +16,16 @@ from pathlib import Path
 from release_key import ENVIRONMENT, configure
 from release_transport import GitHub
 
+REPOSITORY = "mindie-agent/mindie-bench"
 ACTION_APP = 15368
 CHECKLIST = "Verify LF Line Endings & Pre-PR Design Principles Checklist"
 
 
 def verify_entry(source, repository):
     text = (Path(source) / ".github/workflows/release.yml").read_text(encoding="utf-8")
-    target = (r"\./\.github/workflows/publish-release\.yml" if repository == "mindie-agent/mindie-bench"
-              else r"mindie-agent/mindie-bench/\.github/workflows/publish-release\.yml@main")
+    if repository != REPOSITORY:
+        raise ValueError("publication policy covers only mindie-bench")
+    target = r"\./\.github/workflows/publish-release\.yml"
     if not re.search(r"^\s+uses:\s*" + target + r"\s*$", text, re.M):
         raise ValueError("the release entry must use the current protected-main publisher")
     if re.search(r"^\s+benchmark-ref:", text, re.M):
@@ -153,7 +155,7 @@ def verify_ci(api, revision):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repository", required=True)
+    parser.add_argument("--repository", required=True, choices=[REPOSITORY])
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--revision")
     parser.add_argument("--ci-only", action="store_true")

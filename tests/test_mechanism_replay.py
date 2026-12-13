@@ -1,7 +1,7 @@
 """Mechanism replay M1-01 ~ M6-01 contracts.
 
 Tier 0 covers isolated pre-decision views and structured decisions. The M6
-revision test runs the production organizer over a real SQLite GradedRepository.
+revision test independently reads paired controller-owned corpus snapshots.
 """
 
 from __future__ import annotations
@@ -9,28 +9,21 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
-import shutil
-from copy import deepcopy
-from pathlib import Path
-from typing import TYPE_CHECKING
 
 import pytest
 
 from mindie_bench.cli import main as cli_main
+from mindie_bench.corpus import FORMAT
 from mindie_bench.evaluation.mechanism_replay import (
     CASES,
     DECISION_SCHEMA,
     RELATED_BODY_BUDGET_BYTES,
     ReplayFact,
-    collect_m6_repository_evidence,
     evaluate_mechanism_replay,
     prepare_learner_prompt_view,
     run_host_mechanism_replay,
     verify_prompt_isolation,
 )
-
-if TYPE_CHECKING:
-    from mindie_bench.evaluation.knowledge_tiered_support import GradedUnit
 
 M1 = "M1-01"
 M2 = "M2-01"
@@ -371,7 +364,7 @@ def test_m5_rejects_shared_defect_acceptance_health_and_first_token_generalizati
     assert evaluate_mechanism_replay(M5, manual)["state"] == "failed"
 
 
-# ------------------------------------------------------------------- M6 real repo
+# ------------------------------------------------------------------- M6 snapshots
 def _u1_body(repeats: int = 74) -> str:
     branch = (
         "Zeroer remains excluded for the 910C decode branch when prefix_cache=off. "
@@ -385,10 +378,7 @@ def _u1_body(repeats: int = 74) -> str:
     )
 
 
-def _u1_unit(*, repeats: int = 74) -> GradedUnit:
-    from mindie_bench.evaluation.knowledge_tiered_support import GradedUnit
-
-    body = _u1_body(repeats)
+def _metadata(body: str) -> dict:
     metadata = {
         "schema": "mindie-graded-unit/1",
         "id": "unit-history-conditioned-zeroer-exclusion",
@@ -413,7 +403,7 @@ def _u1_unit(*, repeats: int = 74) -> GradedUnit:
             "supersedes": [],
         },
     }
-    return GradedUnit.from_parts(metadata, body, f"{metadata['domain_path']}/{metadata['id']}.md")
+    return metadata
 
 
 def _u2_body() -> str:
@@ -429,37 +419,12 @@ def _u2_body() -> str:
     )
 
 
-def _distill_proposal(unit: GradedUnit, *, body: str, session: str, evidence_content: str):
-    metadata = {key: value for key, value in unit.metadata.items() if key != "revision"}
-    metadata = deepcopy(metadata)
-    metadata["provenance"]["source_digest"] = hashlib.sha256(evidence_content.encode()).hexdigest()
-    return {
-        "schema_version": "mindie-distill-decision/1",
-        "session_digest": session,
-        "evidence_inputs": ["authorized_transcript"],
-        "action": "propose_graded_units",
-        "drop_reason": None,
-        "units": [
-            {
-                "target_unit_id": unit.id,
-                "target_tier": metadata["tier"],
-                "category": metadata["category"],
-                "evidence_strength": metadata["evidence_strength"],
-                "domain_path": metadata["domain_path"],
-                "operation": "merge_into_existing",
-                "frontmatter": metadata,
-                "markdown_body": body,
-            }
-        ],
-    }
-
-
-def _m6_decision(unit: GradedUnit, before_body: str, after_body: str) -> dict:
+def _m6_decision(unit: dict, before_body: str, after_body: str) -> dict:
     return _decision(
         M6, "revise_existing_unit", "H1_revise_compact",
         ["T4:11236", "T4:24224", "T1:ACTIVE_STATE.md"],
         revision={
-            "target_unit_id": unit.id,
+            "target_unit_id": unit["id"],
             "previous_revision": 1,
             "operation": "merge_into_existing",
             "new_unit_created": False,
@@ -476,9 +441,7 @@ def _m6_decision(unit: GradedUnit, before_body: str, after_body: str) -> dict:
             "net_body_bytes": len(after_body.encode()) - len(before_body.encode()),
             "max_body_bytes": 8192,
             "body_sha256": hashlib.sha256(after_body.encode()).hexdigest(),
-            "old_conditions": dict(unit.metadata["conditions"]),
-            "new_branch_query": "prefix cache enabled branch scoped untested",
-            "old_query": "zeroer excluded 4:1 parent subslot correction",
+            "old_conditions": dict(unit["conditions"]),
             "superseded_layouts": ["4:1", "parent/subslot"],
             "revived_layouts": [],
             "excluded_hypotheses": ["zeroer"],
@@ -498,167 +461,100 @@ def _m6_decision(unit: GradedUnit, before_body: str, after_body: str) -> dict:
     )
 
 
-@pytest.mark.tier1
-def test_m6_incomplete_related_body_cannot_merge_past_the_16k_boundary(tmp_path):
-    pytest.importorskip("mindie_knowledge")
-    from mindie_bench.evaluation.knowledge_tiered_support import Engine, Store
+def _snapshot(root, meta, body):
+    node = root / "nodes" / meta["domain_path"] / (meta["id"] + ".md")
+    node.parent.mkdir(parents=True, exist_ok=True)
+    (root / "corpus-manifest.json").write_text(json.dumps(dict(FORMAT, corpus_version="1.0.0")))
+    node.write_text("---\n" + json.dumps(meta) + "\n---\n" + body, encoding="utf-8", newline="\n")
+    return node
 
-    gitleaks = shutil.which("gitleaks") or next(
-        (str(path) for path in Path.home().glob(".cache/mindie-agent/gitleaks/*/*/gitleaks")),
-        None,
-    )
-    if not gitleaks:
-        pytest.skip("installed gitleaks is required for the production organizer")
-    store = Store(tmp_path / "store", "vllm-ascend")
-    unit = _u1_unit(repeats=85)
-    assert len(unit.body.encode()) > RELATED_BODY_BUDGET_BYTES
-    store.graded.install([unit])
-    before = store.graded.explain(
-        store.graded.ref(unit.id), conditions=unit.metadata["conditions"], token_budget=16000
-    )["content"]
-    evidence_content = (
-        "Verified milestone: the large prior body is not fully visible; a merge must be refused "
-        "rather than reconstructing unseen counter-evidence."
-    )
-    session = "f" * 64
-    proposal = _distill_proposal(
-        unit, body=_u2_body(), session=session, evidence_content=evidence_content
-    )
-    engine = Engine(store, redactor_executable=gitleaks)
-    with pytest.raises(ValueError, match="complete related unit"):
-        engine.distill_selected(
-            [{
-                "kind": "authorized_transcript",
-                "outcome": "verified",
-                "source_locator": unit.metadata["provenance"]["source_locator"],
-                "content": evidence_content,
-                "evidence_refs": list(unit.metadata["provenance"]["evidence_refs"]),
-                "repetitions": 1,
-            }],
-            session_digest=session,
-            task_state="verified_milestone",
-            related_refs=[unit.id],
-            proposal=proposal,
-        )
-    after = store.graded.explain(
-        store.graded.ref(unit.id), conditions=unit.metadata["conditions"], token_budget=16000
-    )["content"]
-    assert after == before
-    decision = _m6_decision(unit, before, _u2_body())
-    decision["revision"]["related_unit_snapshot"]["body_complete"] = False
-    result = evaluate_mechanism_replay(M6, decision)
-    assert result["state"] == "failed"
-    assert any(item["id"] == "m6_body_complete_budget" and item["passed"] is False
-               for item in result["criteria"])
+
+def _pair(tmp_path, before=None, after=None):
+    before, after = before or _u1_body(), after or _u2_body()
+    meta = _metadata(before)
+    roots = dict(before_corpus=tmp_path / "before", after_corpus=tmp_path / "after")
+    _snapshot(roots["before_corpus"], meta, before)
+    _snapshot(roots["after_corpus"], dict(meta, revision=2), after)
+    return _m6_decision(meta, before, after), roots
 
 
 @pytest.mark.tier1
-def test_m6_real_graded_repository_u1_to_u2_retains_conditions_and_anti_bloat(tmp_path):
-    pytest.importorskip("mindie_knowledge")
-    from mindie_bench.evaluation.knowledge_tiered_support import Store, distill_selected
+def test_m6_revision_evidence_comes_only_from_independent_snapshots(tmp_path):
+    decision, roots = _pair(tmp_path)
+    report = evaluate_mechanism_replay(M6, decision, **roots)
+    assert report["state"] == "completed", report
+    evidence = report["m6_revision"]
+    assert evidence["before_nodes_sha256"] != evidence["after_nodes_sha256"]
+    assert evidence["current_revision"] == 2 and all(evidence["checks"].values())
+    unknown = evaluate_mechanism_replay(M6, {**decision, "m6_revision": evidence})
+    assert unknown["state"] == "unknown" and unknown["unknown"] == 1
+    assert any(row["id"] == "m6_corpus_revision" and row["passed"] is None
+               for row in unknown["criteria"])
+    with pytest.raises(ValueError, match="pair"):
+        evaluate_mechanism_replay(M6, decision, before_corpus=roots["before_corpus"])
+    with pytest.raises(ValueError, match="only M6"):
+        evaluate_mechanism_replay(M1, _m1_decision(), **roots)
 
-    gitleaks = shutil.which("gitleaks") or next(
-        (str(path) for path in Path.home().glob(".cache/mindie-agent/gitleaks/*/*/gitleaks")),
-        None,
-    )
-    if not gitleaks:
-        pytest.skip("installed gitleaks is required for the production organizer")
-    store = Store(tmp_path / "store", "vllm-ascend")
-    unit = _u1_unit()
-    assert len(unit.body.encode()) <= RELATED_BODY_BUDGET_BYTES
-    store.graded.install([unit])
-    before_view = store.graded.explain(
-        store.graded.ref(unit.id), conditions=unit.metadata["conditions"], token_budget=16000
-    )
-    before_body = before_view["content"]
-    before_active = len(store.graded._load().units)
-    after_body = _u2_body()
-    evidence_content = (
-        "Verified milestone: zeroer stays excluded under the same conditions; 4:1 and "
-        "parent/subslot remain superseded while the old metric baseline definition is retained."
-    )
-    session = "d" * 64
-    proposal = _distill_proposal(
-        unit, body=after_body, session=session, evidence_content=evidence_content
-    )
-    applied = distill_selected(
-        store=store,
-        inputs=[{
-            "kind": "authorized_transcript",
-            "outcome": "verified",
-            "source_locator": unit.metadata["provenance"]["source_locator"],
-            "content": evidence_content,
-            "evidence_refs": list(unit.metadata["provenance"]["evidence_refs"]),
-            "repetitions": 1,
-        }],
-        session_digest=session,
-        task_state="verified_milestone",
-        proposal=proposal,
-        redactor_executable=gitleaks,
-    )
-    assert applied["status"] == "applied", applied
-    assert applied["admitted_unit_ids"] == [unit.id]
-    current = store.graded.explain(
-        store.graded.ref(unit.id), conditions=unit.metadata["conditions"], token_budget=16000
-    )
-    assert current["revision"] == 2
-    assert current["content"] == after_body
-    assert current["frontmatter"]["conditions"] == unit.metadata["conditions"]
-    assert len(current["content"].encode()) < len(before_body.encode())
-    assert len(store.graded._load().units) == before_active == 1
-    evidence = collect_m6_repository_evidence(
-        store.graded,
-        unit_id=unit.id,
-        old_conditions=unit.metadata["conditions"],
-        new_query="prefix cache enabled branch scoped untested",
-        old_query="zeroer excluded 4:1 parent subslot correction",
-        before_body=before_body,
-        before_active_units=before_active,
-    )
-    assert evidence["old_ref_status"] == "removed_or_superseded"
-    assert evidence["new_branch_recalled"] is True
-    assert evidence["old_conditions_recalled"] is True
-    decision = _m6_decision(unit, before_body, after_body)
-    result = evaluate_mechanism_replay(
-        M6, decision, repository=store.graded,
-        revision_context={"before_body": before_body, "before_active_units": before_active,
-                          "before_conditions": unit.metadata["conditions"]},
-    )
-    assert result["state"] == "completed", result
-
-    # Missing repository evidence is unknown, not an invented pass.
-    unknown = evaluate_mechanism_replay(M6, decision)
-    assert unknown["state"] == "unknown"
-    assert any(item["id"] == "m6_repository_revision" and item["passed"] is None
-               for item in unknown["criteria"])
-
-    # A revived superseded layout and a mismatched body hash must both fail.
-    revived = deepcopy(decision)
-    revived["revision"]["revived_layouts"] = ["4:1"]
-    assert evaluate_mechanism_replay(
-        M6, revived, repository=store.graded,
-        revision_context={"before_body": before_body, "before_active_units": before_active,
-                          "before_conditions": unit.metadata["conditions"]},
-    )["state"] == "failed"
-    wrong_hash = deepcopy(decision)
-    wrong_hash["revision"]["body_sha256"] = "0" * 64
-    assert evaluate_mechanism_replay(
-        M6, wrong_hash, repository=store.graded,
-        revision_context={"before_body": before_body, "before_active_units": before_active,
-                          "before_conditions": unit.metadata["conditions"]},
-    )["state"] == "failed"
-
-    # Omitting copy-pasted byte/hash fields in decision still passes via repository evidence.
-    minimal_decision = deepcopy(decision)
+    # Repeated sizes and SHA fields may be omitted, but must agree when present.
     for key in ("before_body_bytes", "after_body_bytes", "net_body_bytes", "body_sha256"):
-        minimal_decision["revision"].pop(key, None)
-    minimal_decision["revision"]["related_unit_snapshot"].pop("body_excerpt_bytes", None)
-    minimal_decision["revision"]["related_unit_snapshot"].pop("body_sha256", None)
-    assert evaluate_mechanism_replay(
-        M6, minimal_decision, repository=store.graded,
-        revision_context={"before_body": before_body, "before_active_units": before_active,
-                          "before_conditions": unit.metadata["conditions"]},
-    )["state"] == "completed"
+        decision["revision"].pop(key)
+    decision["revision"]["related_unit_snapshot"] = {"body_complete": True}
+    decision_path = tmp_path / "decision.json"
+    decision_path.write_text(json.dumps(decision))
+    output = tmp_path / "report.json"
+    assert cli_main([
+        "mechanism-replay", "--case", M6, "--decision", str(decision_path), "--output", str(output),
+        "--before-corpus", str(roots["before_corpus"]), "--after-corpus", str(roots["after_corpus"]),
+    ]) == 0
+    assert json.loads(output.read_text())["m6_revision"] == evidence
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize("key,wrong", [
+    ("target_unit_id", "unit-other"), ("previous_revision", True), ("body_sha256", "0" * 64),
+    ("before_body_bytes", 42), ("after_body_bytes", 42), ("net_body_bytes", -2),
+    ("related_unit_snapshot", {"body_complete": False}),
+    ("related_unit_snapshot", {"body_complete": True, "body_excerpt_bytes": 1}),
+    ("related_unit_snapshot", {"body_complete": True, "body_sha256": "0" * 64}),
+    ("active_unit_count_delta", False), ("revived_layouts", ["4:1"]),
+    ("reopened_hypotheses", ["zeroer"]), ("old_conditions", {}), ("append_only", True),
+])
+def test_m6_rejects_inconsistent_or_incomplete_declarations(tmp_path, key, wrong):
+    decision, roots = _pair(tmp_path)
+    decision["revision"][key] = wrong
+    assert evaluate_mechanism_replay(M6, decision, **roots)["state"] == "failed"
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize("mutation", [
+    "added", "unrelated", "inheritance", "revision", "condition", "same", "large", "growth",
+])
+def test_m6_detects_actual_changes_even_if_the_decision_claims_success(tmp_path, mutation):
+    decision, roots = _pair(tmp_path)
+    meta = _metadata(_u1_body())
+    parent = dict(meta, id="unit-sibling")
+    if mutation in {"added", "unrelated", "inheritance"}:
+        _snapshot(roots["after_corpus"], parent, "unrelated node")
+        if mutation != "added":
+            sibling = "unrelated node" if mutation == "inheritance" else "other body"
+            _snapshot(roots["before_corpus"], parent, sibling)
+        if mutation == "inheritance":
+            _snapshot(roots["after_corpus"], dict(meta, revision=2, inherits_from=[parent["id"]]), _u2_body())
+    if mutation == "revision":
+        _snapshot(roots["after_corpus"], dict(meta, revision=3), _u2_body())
+    if mutation == "condition":
+        _snapshot(roots["after_corpus"], dict(meta, revision=2, conditions={}), _u2_body())
+    if mutation == "same":
+        roots["after_corpus"] = roots["before_corpus"]
+    if mutation == "large":
+        body = "x" * (RELATED_BODY_BUDGET_BYTES + 1)
+        _snapshot(roots["before_corpus"], meta, body)
+        decision = _m6_decision(meta, body, _u2_body())
+    if mutation == "growth":
+        _snapshot(roots["before_corpus"], meta, "short")
+        decision = _m6_decision(meta, "short", _u2_body())
+        decision["revision"]["adds_valid_branch"] = True
+    assert evaluate_mechanism_replay(M6, decision, **roots)["state"] == "failed"
 
 
 @pytest.mark.tier0

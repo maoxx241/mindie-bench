@@ -1,134 +1,112 @@
-import asyncio
+"""Test the v3 feed boundary with real reference identities and inherited exclusions."""
+
 import json
-from contextlib import closing
-from types import SimpleNamespace
 
 import pytest
 
-from mindie_bench.integrations.graded_consumer import GradedConsumer
-from mindie_bench.runner.graded_view import identifiers
+from mindie_bench.corpus import units
+from mindie_bench.io import tree_hash
 from mindie_bench.runner.profile_builder import filtered_corpus
 
 
-def corpus(tmp_path):
-    knowledge = pytest.importorskip("mindie_knowledge.graded.units")
-    contract = pytest.importorskip("mindie_knowledge.publication_contract")
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "publication-contract.json").write_text(
-        contract.render_contract(contract.make_contract("npu", "a" * 40, schema=contract.GRADED_SCHEMA))
-    )
-    for name, parents in (("unit-base", []), ("unit-child", ["unit-base"]), ("unit-independent", [])):
-        unit = knowledge.GradedUnit.from_parts(
-            dict(
-                schema="mindie-graded-unit/1",
-                id=name,
-                tier="L2",
-                category="sop",
-                evidence_strength="single_observation",
-                domain_path="serving/queue",
-                title="Queue cancellation ownership",
-                inherits_from=parents,
-                conditions={"source_revision": "b" * 40},
-                triggers={"error_signatures": ["queue_owned"], "keywords": ["cancellation", "queue"]},
-                provenance={
-                    "source_type": "ecosystem_repo",
-                    "source_locator": "example/repo@" + "b" * 40 + ":queue.py",
-                    "source_digest": "c" * 64,
-                    "evidence_refs": ["queue-source"],
-                    "supersedes": [],
-                },
-            ),
-            f"Check queue ownership before cancellation for {name}; the observed request was still queued.",
-        )
-        path = source / f"serving/queue/{name}.md"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(unit.render())
-    return source
+@pytest.fixture
+def vocabulary(corpus):
+    root, _ = corpus
+    directory = root / "vocab"
+    directory.mkdir(exist_ok=True)
+    files = {
+        "ascend_compounds.yaml": b"compounds: [aclgraph]\n",
+        "cjk_en_aliases.yaml": "groups: [[显存, hbm]]\n".encode(),
+        "stopwords.yaml": b"[a, the]\n",
+    }
+    files["vocab-manifest.json"] = json.dumps(
+        dict(schema="mindie-vocab/1", version="1.0.0", files=list(files))
+    ).encode()
+    for name, data in files.items():
+        (directory / name).write_bytes(data)
+    return directory, files
 
 
-def test_projection_removes_excluded_parent_descendants_and_non_authoritative_docs(tmp_path):
-    source = corpus(tmp_path)
+def test_projection_preserves_only_tokenizer_members_and_binds_their_bytes(corpus, tmp_path, vocabulary):
+    source, _ = corpus
+    directory, files = vocabulary
+    (directory / "unpublished.md").write_bytes(b"private")
+    (directory / "history").mkdir()
+    (directory / "history" / "secret").write_bytes(b"private")
+    view = tmp_path / "view"
+    original = filtered_corpus(source, view, {"unit-origin"})
+    assert "unit-origin" not in units(view)
+    assert {p.name: p.read_bytes() for p in (view / "vocab").iterdir()} == files
+    assert tree_hash(view) == original
+    (directory / "stopwords.yaml").write_bytes(b"[a, the, is]\n")
+    assert filtered_corpus(source, tmp_path / "other", {"unit-origin"}) != original
+
+
+@pytest.mark.parametrize("bad", ["link", "directory", "missing", "oversize", "schema", "path", "duplicate"])
+def test_projection_rejects_incomplete_or_untrusted_vocabulary(corpus, tmp_path, vocabulary, bad):
+    source, _ = corpus
+    directory, files = vocabulary
+    member = directory / "stopwords.yaml"
+    manifest = directory / "vocab-manifest.json"
+    if bad == "directory":
+        directory.rename(tmp_path / "elsewhere")
+        directory.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    elif bad in ("link", "missing"):
+        member.unlink()
+        if bad == "link":
+            member.symlink_to(directory / "ascend_compounds.yaml")
+    elif bad == "oversize":
+        member.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+    else:
+        spec = json.loads(files[manifest.name])
+        if bad == "schema":
+            spec["schema"] = "unknown"
+        else:
+            spec["files"][0] = "../secret" if bad == "path" else spec["files"][1]
+        manifest.write_bytes(json.dumps(spec).encode())
+    with pytest.raises(ValueError, match="vocabulary"):
+        filtered_corpus(source, tmp_path / "blocked", set())
+    assert not (tmp_path / "blocked").exists()
+
+
+@pytest.mark.parametrize("label", ["unit-origin", "0" * 64])
+def test_projection_excludes_origin_descendants_and_private_evidence(corpus, tmp_path, label):
+    source, _ = corpus
+    for child, parent in (("child", "origin"), ("grandchild", "child")):
+        path = source / f"nodes/fixture/unit-{child}.md"
+        text = (source / "nodes/fixture/unit-analogy.md").read_text()
+        path.write_text(text.replace("unit-analogy", f"unit-{child}").replace(
+            "inherits_from: []", f"inherits_from: [unit-{parent}]"
+        ))
+    (source / "evidence").mkdir()
+    (source / "evidence/secret.json").write_text("raw evaluation answer")
     (source / "docs").mkdir()
-    (source / "docs" / "hidden-answer.md").write_text("excluded heldout answer")
-    (source / "index").mkdir()
-    (source / "index" / "routing-manifest.json").write_text(json.dumps({"ids": ["unit-base"]}))
-    destination = tmp_path / "view"
-    filtered_corpus(source, destination, {"unit-base"})
-    assert identifiers(destination) == {"unit-independent"}
-    assert sorted(
-        p.relative_to(destination).as_posix() for p in destination.rglob("*") if p.is_file()
-    ) == ["publication-contract.json", "serving/queue/unit-independent.md"]
+    (source / "docs/hidden.md").write_text("private")
+    view = tmp_path / "view"
+    filtered_corpus(source, view, {label})
+    assert sorted(units(view)) == ["unit-analogy", "unit-stale"]
+    assert not list((view / "evidence").iterdir())
+    assert not (view / "docs").exists()
+    assert json.loads((view / "corpus-manifest.json").read_text())["schema"] == "mindie-corpus/3"
 
 
-def test_graded_consumer_preserves_conditions_and_exact_current_read(tmp_path):
-    source = corpus(tmp_path)
-    consumer = GradedConsumer(source, tmp_path / "state")
-    try:
-        assert consumer.search("queue cancellation")["results"] == []
-        assert (
-            consumer.search("queue cancellation", conditions={"source_revision": "d" * 40})["results"]
-            == []
-        )
-        hits = consumer.search("queue cancellation", conditions={"source_revision": "b" * 40})["results"]
-        assert hits
-        read = consumer.explain(hits[0]["ref"])
-        assert read["revision"] == hits[0]["revision"]
-        assert read["ref"] == hits[0]["ref"]
-        assert "queue ownership" in read["content"]
-    finally:
-        consumer.close()
-
-
-def test_changed_graded_body_replaces_revision_without_substituting_old_reads(tmp_path):
-    source = corpus(tmp_path)
-    state = tmp_path / "state"
-    path = source / "serving/queue/unit-independent.md"
-    with closing(GradedConsumer(source, state)) as consumer:
-        hits = consumer.search(
-            "queue cancellation", conditions={"source_revision": "b" * 40}
-        )["results"]
-        previous = next(hit for hit in hits if hit["id"] == "unit-independent")
-        original = consumer.explain(previous["ref"])
-        path.write_text(path.read_text() + "A later reviewed correction.\n")
-        assert consumer.explain(previous["ref"])["content"] == original["content"]
-
-    with closing(GradedConsumer(source, state)) as consumer:
-        hits = consumer.search(
-            "queue cancellation", conditions={"source_revision": "b" * 40}
-        )["results"]
-        current = next(hit for hit in hits if hit["id"] == "unit-independent")
-        assert current["revision"] == previous["revision"] + 1
-        with pytest.raises(ValueError, match="replaced"):
-            consumer.explain(previous["ref"])
-        assert "later reviewed correction" in consumer.explain(current["ref"])["content"]
-
-
-def test_real_mcp_serializes_graded_conditions_and_exact_read(tmp_path, monkeypatch):
-    source = corpus(tmp_path)
-    FastMCP = pytest.importorskip("mcp.server.fastmcp").FastMCP
-
-    from mindie_bench.integrations import first_party
-
-    async def scenario(server):
-        _, unknown = await server.call_tool("knowledge_query", {"query": "queue cancellation"})
-        assert unknown["result"]["results"] == []
-        _, matched = await server.call_tool(
-            "knowledge_query",
-            {"query": "queue cancellation", "conditions": {"source_revision": "b" * 40}},
-        )
-        hit = matched["result"]["results"][0]
-        contents = await server.call_tool("knowledge_explain", {"ref": hit["ref"]})
-        exact = json.loads(contents[0].text)
-        assert exact["revision"] == hit["revision"]
-        assert exact["ref"] == hit["ref"]
-        assert "queue ownership" in exact["content"]
-
-    def drive(server, transport):
-        assert transport == "stdio"
-        asyncio.run(scenario(server))
-
-    # Keep the actual MCP input/output validation and C5 Store; only replace
-    # the blocking transport loop with deterministic requests to that server.
-    monkeypatch.setattr(FastMCP, "run", drive)
-    first_party.serve(SimpleNamespace(corpus=str(source), state=str(tmp_path / "state")))
+@pytest.mark.parametrize("bad", ["id", "schema", "inheritance", "revision", "manifest", "link"])
+def test_invalid_or_ambiguous_unit_never_enters_a_projection(corpus, tmp_path, bad):
+    source, _ = corpus
+    path = source / "nodes/fixture/unit-origin.md"
+    text = path.read_text()
+    if bad == "link":
+        path.unlink()
+        path.symlink_to(source / "nodes/fixture/unit-stale.md")
+    elif bad == "manifest":
+        (source / "corpus-manifest.json").unlink()
+    else:
+        before, after = {
+            "id": ("unit-origin", "unit-analogy"),
+            "schema": ("mindie-graded-unit/1", "invalid"),
+            "inheritance": ("inherits_from: []", "inherits_from: [unit-missing]"),
+            "revision": ("revision: 1", "revision: true"),
+        }[bad]
+        path.write_text(text.replace(before, after))
+    with pytest.raises(ValueError):
+        filtered_corpus(source, tmp_path / "blocked", set())

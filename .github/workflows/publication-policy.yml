@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_call:
 
 permissions:
   contents: write
@@ -18,13 +17,9 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          repository: mindie-agent/mindie-bench
-          ref: ${{ github.repository == 'mindie-agent/mindie-bench' && github.sha || 'main' }}
-          path: release-tool
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          path: candidate
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Verify the real server publication boundary
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python release-tool/.github/scripts/release_policy.py --repository "$GITHUB_REPOSITORY" --entry candidate --workflow
+        run: python .github/scripts/release_policy.py --repository "$GITHUB_REPOSITORY" --entry . --workflow

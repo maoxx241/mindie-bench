@@ -1,0 +1,33 @@
+{
+  "service": "vLLM-Ascend",
+  "model": "Qwen3.8-Flash-Next",
+  "device": "Ascend",
+  "startup": {
+    "max_model_len": 1010000,
+    "hf_overrides": {
+      "rope_parameters": {
+        "rope_type": "yarn",
+        "factor": 4.0,
+        "original_max_position_embeddings": 262144
+      }
+    },
+    "speculative_config": {"method": "mtp", "num_speculative_tokens": 3},
+    "graph_replay": true
+  },
+  "runs": [
+    {"request_tokens": 8192, "max_new_tokens": 128, "status": "completed"},
+    {
+      "request_tokens": 1008004,
+      "max_new_tokens": 1024,
+      "status": "worker exited",
+      "stderr_tail": ["graph replay", "Ascend error 507011", "EngineDeadError"]
+    },
+    {
+      "request_tokens": 1008004,
+      "max_new_tokens": 1024,
+      "overrides": {"speculative_config": null},
+      "status": "completed"
+    }
+  ],
+  "deployment": {"required": "same context limit, greedy output, graph replay and MTP enabled"}
+}
