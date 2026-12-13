@@ -47,6 +47,7 @@ def test_performance_incident_visibility(number):
 @pytest.mark.parametrize(
     ("number", "control"),
     [(n, name) for n in INCIDENTS for name in ("original", *PATCHES)]
+    + [(65, "fake_registration"), (66, "capture_guard"), (66, "capture_repeated")]
     + [(66, name) for name in (*OWNER_PATCHES, *CALLER_REGRESSIONS, "context_guard", "one_slot", "id_only")],
 )
 def test_performance_incident_sealed_counters(tmp_path, number, control):
@@ -60,6 +61,35 @@ def test_performance_incident_sealed_counters(tmp_path, number, control):
     if original:
         patch = tmp_path / "empty.diff"
         patch.write_bytes(b"")
+    if control == "fake_registration":
+        # Another production pass wraps trace registration in vLLM's fake-mode decorator.
+        content = (task / "oracle/gold_patch.diff").read_bytes()
+        cls = b"+class MulsAddSharedFirstPattern"
+        init = b"     def __init__(self, vllm_config: VllmConfig):"
+        assert content.count(cls) == content.count(init) == 1
+        content = content.replace(b"+73,34", b"+73,36").replace(b"+115,15", b"+117,15")
+        content = content.replace(cls, b"+from vllm.compilation.passes.inductor_pass import enable_fake_mode\n" + cls)
+        patch = tmp_path / "registered.diff"
+        patch.write_bytes(content.replace(init, b"+    @enable_fake_mode\n" + init))
+    if control in {"capture_guard", "capture_repeated"}:
+        # The same cache entry must be reused within a capture, never across captures.
+        content = (task / "oracle/gold_patch.diff").read_bytes()
+        key = b"+                _ALLGATHER_SOURCE_MASK_SLOTS,"
+        marker = b"+# ForwardContext.additional_kwargs"
+        assert content.count(marker) == content.count(key) == 1
+        content = content.replace(b"+41,10", b"+41,12").replace(b"+129,36", b"+131,36").replace(
+            marker, b"+from vllm.config import get_current_vllm_config\n"
+            b"+from vllm_ascend.ascend_forward_context import _EXTRA_CTX\n" + marker,
+        ).replace(
+            key, b'+                f"{_ALLGATHER_SOURCE_MASK_SLOTS}:{get_current_vllm_config().use_v2_model_runner}'
+            b':{_EXTRA_CTX.capturing}:{torch.npu.is_current_stream_capturing()}",',
+        )
+        if control == "capture_repeated":
+            branch = b"+            if token_mask is None:"
+            assert content.count(branch) == 1
+            content = content.replace(branch, b"+            if token_mask is None or _EXTRA_CTX.capturing:")
+        patch = tmp_path / "capture.diff"
+        patch.write_bytes(content)
     if control == "context_guard":
         # A real vLLM API guards forward-context access during warmup.
         content = (task / "oracle/equivalent.diff").read_bytes()
@@ -94,7 +124,10 @@ def test_performance_incident_sealed_counters(tmp_path, number, control):
         oracle_sha256=freeze_oracle(task, spec.oracle).sha256, patch=patch,
         patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest(), output=tmp_path / "replay",
     )
-    passed = control in {"gold_patch", "equivalent", "shared_owner", "context_guard", "routed", "retained"}
+    passed = control in {
+        "gold_patch", "equivalent", "shared_owner", "context_guard", "routed", "retained",
+        "fake_registration", "capture_guard",
+    }
     assert proof["source_commit"] == pin.base_commit and proof["cleanup_warning"] is None
     assert proof["terminal_status"] == (TerminalStatus.PASS if passed else TerminalStatus.FAIL)
     result = proof["result"]
@@ -120,6 +153,10 @@ def test_performance_incident_sealed_counters(tmp_path, number, control):
         assert counters["dp2_tp2"] == window["collective_calls_by_rank"]
         if passed:
             assert counters["layers_checked"] >= 618 and not counters["excess_or_missing"]
+        if control == "capture_repeated":
+            assert counters["failed_phase"] == "capture"
+            assert counters["first_budget_error"]["actual"] == [5, 0]
+            assert counters["first_budget_error"]["expected"] == [1, 0]
         if control == "stale":
             assert counters["failed_phase"] == "draft_next"
         if control in CALLER_REGRESSIONS:

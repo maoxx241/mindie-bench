@@ -1,5 +1,6 @@
 """Trace the candidate pass with real Inductor and count dispatcher calls on CPU."""
 
+import functools
 import importlib
 import json
 import logging
@@ -12,7 +13,7 @@ from types import ModuleType, SimpleNamespace
 
 import torch
 import torch._inductor.pattern_matcher as pm
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import FakeTensorMode, unset_fake_temporarily
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten
 
@@ -42,9 +43,20 @@ def provide(name, **symbols):
     sys.modules[name] = module
 
 
+def enable_fake_mode(fn):
+    """Mirror the upstream Inductor decorator, including nested registration."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with torch._guards.tracing(None), unset_fake_temporarily(), FakeTensorMode():
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
 def imports():
     for name in ("vllm_ascend", "vllm_ascend.compilation", PACKAGE, PACKAGE + ".utils"):
         provide(name, __path__=[str(ROOT.joinpath(*name.split(".")))])
+    provide("vllm.compilation.passes.inductor_pass", enable_fake_mode=enable_fake_mode)
     provide("vllm.config", VllmConfig=SimpleNamespace)
     provide("vllm.config.compilation", Range=range)
     provide("vllm.logger", logger=logging.getLogger("replay"))

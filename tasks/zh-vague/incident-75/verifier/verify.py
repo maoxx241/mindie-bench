@@ -123,7 +123,6 @@ def load_runtime():
     state = SimpleNamespace()
     backend = SimpleNamespace(get_hccl_comm_name=lambda _: "local")
     group = SimpleNamespace(rank_in_group=0, world_size=1, device_group=SimpleNamespace(_get_backend=lambda _: backend))
-    device = SimpleNamespace(npu_moe_init_routing=all_gather, npu_moe_token_unpermute=unpermute)
     module("regex", search=re.search, escape=re.escape)
     module("vllm.envs")
     module("vllm.model_executor.layers.linear", RowParallelLinear=object)
@@ -141,7 +140,16 @@ def load_runtime():
     module("vllm_ascend.ascend_config", get_ascend_config=lambda: state.ascend)
     module("vllm_ascend.ascend_forward_context", get_mc2_tokens_capacity=lambda: 128,
            _EXTRA_CTX=None, use_cann_megamoe=None)
-    module("vllm_ascend.device.device_op", DeviceOperator=device)
+    # Load the submitted A5 adaptor so its scale policy and layout transformations
+    # participate in replay. Only the underlying transports and kernels run on CPU.
+    module("vllm.triton_utils", HAS_TRITON=False)
+    module("vllm_ascend.device.utils")
+    module("vllm_ascend.device.paged_mla_cache_read", try_load_strided_mla_cache=None)
+    module("vllm_ascend.ops.triton", __path__=[])
+    module("vllm_ascend.ops.triton.fla", __path__=[])
+    module("vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt", chunk_scaled_dot_kkt_fwd_kernel=None)
+    module("vllm_ascend.ops.triton.fla.solve_tril", solve_tril_16x16_kernel=None)
+    module("vllm_ascend.ops.triton.fused_gdn_gating", fused_gdn_gating_patch=None)
     module("vllm_ascend.distributed.parallel_state", get_mc2_group=lambda: group)
     module("vllm_ascend.lora.fused_moe", has_lora=lambda _: False, all2all_lora_indices=None,
            postprocess_lora_indices=None, preprocess_lora_indices=None)
@@ -152,6 +160,10 @@ def load_runtime():
     module("torch_npu", npu_dynamic_mx_quant=quantize, float8_e8m0fnu=E8M0, float4_e2m1fn_x2=object(),
            npu_grouped_matmul=lambda *a, **kw: state.grouped(*a, **kw),
            hifloat8=object(), npu_moe_distribute_dispatch_v2=dispatch, npu_moe_distribute_combine_v2=combine)
+    from vllm_ascend.device.device_op import DeviceOperator
+
+    DeviceOperator.npu_moe_init_routing = staticmethod(all_gather)
+    DeviceOperator.npu_moe_token_unpermute = staticmethod(unpermute)
     from vllm_ascend.ops.fused_moe import token_dispatcher
     from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 
