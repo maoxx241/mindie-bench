@@ -30,28 +30,22 @@ import time
 from mindie_bench import __version__
 from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS, unified_preview, unified_result
 from mindie_bench.io import digest
+from mindie_bench.remote_tools import EXECUTION, REMOTE_SURFACES
 from mindie_bench.runner.host_platform import PipeReader, subprocess_window_kwargs
 from mindie_bench.runner.sandbox import native_command
 from mindie_bench.runner.termination import spawn_owned_popen, terminate_process_group
 
 _STEP_TIMEOUT_SECONDS = float(os.environ.get("MINDIE_BENCH_MCP_PROBE_TIMEOUT_SECONDS", "15.0"))
-DEFAULT_CAPABILITIES = {
-    "remote-dev": {
-        "remote_bash",
-        "remote_Bash",
-        "remote_exec_command",
-        "remote_run_command",
-        "bash",
-    },
-}
 
 
 def supports_default_capability(component: str, available) -> bool:
     names = set(available)
     if component == "knowledge":
-        return UNIFIED_TOOLS <= names
-    aliases = DEFAULT_CAPABILITIES.get(component, names)
-    return bool(aliases & names)
+        return names == UNIFIED_TOOLS
+    return (
+        component == "remote-dev" and bool(EXECUTION & names)
+        and any(names <= allowed for allowed in REMOTE_SURFACES.values())
+    )
 
 
 def _probe_unified(tools, conditions, send, response):
@@ -59,6 +53,9 @@ def _probe_unified(tools, conditions, send, response):
     missing = UNIFIED_TOOLS - tools.keys()
     if missing:
         raise ValueError(f"unified knowledge server lacks required tools: {sorted(missing)}")
+
+    if tools.keys() != UNIFIED_TOOLS:
+        raise ValueError("unified knowledge server exposes unexpected tools")
 
     def call(identity, tool, arguments):
         schema = tools[tool].get("inputSchema")
@@ -278,18 +275,19 @@ def probe_servers(profile, group_config, read_paths, trial_dir, gateway):
                 tools = {tool["name"]: tool for tool in catalog["tools"]}
                 if len(tools) != len(catalog["tools"]):
                     raise ValueError(f"MCP server {name} returned duplicate tool names")
-                if profile.fingerprint["group"] == "G1":
-                    leaked = sorted(tool for tool in tools if tool.startswith("kb_"))
-                    if leaked:
-                        raise ValueError(f"G1 MCP server {name} exposes knowledge tools: {leaked}")
+                group = profile.fingerprint["group"]
                 required = set(spec.required_tools)
                 unified = spec.component == "knowledge"
-                if (
-                    not required
-                    and not unified
-                    and not supports_default_capability(spec.component, tools)
-                ):
+                if not unified or group == "G1":
+                    leaked = sorted(tool for tool in tools if tool.startswith("kb_"))
+                    if leaked:
+                        raise ValueError(f"{group} MCP server {name} exposes knowledge tools: {leaked}")
+                if not unified and not supports_default_capability(spec.component, tools):
                     raise ValueError(f"MCP server {name} lacks its declared {spec.component} capability")
+                if not unified and profile.fingerprint.get("sdk_bound"):
+                    host = profile.fingerprint["harness"]
+                    if tools.keys() != REMOTE_SURFACES.get(host):
+                        raise ValueError(f"MCP server {name} does not match {host}'s remote surface")
                 if not required <= tools.keys():
                     raise ValueError(
                         f"MCP server {name} lacks required tools: {sorted(required - tools.keys())}"

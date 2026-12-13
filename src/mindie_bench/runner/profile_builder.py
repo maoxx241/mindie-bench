@@ -174,6 +174,13 @@ def build_profile(
         for mindie_dir in (home / ".mindie", root / "config" / "mindie"):
             mindie_dir.mkdir(parents=True, exist_ok=True)
             write_json(mindie_dir / "endpoints.json", endpoints_payload)
+    if len(components) != len(servers):
+        raise ValueError("each unified MCP surface must be mounted exactly once")
+    if (
+        config.backend == "native" and group != Group.G0
+        and task.task.evidence != "synthetic" and not config.agent_root
+    ):
+        raise ValueError("native evaluation requires a pinned unified agent_root")
     if group != Group.G0 and "remote-dev" not in components:
         raise ValueError(f"{group} requires an explicit remote-dev MCP component")
     if group == Group.G1 and ("knowledge" in components or (group_config and group_config.skills_path)):
@@ -305,7 +312,7 @@ def build_profile(
             "args": [expand(arg) for arg in server.args],
             "env": {key: expand(value) for key, value in server.env.items()},
         }
-        if sdk_root and server.component in {"remote-dev", "knowledge"}:
+        if sdk_root:
             surface = "kb" if server.component == "knowledge" else "remote"
             host = config.harness.name
             if server.args or server.env:
@@ -368,6 +375,7 @@ def build_profile(
         runtime_paths.append(Path(config.harness.executable).resolve(strict=True).parent)
     fingerprint = {
         "group": group.value,
+        "sdk_bound": sdk_root is not None,
         "harness": config.harness.name,
         "knowledge_mode": knowledge_mode,
         "knowledge_conditions": {

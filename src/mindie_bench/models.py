@@ -290,7 +290,7 @@ class MCPServer(StrictModel):
     command: str
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
-    component: Literal["remote-dev", "knowledge", "npu-top", "coordinator", "native-tools"]
+    component: Literal["remote-dev", "knowledge"]
     required_tools: list[str] = Field(default_factory=list)
 
 

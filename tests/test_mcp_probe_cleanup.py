@@ -78,8 +78,9 @@ def test_original_catalog_failure_survives_a_separate_backend_shutdown_failure(c
         )
 
 
+@pytest.mark.parametrize("arm", ["G1", "G2", "G3"])
 @pytest.mark.parametrize("hidden", ["kb_query", "kb_explain", "kb_publish", ""])
-def test_g1_uses_observed_catalog_not_only_declared_component(case, hidden):
+def test_remote_surface_cannot_expose_a_second_knowledge_channel(case, hidden, arm):
     import sys
 
     from test_knowledge_broker import SERVER
@@ -108,6 +109,7 @@ def test_g1_uses_observed_catalog_not_only_declared_component(case, hidden):
     trial = case["root"] / "g1"
     trial.mkdir()
     profile = build_profile(trial, case["spec"], Group.G1, config)
+    profile.fingerprint["group"] = arm  # exercise just the remote server in each arm
     paths = runtime_paths(config, profile)
     with Gateway(
         config.harness,
@@ -120,7 +122,7 @@ def test_g1_uses_observed_catalog_not_only_declared_component(case, hidden):
         profile.env["MINDIE_BENCH_GATEWAY"] = gateway.url
         bind_mcp_transport(profile)
         if hidden:
-            with pytest.raises(ValueError, match="G1 MCP server .* exposes knowledge tools"):
+            with pytest.raises(ValueError, match=f"{arm} MCP server .* exposes knowledge tools"):
                 probe_servers(profile, group, paths, trial, gateway)
         else:
             assert probe_servers(profile, group, paths, trial, gateway)["unified"]["tool_names"] == [

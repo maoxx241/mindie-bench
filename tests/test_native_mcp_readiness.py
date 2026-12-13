@@ -15,9 +15,7 @@ from test_knowledge_broker import SERVER as KB_SERVER
 from mindie_bench.models import Group, MCPServer, TerminalStatus
 from mindie_bench.runner.orchestrator import run_trial
 
-SERVER = KB_SERVER.replace(
-    repr(CATALOG), repr([*CATALOG, {"name": "remote_bash", "inputSchema": {"type": "object", "properties": {}}}])
-).replace('if method=="initialize":', 'if method=="initialize":\n        import time; time.sleep(1.5)')
+SERVER = KB_SERVER.replace('if method=="initialize":', 'if method=="initialize":\n        import time; time.sleep(1.5)')
 
 
 def test_declared_mcp_tools_are_visible_in_the_first_native_model_turn(case, corpus, monkeypatch):
@@ -28,11 +26,15 @@ def test_declared_mcp_tools_are_visible_in_the_first_native_model_turn(case, cor
     config, _, _ = setup_profile(case, corpus)
     backend = Path(config.runtime_read_paths[0])
     backend.write_text(SERVER)
+    remote = backend.with_name("remote.py")
+    remote.write_text(SERVER.replace(repr(CATALOG), repr([{"name": "remote_exec_command",
+                                                           "inputSchema": {"type": "object"}}])))
+    config.runtime_read_paths.append(str(remote))
     config.groups[Group.G2].mcp_servers["remote"] = MCPServer(
         command=sys.executable,
-        args=["-I", str(backend)],
+        args=["-I", str(remote)],
         component="remote-dev",
-        required_tools=["remote_bash"],
+        required_tools=["remote_exec_command"],
     )
     config.groups[Group.G2].mcp_servers["knowledge"].args = ["-I", str(backend)]
     config.harness.provider_url = "http://127.0.0.1:1/v1"

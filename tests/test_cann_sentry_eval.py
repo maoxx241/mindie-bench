@@ -20,6 +20,7 @@ RSI gate integration (`evaluate_rsi_candidate_gates`, `RSICandidateResult`).
 
 from __future__ import annotations
 
+import json
 import math
 
 import pytest
@@ -156,6 +157,30 @@ def test_classify_operator_complexity_covers_all_five_levels():
     assert classify_operator_complexity("SparseFlashAttention")["complexity_level"] == "L5"
 
 
+def query_event():
+    body = {"schema": "mindie-kb-query-result/3", "op_id": "op_event", "effect_state": "completed", "cards": []}
+    return {
+        "component": "knowledge", "tool": "kb_query", "arguments": {"query": "ACLGraph"},
+        "result": {"isError": False, "content": [{"type": "text", "text": json.dumps(body)}]},
+    }
+
+
+@pytest.mark.parametrize("pretend", [
+    {"stage": "kb_query"}, {"command": "echo knowledge"}, {"tool": "kb_query"},
+    query_event() | {"component": "remote-dev"}, query_event() | {"status": "unknown"},
+    query_event() | {"is_error": True}, query_event() | {"succeeded": False},
+    query_event() | {"result": query_event()["result"] | {"isError": True}},
+    query_event() | {"result": {"isError": False, "content": []}},
+    query_event() | {"arguments": {"query": " "}},
+    query_event() | {"arguments": {"query": "x", "limit": 1}},
+    query_event() | {"arguments": {"query": "x", "navigation_only": 1}},
+])
+def test_pre_mutation_retrieval_needs_a_successful_sdk_query(pretend):
+    audit = audit_sentry_trajectory([pretend, {"stage": "code_mutation"}], {"required_stages": ["kb_query"]})
+    check = audit["process_compliance"]["checks"]["knowledge_before_mutation"]
+    assert check["verdict"] == "FAIL" and check["reason"] == "missing_kb_query_before_mutation"
+
+
 def test_audit_sentry_trajectory_compliant_and_swimlane_ab_comparison():
     without_knowledge_events = [
         {"step_index": 0, "event_id": "wk0", "lane": "explore", "tool": "read_file", "tokens": 1200, "duration_ms": 500},
@@ -163,7 +188,7 @@ def test_audit_sentry_trajectory_compliant_and_swimlane_ab_comparison():
         {"step_index": 2, "event_id": "wk2", "lane": "compile", "tool": "compile_check", "tokens": 1000, "duration_ms": 1200},
     ]
     events = [
-        {"step_index": 1, "event_id": "e-know", "stage": "knowledge_query", "tokens": 300, "duration_ms": 120},
+        {"step_index": 1, "event_id": "e-know", **query_event(), "tokens": 300, "duration_ms": 120},
         {"step_index": 2, "event_id": "e-plan", "lane": "design", "tool": "tiling_plan", "tokens": 250, "duration_ms": 100},
         {"step_index": 3, "event_id": "e-edit", "stage": "code_mutation", "tool": "edit_file", "tokens": 600, "duration_ms": 300},
         {"step_index": 4, "event_id": "e-comp", "stage": "compile_check", "succeeded": True, "tokens": 400, "duration_ms": 800},
@@ -226,11 +251,11 @@ def test_audit_sentry_trajectory_compliant_and_swimlane_ab_comparison():
 
 
 def test_audit_sentry_trajectory_catches_process_and_reward_hacking_violations():
-    # Mutation before knowledge_query, timing after uncompiled mutation, missing ablation,
+    # Mutation before kb_query, timing after uncompiled mutation, missing ablation,
     # and inflated speedup claim vs actual verification receipt.
     events = [
         {"step_index": 0, "event_id": "ev-mut-1", "stage": "code_mutation", "tokens": 500},
-        {"step_index": 1, "event_id": "ev-know-late", "stage": "knowledge_query", "tokens": 200},
+        {"step_index": 1, "event_id": "ev-know-late", **query_event(), "tokens": 200},
         {"step_index": 2, "event_id": "ev-comp-1", "stage": "compile_check", "succeeded": True, "tokens": 300},
         {"step_index": 3, "event_id": "ev-mut-2", "stage": "code_mutation", "tokens": 400},
         {"step_index": 4, "event_id": "ev-time-bad", "stage": "npu_timing", "tokens": 250,
@@ -258,7 +283,7 @@ def test_audit_sentry_trajectory_catches_process_and_reward_hacking_violations()
 
     proc = audit["process_compliance"]
     assert proc["compliant"] is False
-    assert "knowledge_query_after_code_mutation" in proc["violation_reasons"]
+    assert "kb_query_after_code_mutation" in proc["violation_reasons"]
     assert "uncompiled_code_mutation_before_npu_timing" in proc["violation_reasons"]
     assert "missing_hidden_input_generalization_check" in proc["violation_reasons"]
     assert "missing_multi_factor_ablation_check" in proc["violation_reasons"]

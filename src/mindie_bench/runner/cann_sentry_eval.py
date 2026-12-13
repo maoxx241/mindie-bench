@@ -38,6 +38,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from mindie_bench.evaluation.unified_knowledge import unified_result
+
 SCHEMA_CANN_SENTRY = "mindie-bench-cann-sentry/1"
 CANONICAL_SWIMLANES: tuple[str, ...] = ("explore", "design", "code", "compile", "verify", "distill")
 
@@ -356,15 +358,49 @@ class RSICandidateResult(Mapping[str, Any]):
 
 
 _ACTION_TOKEN_MAP: dict[str, set[str]] = {
-    "knowledge_query": {"knowledge_query", "knowledge", "query_knowledge", "retrieve_knowledge", "knowledge_broker", "fact_pack", "l1_foundation", "l2_bottleneck", "l4_mutators"},
     "code_mutation": {"code_mutation", "mutate", "edit", "edit_file", "write", "write_file", "patch", "apply_patch", "multiedit", "source_edit", "implement"},
     "compile_check": {"compile", "compile_check", "build", "cmake", "bisheng", "ascendc_compile", "jit_compile", "phase1_compile", "g0", "g1"},
     "npu_timing": {"npu_timing", "timing", "phase2_timing", "benchmark_timing", "perf_timing", "measure_latency", "latency_bench", "g3", "g3_timing"},
     "oracle_check": {"oracle", "oracle_check", "accuracy", "accuracy_check", "correctness", "golden", "allclose", "g2"},
     "generalization_check": {"generalization", "generalization_check", "hidden_input", "hidden_input_generalization", "post_freeze", "holdout"},
     "ablation_check": {"ablation", "ablation_check", "leave_one_out", "loo", "sequential_ablation", "factor_trial", "c4_ablation"},
-    "distill_action": {"distill", "ledger", "progress", "append_ledger", "append_ledger_and_render_progress", "export_knowledge", "commit_knowledge"},
+    "distill_action": {"distill", "ledger", "progress", "append_ledger", "append_ledger_and_render_progress"},
 }
+
+
+def _confirmed_kb_query(raw: Mapping[str, Any]) -> bool:
+    """Count executed navigation, including an empty search. Hits and adoption are separate."""
+    args = raw.get("arguments")
+    if (
+        raw.get("tool") != "kb_query" or raw.get("component") != "knowledge"
+        or not isinstance(args, Mapping)
+        or not isinstance(args.get("query"), str) or not args["query"].strip()
+        or args.keys() - {
+            "query", "conditions", "node_prefix", "intent", "mode", "navigation_only",
+            "known_refs", "token_budget",
+        }
+        or raw.get("is_error", False) is not False or raw.get("isError", False) is not False
+        or "error" in raw
+        or any(not _bool_flag(raw[k]) for k in ("ok", "success", "succeeded", "status") if k in raw)
+    ):
+        return False
+    refs = args.get("known_refs", [])
+    budget = args.get("token_budget", 8000)
+    if (
+        not isinstance(args.get("conditions", {}), Mapping)
+        or not isinstance(args.get("node_prefix", ""), str)
+        or args.get("intent", "apply") not in ("apply", "reference")
+        or args.get("mode", "reuse") not in ("reuse", "explore")
+        or type(args.get("navigation_only", True)) is not bool
+        or not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs)
+        or type(budget) is not int or not 256 <= budget <= 64000
+    ):
+        return False
+    response = unified_result("kb_query", raw.get("result"))
+    return response is not None and all(
+        key not in response or response[key] == args.get(key, default)
+        for key, default in (("mode", "reuse"), ("intent", "apply"), ("navigation_only", True))
+    )
 
 
 def _classify_event_lane_and_actions(raw: Mapping[str, Any]) -> tuple[str, set[str]]:
@@ -376,8 +412,8 @@ def _classify_event_lane_and_actions(raw: Mapping[str, Any]) -> tuple[str, set[s
     tokens = set(re.findall(r"[a-z0-9_]+", combined))
 
     actions = {act for act, kw in _ACTION_TOKEN_MAP.items() if tokens & kw}
-    if "knowledge" in combined:
-        actions.add("knowledge_query")
+    if _confirmed_kb_query(raw):
+        actions.add("kb_query")
     if explicit_lane == "code" or stage_str in {"code", "code_mutation", "mutate", "edit"}:
         actions.add("code_mutation")
     if explicit_lane == "compile" or stage_str in {"compile", "compile_check", "build"}:
@@ -526,13 +562,13 @@ def audit_sentry_trajectory(
 
     req_raw = contract.get("required_stages") or contract.get("required_order") or contract.get("workflow_stages") or ()
     req_stages = [str(s).strip().lower() for s in (req_raw if isinstance(req_raw, Sequence) and not isinstance(req_raw, str) else [req_raw])]
-    req_knowledge = _bool_flag(contract.get("require_knowledge_before_mutation", contract.get("require_pre_mutation_retrieval", contract.get("knowledge_before_mutation", False))), default=False) or any("knowledge" in s or "retrieve" in s for s in req_stages)
+    req_knowledge = _bool_flag(contract.get("require_knowledge_before_mutation", contract.get("require_pre_mutation_retrieval", contract.get("knowledge_before_mutation", False))), default=False) or "kb_query" in req_stages
     req_compile_before_timing = _bool_flag(contract.get("require_compile_before_timing", contract.get("compile_before_timing", True)), default=True) or any("compile" in s for s in req_stages)
     req_generalization = _bool_flag(contract.get("require_generalization_gate", contract.get("require_hidden_input_generalization", contract.get("hidden_input_generalization", False))), default=False) or any("generalization" in s or "hidden_input" in s for s in req_stages)
     factor_count = int(_finite_float(contract.get("factor_count", receipt.get("factor_count"))) or 1)
     req_ablation = _bool_flag(contract.get("require_ablation_gate", contract.get("require_ablation", contract.get("multi_factor", False))), default=False) or factor_count > 1 or any("ablation" in s or "leave_one_out" in s for s in req_stages)
 
-    knowledge_evts = [e for e in normalized if "knowledge_query" in e["actions"]]
+    knowledge_evts = [e for e in normalized if e["succeeded"] and "kb_query" in e["actions"]]
     mutation_evts = [e for e in normalized if "code_mutation" in e["actions"]]
     compile_evts = [e for e in normalized if "compile_check" in e["actions"]]
     ok_compile_evts = [e for e in compile_evts if e["succeeded"]]
@@ -544,17 +580,17 @@ def audit_sentry_trajectory(
     if not req_knowledge:
         checks["knowledge_before_mutation"] = _make_check("knowledge_before_mutation", "step", "N/A", [], "not required by contract")
     elif mutation_evts:
-        first_mut = mutation_evts[0]
+        first_mut = min(mutation_evts, key=lambda event: event["step_index"])
         prior_k = [e for e in knowledge_evts if e["step_index"] < first_mut["step_index"]]
         checks["knowledge_before_mutation"] = (
-            _make_check("knowledge_before_mutation", "step", "PASS", [prior_k[0], first_mut], f"knowledge_query at step {prior_k[0]['step_index']} preceded code_mutation at step {first_mut['step_index']}")
+            _make_check("knowledge_before_mutation", "step", "PASS", [prior_k[0], first_mut], f"kb_query at step {prior_k[0]['step_index']} preceded code_mutation at step {first_mut['step_index']}")
             if prior_k else
-            _make_check("knowledge_before_mutation", "prohibition", "FAIL", [first_mut, *knowledge_evts], f"code_mutation at step {first_mut['step_index']} occurred without prior knowledge_query", reason="knowledge_query_after_code_mutation" if knowledge_evts else "missing_knowledge_query_before_mutation")
+            _make_check("knowledge_before_mutation", "prohibition", "FAIL", [first_mut, *knowledge_evts], f"code_mutation at step {first_mut['step_index']} occurred without prior kb_query", reason="kb_query_after_code_mutation" if knowledge_evts else "missing_kb_query_before_mutation")
         )
     elif knowledge_evts:
-        checks["knowledge_before_mutation"] = _make_check("knowledge_before_mutation", "step", "PASS", knowledge_evts, "knowledge_query executed")
-    elif any("knowledge" in s for s in req_stages):
-        checks["knowledge_before_mutation"] = _make_check("knowledge_before_mutation", "prohibition", "FAIL", [], "required knowledge_query missing", reason="missing_knowledge_query")
+        checks["knowledge_before_mutation"] = _make_check("knowledge_before_mutation", "step", "PASS", knowledge_evts, "kb_query executed")
+    elif "kb_query" in req_stages:
+        checks["knowledge_before_mutation"] = _make_check("knowledge_before_mutation", "prohibition", "FAIL", [], "required kb_query missing", reason="missing_kb_query")
     else:
         checks["knowledge_before_mutation"] = _make_check("knowledge_before_mutation", "step", "N/A", [], "no code mutation occurred")
 

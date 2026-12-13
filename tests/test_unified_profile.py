@@ -73,3 +73,42 @@ def test_example_selects_isolated_groups_and_no_external_capture_command():
     }
     with pytest.raises(ValueError):
         GroupConfig.model_validate({"capture_command": ["external-adapter"]})
+
+
+def test_only_supported_surfaces_can_be_registered_in_native_trials(case):
+    from mindie_bench.runner.mcp_probe import supports_default_capability
+
+    for invalid in ("coordinator", "npu-top", "native-tools"):
+        with pytest.raises(ValueError):
+            MCPServer(component=invalid, command=sys.executable)
+        assert not supports_default_capability(invalid, {"remote_exec_command"})
+    for tools in ({"bash"}, {"remote_exec_command", "kb_query"}, {"remote_bash", "remote_manage_task"}):
+        assert not supports_default_capability("remote-dev", tools)
+
+    config = case["config"]
+    config.backend = "native"
+    config.harness.provider_url = "http://127.0.0.1:1/v1"
+    config.harness.api_key_env = "MINDIE_BENCH_TEST_UNUSED"
+    config.harness.name = "codex"
+    case["spec"].task.evidence = "verified"
+    config.groups[Group.G1] = GroupConfig(
+        mcp_servers={"remote": MCPServer(command=sys.executable, component="remote-dev")},
+    )
+    trial = case["root"] / "unbound"
+    trial.mkdir()
+    with pytest.raises(ValueError, match="pinned unified agent_root"):
+        build_profile(trial, case["spec"], Group.G1, config)
+
+
+def test_remote_surfaces_match_all_sdk_adapter_families(monkeypatch):
+    from mindie_bench.remote_tools import REMOTE_SURFACES
+
+    root = os.environ.get("MINDIE_BENCH_TEST_AGENT_ROOT")
+    if not root:
+        pytest.skip("Set MINDIE_BENCH_TEST_AGENT_ROOT to a local MindIE-Agent checkout")
+    monkeypatch.syspath_prepend(root)
+    from mindie_agent.mcp.adapters import get_adapter
+
+    for host, names in REMOTE_SURFACES.items():
+        adapter = get_adapter({"dsh": "canonical", "claude-code": "claude_wb"}.get(host, host))
+        assert names == {row["name"] for row in adapter.list_tools(surface="remote")}
