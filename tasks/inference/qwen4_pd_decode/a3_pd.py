@@ -37,6 +37,14 @@ TOPICS = (
 )
 PREFIX = ("Give a concrete example, describe the assumptions behind it, discuss a downside, "
           "and show how an independent reviewer could check the result. ")
+# These prompts explicitly request a direct briefing. A leaked role header
+# can consume the whole token budget while satisfying the length/diversity checks.
+ROLE_PREFIX = re.compile(
+    r"^(?:<\|(?:im_start|im_end|system|assistant)\|>|"
+    r"(?:\[\s*)?(?:system\s*:|assistant\s*:|"
+    r"(?:you are|i am|as)\s+an?\s+(?:\w+\s+){0,3}(?:assistant|language model)\b))",
+    re.IGNORECASE,
+)
 
 
 def require(ok: bool, message: str) -> None:
@@ -126,6 +134,7 @@ def verify_payload(row: dict) -> None:
                 len(choice["token_ids"]) == item["body"]["max_tokens"],
                 f"short or extraneous output at index {item['index']}: "
                 f"{len(choice['token_ids'])}/{item['body']['max_tokens']} ({choice['finish_reason']})")
+        require(ROLE_PREFIX.match(output) is None, f"unexpected role prefix at index {item['index']}")
         require(len(output) >= 64 and len(set(output.lower().split())) >= 12, "degenerate output")
     else:
         require(choice["finish_reason"] == "stop" and output == item["answer"], "incorrect answer")

@@ -246,6 +246,26 @@ def test_one_incomplete_or_stopped_decode_invalidates_all_48_responses(reason, s
 
 
 @pytest.mark.tier0
+@pytest.mark.parametrize("prefix", [
+    "[You are an AI assistant. Here is how to answer the request.]",
+    "  You are a helpful assistant.",
+    "System: write a report",
+    "<|im_start|>assistant",
+])
+def test_full_length_cannot_hide_a_leaked_role_header(prefix):
+    pd = runpy.run_path(str(TASK / "a3_pd.py"))
+    _, items = pd["schedule"]("final", SEED)[0]
+    sample = row(items[0], 1, 100)
+    choice = sample["d"]["choices"][0]
+    original = choice["message"]["content"]
+    choice["message"]["content"] = prefix + "\n" + original
+    with pytest.raises(ValueError, match="unexpected role prefix at index 0"):
+        pd["verify_payload"](sample)
+    choice["message"]["content"] = "## City cycle networks\nA planning assistant can review " + original
+    pd["verify_payload"](sample)
+
+
+@pytest.mark.tier0
 def test_quality_gate_accepts_stop_only_for_the_correct_answer():
     pd = runpy.run_path(str(TASK / "a3_pd.py"))
     _, items = pd["schedule"]("warm", WARM)[1]
