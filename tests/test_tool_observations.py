@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from mindie_bench.models import ToolCall, ToolResultObservation, Trajectory
@@ -8,12 +10,13 @@ from mindie_bench.scorer.tool_observations import (
 )
 
 
-def call(identity="call", *, name="remote_job_stdin", classification="pending", **fields):
+def call(identity="call", *, name="remote_write_stdin", classification="pending", **fields):
+    fields.setdefault("target_id", "fixture")
     return ToolCall(
         id=identity,
         name=name,
         component="remote-dev",
-        arguments={"chars": ""},
+        arguments={"session_id": "job-1", "action": "status"},
         turn=1,
         is_error=False,
         result_observation=ToolResultObservation(
@@ -157,75 +160,43 @@ def test_invalid_tool_timing_stays_visible():
         ),
         ({"category": "command_protocol"}, "protocol_error", "protocol"),
         ({"category": "validation", "submission_state": "not_sent"}, "component_error", "component"),
-        ({"category": "new_category"}, "unclassified", None),
+        ({"category": "new_category"}, "component_error", "component"),
     ],
 )
 def test_only_explicit_error_details_establish_failure_domain(details, classification, domain):
-    item = call()
+    body = {"op_id": "op_t", "error_code": details["category"], "effect_state": "failed",
+            "submission_state": details.get("submission_state", "not_sent")}
     result = observe_codex_result(
-        {
-            "type": "mcp_tool_call",
-            "status": "failed",
-            "result": {
-                "structured_content": {
-                    "schema_version": "remote-dev.result.v1",
-                    "outcome": "failed",
-                    "status": "failed",
-                    "error_details": details,
-                }
-            },
-        },
-        item,
+        {"type": "mcp_tool_call", "status": "failed",
+         "result": {"isError": True, "content": [{"type": "text", "text": json.dumps(body)}]}},
+        call(),
     )
     assert result.classification == classification
     assert result.error_domain == domain
 
 
-def test_completed_business_exit_survives_a_separate_local_recording_error():
-    item = call()
-    result = observe_codex_result(
-        {
-            "type": "mcp_tool_call",
-            "status": "failed",
-            "result": {
-                "structured_content": {
-                    "schema_version": "remote-dev.result.v1",
-                    "state": "succeeded",
-                    "exit_code": 0,
-                    "outcome": "failed",
-                    "status": "local_recording_failed",
-                    "operation_completed": True,
-                    "local_recording": {"status": "failed", "error": "private detail"},
-                }
-            },
-        },
-        item,
+def test_unconfirmed_sdk_recording_never_promotes_a_command_exit():
+    result = sdk_status(receipt_unconfirmed=True, receipt_warning="private output")
+    assert result.classification == "unknown"
+    assert "private output" not in result.model_dump_json()
+
+
+def sdk_status(**fields):
+    body = {
+        "op_id": "op_t", "effect_state": "completed", "action": "status", "session_id": "job-1",
+        "state": "completed", "exit_code": 0, "target_key": "fixture", **fields,
+    }
+    return observe_codex_result(
+        {"type": "mcp_tool_call", "status": "completed",
+         "result": {"isError": False, "content": [{"type": "text", "text": json.dumps(body)}]}},
+        call(),
     )
-    assert result.classification == "component_error"
-    assert result.operation_completed is True
-    assert result.exit_code == 0
 
 
 def test_missing_or_boolean_exit_code_is_not_a_command_success():
     for code in [None, True, "0"]:
-        item = call()
-        result = observe_codex_result(
-            {
-                "type": "mcp_tool_call",
-                "status": "completed",
-                "result": {
-                    "structured_content": {
-                        "schema_version": "remote-dev.result.v1",
-                        "state": "succeeded",
-                        "exit_code": code,
-                        "outcome": "success",
-                        "job_id": "job-1",
-                    }
-                },
-            },
-            item,
-        )
-        assert result.classification == "unclassified"
+        result = sdk_status(exit_code=code)
+        assert result.classification == ("unclassified" if code is None else "protocol_error")
         assert result.exit_code is None
 
 
@@ -242,7 +213,7 @@ def test_recording_error_keeps_a_known_terminal_job_exit_in_deduplication():
         job_id="job-1",
         target_id="endpoint-1",
         exit_code=0,
-        remote_status="succeeded",
+        remote_status="completed",
         error_domain="component",
         operation_completed=True,
     )
@@ -255,7 +226,7 @@ def test_conflicting_exit_facts_do_not_become_a_deduplicated_job_success():
     item = call(
         classification="protocol_error",
         job_id="job-1",
-        remote_status="succeeded",
+        remote_status="completed",
         exit_code=0,
         error_domain="protocol",
     )
@@ -271,17 +242,17 @@ def test_terminal_state_without_exit_is_not_reported_as_still_pending():
             call("start", job_id="job-1"),
             call(
                 "tail",
-                name="remote_job_tail",
+                name="remote_job",
                 classification="success",
                 job_id="job-1",
-                remote_status="succeeded",
+                remote_status="completed",
             ),
         ]
     )
     assert result["job_terminal_counts"] == {"unclassified": 1}
 
 
-def test_dsh_native_remote_text_and_unknown_tool_errors_are_attributable():
+def test_dsh_remote_prose_cannot_establish_a_command_outcome():
     bash_call = ToolCall(
         id="call_01",
         name="remote_bash",
@@ -301,7 +272,7 @@ def test_dsh_native_remote_text_and_unknown_tool_errors_are_attributable():
     )
     unknown_tool_call = ToolCall(
         id="call_02",
-        name="remote_job_output",
+        name="remote_job",
         component="remote-dev",
         arguments={"job_id": "job-20261022T053855Z-ed70b8ba"},
         turn=1,
@@ -312,15 +283,15 @@ def test_dsh_native_remote_text_and_unknown_tool_errors_are_attributable():
             "type": "tool_result",
             "callId": "call_02",
             "status": "error",
-            "result": 'Error: unknown tool "mcp__remote-dev__remote_job_output"',
+            "result": 'Error: unknown tool "mcp__remote-dev__remote_job"',
         },
         unknown_tool_call,
     )
     summary = summarize_tool_observations([bash_call, unknown_tool_call])
-    assert bash_call.result_observation.classification == "business_success"
-    assert bash_call.result_observation.job_id == "job-20261022T053855Z-ed70b8ba"
+    assert bash_call.result_observation.classification == "unclassified"
+    assert bash_call.result_observation.job_id is None
     assert unknown_tool_call.result_observation.classification == "component_error"
     assert unknown_tool_call.result_observation.error_domain == "component"
-    assert summary["non_business_attribution_coverage"] == 1.0
-    assert summary["non_business_error_count"] == 1
+    assert summary["non_business_attribution_coverage"] == 0.5
+    assert summary["non_business_error_count"] is None
 

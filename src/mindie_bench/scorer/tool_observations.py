@@ -20,22 +20,22 @@ from mindie_bench.evaluation.strategy_adoption import (
 )
 from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS, unified_preview, unified_result
 from mindie_bench.models import ToolCall, ToolResultObservation
+from mindie_bench.remote_tools import (
+    EXECUTION,
+    JOB_FOR_EXECUTION,
+    JOB_IDS,
+    REMOTE_FILES,
+    job_action,
+    job_argument_identity,
+)
 
 SCHEMA = "mindie-bench-tool-observation/1"
-REMOTE_SCHEMA = "remote-dev.result.v1"
+# Normalization contract. The SDK's remote content/text body has no schema tag.
+REMOTE_SCHEMA = "mindie-bench-remote-mcp/1"
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
-_PENDING = {"created", "starting", "queued", "prepared", "running", "stopping", "cancelling"}
-_TERMINAL = {"succeeded", "failed", "timeout", "cancelled", "completed"}
-_UNKNOWN = {"unknown", "uncertain", "lost", "lost_outcome", "absent"}
-_EXECUTION = {
-    "remote_bash",
-    "remote_Bash",
-    "remote_exec_command",
-    "remote_run_command",
-    "remote_job_start",
-    "remote_exec",
-    "remote_command",
-}
+_PENDING = {"prepared", "running", "stopping"}
+_TERMINAL = {"failed", "killed", "completed"}
+_UNKNOWN = {"unknown", "stale"}
 _DOMAINS = {
     "connection_unavailable": "transport",
     "rpc_disconnected": "transport",
@@ -68,53 +68,18 @@ def _dict(value):
 
 def operation_kind(call: ToolCall) -> str:
     name = tool_name(call.name)
-    if name in _EXECUTION or name.lower() in {"bash", "exec_command", "shell"}:
+    if name in EXECUTION or name.lower() in {"bash", "exec_command", "shell"}:
         return "execution"
-    if name in {"remote_job_stdin", "remote_write_stdin"}:
-        return "control" if call.arguments.get("chars") or call.arguments.get("eof") else "observation"
-    if name == "remote_manage_task":
-        action = call.arguments.get("Action")
-        if action == "status":
+    if name in JOB_IDS:
+        action = job_action(name, call.arguments)
+        if action in ("status", "output", "list"):
             return "observation"
-        if action in {"kill", "send_input"}:
+        if action in ("stdin", "stop"):
             return "control"
         return "other"
-    if name in {"remote_job_status", "remote_job_tail", "remote_job_output", "remote_TaskOutput"}:
-        return "observation"
-    if name in {"remote_job_stop", "remote_job_cancel", "remote_job_kill", "remote_TaskStop"}:
-        return "control"
-    if call.component == "knowledge":
+    if call.component == "knowledge" and name in UNIFIED_TOOLS:
         return "knowledge"
-    if name in {
-        "Read",
-        "Edit",
-        "Grep",
-        "remote_read",
-        "remote_edit",
-        "remote_grep",
-        "remote_write",
-        "remote_multi_edit",
-        "remote_apply_patch",
-        "remote_Read",
-        "remote_Write",
-        "remote_Edit",
-        "remote_MultiEdit",
-        "remote_NotebookEdit",
-        "remote_Grep",
-        "remote_Glob",
-        "remote_glob",
-        "remote_list",
-        "remote_read_file",
-        "remote_write_file",
-        "remote_edit_file",
-        "remote_grep_search",
-        "remote_find_by_name",
-        "remote_list_dir",
-        "remote_view_image",
-        "remote_ViewImage",
-        "remote_read_image",
-        "remote_ReadMediaFile",
-    }:
+    if name in REMOTE_FILES or name in {"Read", "Edit", "Grep"}:
         return "file"
     return "other"
 
@@ -129,16 +94,177 @@ def _number(value):
     return value if type(value) in {int, float} and math.isfinite(value) and value >= 0 else None
 
 
-def _structured(payload):
-    """Accept explicit MCP envelopes or a versioned result, never prose heuristics."""
-    if not isinstance(payload, dict):
-        return None, False
-    for key in ("structured_content", "structuredContent"):
-        if payload.get(key) is not None:
-            return _dict(payload[key]) or None, not isinstance(payload[key], dict)
-    if payload.get("schema_version") == REMOTE_SCHEMA:
-        return payload, False
-    return None, False
+def _remote_body(envelope: dict) -> dict | None:
+    """Accept exactly the SDK text part, optionally following a read-only image."""
+    parts = envelope.get("content")
+    if not isinstance(parts, list) or not 1 <= len(parts) <= 2:
+        return None
+    if len(parts) == 2 and _dict(parts[0]).get("type") != "image":
+        return None
+    last = _dict(parts[-1])
+    text = last.get("text")
+    if last.get("type") != "text" or not isinstance(text, str) or len(text) > 1024**2:
+        return None
+    try:
+        body = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _protocol_error(observed, reason="invalid_remote_receipt"):
+    observed.classification = "protocol_error"
+    observed.error_domain = "protocol"
+    observed.classification_reason = reason
+    return observed
+
+
+def _file_receipt(name, body, image):
+    if name in {"remote_read", "remote_Read", "remote_read_file"}:
+        if not isinstance(body.get("path"), str):
+            return False
+        if image:
+            return body.get("kind") == "image"
+        return isinstance(body.get("content"), str) and type(body.get("truncated")) is bool
+    if name in {"remote_edit", "remote_Edit", "remote_edit_file",
+                "remote_write", "remote_Write", "remote_write_file"}:
+        key = "replacements" if "edit" in name.lower() else "bytes_written"
+        return (
+            isinstance(body.get("path"), str) and type(body.get(key)) is int and body[key] >= 0
+            and "sha256" in body and (body["sha256"] is None or isinstance(body["sha256"], str))
+        )
+    if name in {"remote_apply_patch", "remote_ApplyPatch"}:
+        return isinstance(body.get("files_changed"), list)
+    if name in {"remote_glob", "remote_Glob", "remote_find_by_name"}:
+        return isinstance(body.get("matches"), list) and type(body.get("total_matched")) is int
+    if name in {"remote_grep", "remote_Grep", "remote_grep_search"}:
+        key = {"content": "matches", "files": "files", "count": "counts"}.get(_label(body.get("output_mode")))
+        return key is not None and isinstance(body.get(key), list) and type(body.get("total_matches")) is int
+    return name in {"remote_ls", "remote_Ls", "remote_list_dir"} and isinstance(body.get("entries"), list) and type(body.get("count")) is int
+
+
+def _observe_remote(observed, call, envelope, rpc_error):
+    name = tool_name(call.name)
+    if type(rpc_error.get("code")) is int and rpc_error["code"] in {-32700, -32600, -32601, -32602, -32603}:
+        return _protocol_error(observed, "jsonrpc_protocol_error")
+    body = _remote_body(envelope)
+    structured = [envelope[k] for k in ("structured_content", "structuredContent") if envelope.get(k) is not None]
+    if any(not isinstance(item, dict) or item != body for item in structured):
+        return _protocol_error(observed, "invalid_structured_result")
+    if body is None:
+        return observed
+    if (
+        ("is_error" in envelope and "isError" in envelope and envelope["is_error"] is not envelope["isError"])
+        or (observed.mcp_is_error is None and any(k in envelope for k in ("isError", "is_error")))
+        or ("schema_version" in body or "error_details" in body or "remote_status" in body or "job" in body)
+    ):
+        return _protocol_error(observed)
+    observed.invocation_id = _label(body.get("op_id"), 256)
+    observed.remote_outcome = _label(body.get("outcome"))
+    observed.submission_state = _label(body.get("submission_state"))
+    effect = _label(body.get("effect_state"))
+    if observed.mcp_is_error is True or "error_code" in body:
+        observed.error_category = _label(body.get("error_code"))
+        observed.error_domain = _DOMAINS.get(observed.error_category)
+        if observed.submission_state == "uncertain" or effect == "unknown" or observed.remote_outcome == "unknown":
+            observed.classification = "unknown"
+            observed.classification_reason = "explicit_remote_uncertainty"
+        elif observed.error_domain:
+            observed.classification = observed.error_domain + "_error"
+            observed.classification_reason = "explicit_error_code"
+        elif observed.error_category and observed.mcp_is_error is True:
+            observed.classification = "component_error"
+            observed.error_domain = "component"
+            observed.classification_reason = "remote_tool_error"
+        return observed
+    if rpc_error or observed.native_status in ("failed", "error") or call.is_error is True:
+        return observed
+    if (
+        (observed.mcp_is_error is not False and observed.native_status != "completed")
+        or not observed.invocation_id or not observed.invocation_id.startswith("op_")
+        or effect not in ("completed", "unknown") or "error" in body
+        or "outcome" in body
+        or (len(envelope["content"]) == 2 and name not in {"remote_read", "remote_Read", "remote_read_file"})
+    ):
+        return _protocol_error(observed)
+    observed.result_schema = REMOTE_SCHEMA
+    action = job_action(name, call.arguments)
+    if name in JOB_IDS and (action is None or action != body.get("action")):
+        return _protocol_error(observed, "mismatched_remote_action")
+    if (
+        observed.submission_state in ("uncertain", "in_flight")
+        or body.get("receipt_unconfirmed", False) is not False or body.get("receipt_warning")
+        or body.get("degraded", False) is not False
+        or (effect == "unknown" and name not in EXECUTION)
+    ):
+        observed.classification = "unknown"
+        observed.classification_reason = "explicit_remote_uncertainty"
+        return observed
+    if name in REMOTE_FILES or action in ("list", "stdin"):
+        if action == "list":
+            valid = (
+                isinstance(body.get("jobs"), list) and type(body.get("count")) is int
+                and body["count"] >= 0 and type(body.get("truncated")) is bool
+            )
+        elif action == "stdin":
+            valid = type(body.get("written_chars")) is int and type(body.get("eof_deferred")) is bool and type(body.get("buffered_bytes")) is int
+        else:
+            valid = _file_receipt(name, body, len(envelope["content"]) == 2)
+        if not valid:
+            return _protocol_error(observed)
+        observed.classification = "success"
+        observed.classification_reason = "explicit_component_success"
+        return observed
+    key = JOB_IDS.get(JOB_FOR_EXECUTION.get(name, name))
+    if not key or {k for k in JOB_IDS.values() if k in body} != {key}:
+        return _protocol_error(observed, "invalid_job_identity")
+    observed.job_id = _label(body.get(key), 256)
+    observed.target_id = _label(body.get("target_key"), 256)
+    state = observed.remote_status = _label(body.get("state"))
+    code = body.get("exit_code")
+    if not observed.job_id or (name in JOB_IDS and job_argument_identity(name, call.arguments) != observed.job_id):
+        return _protocol_error(observed, "conflicting_job_argument_identity")
+    if state not in _PENDING | _TERMINAL | _UNKNOWN or (code is not None and type(code) is not int):
+        return _protocol_error(observed)
+    if name in EXECUTION or action == "output":
+        if (
+            not isinstance(body.get("stdout"), str) or not isinstance(body.get("stderr"), str)
+            or type(body.get("truncated")) is not bool
+            or (action == "output" and (type(body.get("cursor")) is not int or type(body.get("eof")) is not bool))
+        ):
+            return _protocol_error(observed)
+    observed.exit_code = code
+    if (
+        state in _UNKNOWN or (effect == "unknown" and state not in _PENDING)
+        or body.get("drained_clean") is False
+    ):
+        observed.classification = "unknown"
+        observed.classification_reason = "explicit_remote_uncertainty"
+        return observed
+    if name in EXECUTION:
+        expected = "running" if state in _PENDING else "killed" if state == "killed" else "completed"
+        if body.get("timed_out") is True:
+            expected = "timed_out"
+        if (
+            body.get("mode") not in ("background", "fast_done")
+            or (state in _PENDING and body["mode"] != "background")
+            or body.get("status") != expected
+        ):
+            return _protocol_error(observed)
+    if action == "stop":
+        observed.classification = "success"
+        observed.classification_reason = "explicit_control_acknowledgement"
+    elif state in _PENDING and code is None:
+        observed.classification = "pending"
+        observed.classification_reason = "explicit_remote_job_pending"
+    elif state in _TERMINAL and code is not None:
+        if (code == 0) != (state == "completed") or (code == 0 and body.get("timed_out") is True):
+            return _protocol_error(observed, "conflicting_exit_codes")
+        observed.classification = "business_failure" if code else "business_success"
+        observed.classification_reason = "explicit_remote_command_exit"
+    elif code is not None:
+        return _protocol_error(observed, "conflicting_exit_codes")
+    return observed
 
 
 def _observation(call, payload, *, source, native_status=None, error=None):
@@ -178,94 +304,18 @@ def _observation(call, payload, *, source, native_status=None, error=None):
             observed.error_domain = "protocol"
             observed.classification_reason = "invalid_kb_receipt"
         return observed
-    result, malformed = _structured(payload)
-    if malformed:
-        observed.classification = "protocol_error"
-        observed.error_domain = "protocol"
-        observed.classification_reason = "invalid_structured_result"
-        return observed
-    structured = result or {}
-    observed.result_schema = _label(structured.get("schema_version"))
-    details = _dict(structured.get("error_details"))
     rpc_error = _dict(error) or _dict(envelope.get("error"))
-    details = details or _dict(rpc_error.get("data"))
+    if call.component == "remote-dev":
+        if (error or envelope.get("error")) and not rpc_error:
+            return observed
+        return _observe_remote(observed, call, envelope, rpc_error)
+    if any(envelope.get(key) is not None and not isinstance(envelope[key], dict)
+           for key in ("structured_content", "structuredContent")):
+        return _protocol_error(observed, "invalid_structured_result")
+    details = _dict(rpc_error.get("data"))
     observed.error_category = _label(details.get("category"))
     observed.error_domain = _DOMAINS.get(observed.error_category)
     observed.submission_state = _label(details.get("submission_state"))
-    completed = structured.get("operation_completed", details.get("operation_completed"))
-    observed.operation_completed = completed if type(completed) is bool else None
-    if structured.get("schema_version") == REMOTE_SCHEMA:
-        job = _dict(structured.get("job"))
-        remote_rows = [
-            row
-            for row in (job.get("remote_status"), structured.get("remote_status"))
-            if isinstance(row, dict)
-        ]
-        observed.job_id = _label(structured.get("job_id") or job.get("job_id"), 256)
-        observed.invocation_id = _label(structured.get("invocation_id"), 256)
-        observed.target_id = _label(_dict(structured.get("target")).get("endpoint_id"), 256)
-        observed.remote_outcome = _label(structured.get("outcome"))
-        state = (
-            structured.get("state")
-            or next((row["state"] for row in remote_rows if row.get("state")), None)
-            or structured.get("status")
-        )
-        observed.remote_status = _label(state)
-        observed.component_duration_ms = _number(structured.get("duration_ms"))
-        codes = [
-            code
-            for code in (
-                structured.get("exit_code"),
-                *(_dict(row.get("result")).get("exit_code") for row in remote_rows),
-            )
-            if type(code) is int
-        ]
-        observed.exit_code = codes[0] if codes else None
-        # Certainty is independent of a previously observed command exit.
-        if (
-            observed.submission_state == "uncertain"
-            or any(
-                value in _UNKNOWN
-                for value in (
-                    observed.remote_outcome,
-                    state,
-                    structured.get("status"),
-                    *(row.get("state") for row in remote_rows),
-                )
-                if isinstance(value, str)
-            )
-            or structured.get("unknown")
-            or any(row.get("unknown") for row in remote_rows)
-        ):
-            observed.classification = "unknown"
-            observed.classification_reason = "explicit_remote_uncertainty"
-            return observed
-        if len(set(codes)) > 1:
-            observed.classification = "protocol_error"
-            observed.error_domain = "protocol"
-            observed.classification_reason = "conflicting_exit_codes"
-            return observed
-        if structured.get("local_recording") or structured.get("supervisor_error"):
-            observed.error_domain = "component"
-        if observed.error_domain:
-            observed.classification = observed.error_domain + "_error"
-            observed.classification_reason = "explicit_error_details"
-        elif details:
-            observed.classification_reason = "unrecognized_error_details"
-        elif observed.remote_status in _TERMINAL and observed.exit_code is not None:
-            observed.classification = "business_failure" if observed.exit_code else "business_success"
-            observed.classification_reason = "explicit_remote_command_exit"
-        elif observed.remote_status in _PENDING:
-            observed.classification = "pending"
-            observed.classification_reason = "explicit_remote_job_pending"
-        elif (
-            observed.remote_outcome in {"success", "cancelled"}
-            and observed.operation_kind != "execution"
-            and tool_name(call.name) not in {"remote_job_stdin", "remote_write_stdin"}
-        ):
-            observed.classification = "success"
-            observed.classification_reason = "explicit_component_success"
-        return observed
     if observed.submission_state == "uncertain":
         observed.classification = "unknown"
         observed.classification_reason = "explicit_submission_uncertainty"
@@ -335,32 +385,10 @@ def observe_codex_result(item: dict, call: ToolCall) -> ToolResultObservation:
 
 def observe_claude_result(block: dict, call: ToolCall, attached=None) -> ToolResultObservation:
     payload = attached if isinstance(attached, dict) else block
-    if payload is block and not any(k in block for k in ("structuredContent", "structured_content")):
-        content = block.get("content")
-        texts = (
-            [content]
-            if isinstance(content, str)
-            else [
-                part.get("text")
-                for part in content or []
-                if isinstance(part, dict) and part.get("type") == "text"
-            ]
-        )
-        candidates = []
-        for text in texts:
-            if not isinstance(text, str):
-                continue
-            try:
-                candidate = json.loads(text)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(candidate, dict) and (
-                candidate.get("schema_version") == REMOTE_SCHEMA
-                or any(k in candidate for k in ("structuredContent", "structured_content", "error"))
-            ):
-                candidates.append(candidate)
-        if len(candidates) == 1:
-            payload = candidates[0]
+    if call.component in {"remote-dev", "knowledge"} and isinstance(payload.get("content"), str):
+        payload = {**payload, "content": [{"type": "text", "text": payload["content"]}]}
+    if call.component in {"remote-dev", "knowledge"} and type(block.get("is_error")) is bool:
+        payload = {**payload, "isError": block["is_error"] or payload.get("isError", False)}
     observed = _observation(call, payload, source="claude_tool_result")
     if (
         call.component is not None
@@ -423,16 +451,20 @@ def summarize_tool_observations(calls: list[ToolCall]) -> dict:
     known_non_business = sum(result.error_domain is not None for result in observed)
     grouped = defaultdict(list)
     jobs = defaultdict(list)
+    unscoped = 0
     for call in calls:
         wait = tuple(
             (key, call.arguments[key])
-            for key in ("yield_time_ms", "timeout_ms")
+            for key in ("yield_time_ms", "yield_ms", "timeout_ms", "wait_ms", "WaitMs")
             if key in call.arguments and _number(call.arguments[key]) is not None
         )
         grouped[(call.component, call.name, operation_kind(call), wait)].append(call)
         result = call.result_observation
         if result is not None and result.job_id is not None:
-            jobs[(call.component, result.target_id, result.job_id)].append(result)
+            if result.target_id is None:
+                unscoped += 1
+            else:
+                jobs[(call.component, result.target_id, result.job_id)].append(result)
     job_counts = Counter()
     for results in jobs.values():
         exits = {
@@ -441,13 +473,12 @@ def summarize_tool_observations(calls: list[ToolCall]) -> dict:
             if result.exit_code is not None
             and (
                 result.classification in {"business_success", "business_failure"}
-                or result.remote_status in _TERMINAL
-                or result.operation_completed is True
+                or (result.operation_completed is True and result.operation_kind != "control")
             )
         }
         if (
             any(
-                result.classification == "unknown"
+                result.classification in {"unknown", "protocol_error"}
                 or result.classification_reason == "conflicting_exit_codes"
                 for result in results
             )
@@ -503,7 +534,8 @@ def summarize_tool_observations(calls: list[ToolCall]) -> dict:
         ),
         "non_business_attribution_coverage": (len(attributable) / len(calls) if calls else None),
         "execution_tool_call_count": sum(operation_kind(call) == "execution" for call in calls),
-        "job_result_observation_count": sum(len(rows) for rows in jobs.values()),
+        "job_result_observation_count": sum(len(rows) for rows in jobs.values()) + unscoped,
+        "unscoped_job_observation_count": unscoped,
         "distinct_jobs_observed": len(jobs),
         "job_terminal_counts": dict(job_counts),
         "latency_by_operation": latency,
@@ -517,8 +549,8 @@ def summarize_tool_observations(calls: list[ToolCall]) -> dict:
             "Execution tool calls are requests, not confirmed command completions or NPU "
             "tensor runs. Job terminal counts deduplicate repeated observations of the same "
             "component/target/job within this trajectory; absent result facts remain missing. "
-            "Pending describes an observed reply, not current remote-process liveness. Nonzero "
-            "business exits include requested cancellation and must be read with outcome/status."
+            "Pending describes an observed reply. Responses without a target are counted as "
+            "unscoped and cannot establish a distinct job or confirm a pending execution."
         ),
     }
 
@@ -534,6 +566,12 @@ def observe_dsh_result(event: dict, call: ToolCall) -> ToolResultObservation:
         payload = parsed
     status = event.get("status")
     error = event.get("error")
+    # DSH may expose the SDK's one text part as the event's result string.
+    if (call.component in {"remote-dev", "knowledge"} and isinstance(event.get("result"), str)
+            and isinstance(payload, dict) and "op_id" in payload and "effect_state" in payload
+            and not isinstance(payload.get("content"), list)):
+        payload = {"isError": status == "error" or "error_code" in payload,
+                   "content": [{"type": "text", "text": event["result"]}]}
     observed = _observation(
         call,
         payload,
@@ -545,27 +583,6 @@ def observe_dsh_result(event: dict, call: ToolCall) -> ToolResultObservation:
         if call.component is None:
             observed.classification = "success"
             observed.classification_reason = "explicit_native_tool_success"
-        elif call.component == "remote-dev" and isinstance(payload, str):
-            match = re.match(r"Remote command ([a-z_]+)\.(?: Exit code: (-?\d+)\.)?", payload)
-            if match:
-                state = match.group(1)
-                observed.remote_status = _label(state)
-                if match.group(2) is not None:
-                    observed.exit_code = int(match.group(2))
-                sid = re.search(r"(?m)^session_id: ([A-Za-z0-9_.-]+)$", payload)
-                if sid:
-                    observed.job_id = _label(sid.group(1), 256)
-                if state in _TERMINAL and observed.exit_code is not None:
-                    observed.classification = (
-                        "business_failure" if observed.exit_code else "business_success"
-                    )
-                    observed.classification_reason = "explicit_remote_command_exit"
-                elif state in _PENDING:
-                    observed.classification = "pending"
-                    observed.classification_reason = "explicit_remote_job_pending"
-            elif observed.operation_kind in {"file", "observation", "control"}:
-                observed.classification = "success"
-                observed.classification_reason = "explicit_native_mcp_completion"
     elif (
         observed.classification == "unclassified"
         and status == "error"

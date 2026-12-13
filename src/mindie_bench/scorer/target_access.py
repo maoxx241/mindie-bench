@@ -26,6 +26,13 @@ from mindie_bench.evaluation.broker_knowledge import SCHEMA as BROKER_KNOWLEDGE_
 from mindie_bench.evaluation.broker_knowledge import TOOLS as KNOWLEDGE_OPERATIONS
 from mindie_bench.evaluation.source_visibility import source_evidence_metrics
 from mindie_bench.models import HarnessConfig, TaskSpec, ToolCall, Trajectory
+from mindie_bench.remote_tools import (
+    EXECUTION,
+    JOB_FOR_EXECUTION,
+    REMOTE_FILES,
+    job_action,
+    job_argument_identity,
+)
 from mindie_bench.scorer.command_observations import (
     is_recognized_npu_command,
     observe_npu_command,
@@ -35,7 +42,7 @@ from mindie_bench.scorer.target_access_shell import (  # noqa: F401
     _python_accesses,
     _shell_accesses,
 )
-from mindie_bench.scorer.tool_observations import summarize_tool_observations
+from mindie_bench.scorer.tool_observations import REMOTE_SCHEMA, summarize_tool_observations
 
 _WIN_EXTENDED_PREFIX_RE = re.compile(r"^(?:\\\\\?\\|//\?/)(?:UNC[/\\])?", re.IGNORECASE)
 _WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
@@ -55,26 +62,13 @@ def _normalize_observation_path(raw: str) -> str:
     cleaned = _WIN_DRIVE_PREFIX_RE.sub("", cleaned, count=1)
     return posixpath.normpath(cleaned)
 
-REMOTE = {
-    "remote_bash", "remote_Bash", "remote_exec_command", "remote_run_command",
-    "remote_job_start", "remote_exec", "remote_command",
-}
+REMOTE = EXECUTION
 EDIT = {
-    "remote_edit", "remote_multi_edit", "Edit", "MultiEdit", "Write", "edit_file",
-    "remote_apply_patch", "apply_patch", "remote_write", "write_file",
-    "remote_Write", "remote_Edit", "remote_MultiEdit", "remote_NotebookEdit",
+    "remote_edit", "Edit", "MultiEdit", "Write", "edit_file", "apply_patch", "write_file",
+    "remote_apply_patch", "remote_ApplyPatch", "remote_write", "remote_Write", "remote_Edit",
     "remote_write_file", "remote_edit_file", "NotebookEdit",
 }
-READ_EDIT = {
-    "remote_read", "Read", "remote_grep", "Grep", "read_file",
-    "remote_Read", "remote_Grep", "remote_Glob", "remote_glob", "remote_list",
-    "remote_read_file", "remote_grep_search", "remote_find_by_name", "remote_list_dir",
-    "remote_view_image", "remote_ViewImage", "remote_read_image", "remote_ReadMediaFile",
-} | EDIT
-_JOB_OBSERVATION_TOOLS = {
-    "remote_job_status", "remote_job_tail", "remote_job_output", "remote_job_stdin",
-    "remote_write_stdin", "remote_TaskOutput", "remote_manage_task",
-}
+READ_EDIT = REMOTE_FILES | EDIT | {"Read", "Grep", "read_file"}
 
 
 def tool_name(name: str) -> str:
@@ -137,26 +131,12 @@ def _call_outcome(call):
     return "unknown"
 
 
-_JOB_ID_KEYS = ("job_id", "session_id", "task_id", "TaskId")
-
-
-def _job_argument_identity(call: ToolCall) -> str | None:
-    values = []
-    for key in _JOB_ID_KEYS:
-        if key not in call.arguments:
-            continue
-        raw = call.arguments[key]
-        if type(raw) is int and raw >= 0:
-            values.append(str(raw))
-        elif type(raw) is float and raw.is_integer() and raw >= 0:
-            values.append(str(int(raw)))
-        elif isinstance(raw, str) and raw:
-            values.append(raw)
-        else:
-            return None
-    if not values:
-        return None
-    return values[0] if all(value == values[0] for value in values) else None
+def _job_observation(call: ToolCall) -> bool:
+    return (
+        job_action(tool_name(call.name), call.arguments) in ("status", "output")
+        and not call.arguments.get("chars") and not call.arguments.get("Input")
+        and not call.arguments.get("eof")
+    )
 
 
 def _pending_job_outcomes(trajectory: Trajectory) -> dict[int, tuple[str, dict]]:
@@ -167,7 +147,7 @@ def _pending_job_outcomes(trajectory: Trajectory) -> dict[int, tuple[str, dict]]
         if call.component == "remote-dev" and result is not None and result.job_id:
             grouped[(call.component, result.target_id, result.job_id)].append((index, call))
     outcomes = {}
-    terminal_states = {"succeeded", "failed", "timeout", "cancelled", "completed"}
+    terminal_states = {"completed", "failed", "killed"}
     for index, call in enumerate(trajectory.calls):
         result = call.result_observation
         if (
@@ -189,25 +169,23 @@ def _pending_job_outcomes(trajectory: Trajectory) -> dict[int, tuple[str, dict]]
         )
         outcome = "unknown"
         rows = grouped.get((call.component, result.target_id, result.job_id), [])
-        if not result.target_id or not result.job_id or result.result_schema != "remote-dev.result.v1":
+        if not result.target_id or not result.job_id or result.result_schema != REMOTE_SCHEMA:
             evidence["reason"] = "incomplete_scoped_job_identity"
         elif sum(remote_execution(other) for _, other in rows) != 1:
             evidence["reason"] = "ambiguous_job_execution_identity"
         elif any(
-            other.result_observation.classification == "unknown"
+            other.result_observation.classification in {"unknown", "protocol_error"}
             or other.result_observation.submission_state == "uncertain"
             or other.result_observation.classification_reason == "conflicting_exit_codes"
             for _, other in rows
         ):
             evidence["reason"] = "uncertain_job_result"
         elif any(
-            tool_name(other.name) in _JOB_OBSERVATION_TOOLS
+            _job_observation(other)
             and other.result_observation.operation_kind == "observation"
             and other.result_observation.source == result.source
             and other.result_observation.result_schema == result.result_schema
-            and any(key in other.arguments
-                    for key in ("job_id", "session_id", "task_id", "TaskId"))
-            and _job_argument_identity(other) != result.job_id
+            and job_argument_identity(tool_name(other.name), other.arguments) != result.job_id
             for _, other in rows
         ):
             evidence["reason"] = "conflicting_job_argument_identity"
@@ -216,8 +194,10 @@ def _pending_job_outcomes(trajectory: Trajectory) -> dict[int, tuple[str, dict]]
             for other_index, other in rows:
                 observed = other.result_observation
                 if (
-                    tool_name(other.name) in _JOB_OBSERVATION_TOOLS
-                    and _job_argument_identity(other) == result.job_id
+                    _job_observation(other)
+                    and tool_name(other.name) == JOB_FOR_EXECUTION.get(tool_name(call.name))
+                    and other.is_error is not True and observed.mcp_is_error is not True
+                    and job_argument_identity(tool_name(other.name), other.arguments) == result.job_id
                     and observed.operation_kind == "observation"
                     and observed.source == result.source
                     and observed.result_schema == result.result_schema
@@ -230,6 +210,7 @@ def _pending_job_outcomes(trajectory: Trajectory) -> dict[int, tuple[str, dict]]
             inconsistent = any(
                 (other.result_observation.classification == "business_success")
                 != (other.result_observation.exit_code == 0)
+                or (other.result_observation.exit_code == 0 and other.result_observation.remote_status != "completed")
                 for _, other in terminal
             )
             if len(exits) > 1 or inconsistent:
@@ -245,6 +226,7 @@ def _pending_job_outcomes(trajectory: Trajectory) -> dict[int, tuple[str, dict]]
                         reason=None,
                         confirmed_exit_code=code,
                         confirmation_call_ids=[other.id for other in later],
+                        confirmation_index=next(i for i, item in terminal if item is later[0]),
                         confirmation_turn=later[0].turn,
                         confirmation_ended_sec=later[0].ended_sec,
                         source_evidence_time_basis="later_terminal_confirmation",
@@ -271,7 +253,7 @@ def target_access_observations(
                 )
             ]
             values += call.arguments.get("paths", []) + call.arguments.get("matched_files", [])
-            if name in {"remote_apply_patch", "apply_patch"}:
+            if name in {"remote_apply_patch", "remote_ApplyPatch", "apply_patch"}:
                 patch = call.arguments.get("patch", call.arguments.get("input"))
                 if isinstance(patch, str):
                     values += re.findall(
@@ -459,38 +441,22 @@ def _edit_metrics(trajectory, observations, unresolved):
 
 def _validation_tail(trajectory):
     successes, tests, polls = [], [], []
-    jobs = {}
+    confirmed = _pending_job_outcomes(trajectory)
     for index, call in enumerate(trajectory.calls):
-        observed = call.result_observation
         if _npu_test_call(call):
             tests.append(index)
-            if observed is not None and observed.job_id:
-                jobs[(observed.target_id, observed.job_id)] = index
             if _call_outcome(call) == "success":
                 successes.append(index)
-        elif (
-            observed is not None
-            and (observed.target_id, observed.job_id) in jobs
-            and observed.operation_kind == "observation"
-            and observed.classification == "business_success"
-            and not (
-                any(key in call.arguments for key in _JOB_ID_KEYS)
-                and _job_argument_identity(call) != observed.job_id
-            )
-        ):
-            successes.append(index)
-        if (
-            tool_name(call.name) in {"remote_job_stdin", "remote_write_stdin"}
-            and not call.arguments.get("chars")
-            and not call.arguments.get("eof")
-        ):
+            elif index in confirmed and confirmed[index][0] == "success":
+                successes.append(confirmed[index][1]["confirmation_index"])
+        if _job_observation(call) and job_argument_identity(tool_name(call.name), call.arguments):
             polls.append(index)
     first = min(successes) if successes else None
     empty_polls = [trajectory.calls[index] for index in polls]
     return dict(
         first_recorded_success_call_index=first,
         total_empty_job_polls=len(polls),
-        empty_job_poll_definition="no chars/eof input; may return output; not an idle-poll count",
+        empty_job_poll_definition="status/output for one job without stdin or EOF, including polls that return output",
         empty_job_poll_timing=_duration_profile(empty_polls),
         recognized_test_attempts_after_first_recorded_success=(
             sum(index > first for index in tests) if first is not None else None

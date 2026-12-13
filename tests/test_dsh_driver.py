@@ -29,11 +29,9 @@ def test_dsh_stream_tracks_tool_result_usage_and_completion():
             "status": "completed",
             "result": json.dumps(
                 {
-                    "schema_version": "remote-dev.result.v1",
-                    "outcome": "success",
-                    "status": "succeeded",
-                    "operation_completed": True,
-                    "exit_code": 0,
+                    "op_id": "op_dsh", "effect_state": "completed", "status": "completed",
+                    "mode": "fast_done", "job_id": "j-1", "state": "completed", "target_key": "fixture",
+                    "stdout": "", "stderr": "", "truncated": False, "exit_code": 0,
                 }
             ),
         },
