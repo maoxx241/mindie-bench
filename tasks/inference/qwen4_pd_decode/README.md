@@ -43,3 +43,11 @@ uv run --locked python -m mindie_bench.evaluation.pd_decode \
 - `plan.json` 由裁判从冻结的租约和请求清单生成。写入 `decode_host`、`leased_physical_cards` 和按执行顺序排列的六个 `blocks`。每块有 `key` 和 `requests`。每请求包含块内唯一的 `key`、`prompt_sha256`、总输出长度 `output_tokens` 和固定 P 生成长度 `prefill_output_tokens`。
 - `trace.json` 从独立运行记录生成。写入 `opened_ns`、`sealed_ns`、`submitted_sha256`、`evaluated_sha256` 和六个 `blocks`。两个摘要各自绑定源码和配置。每块包含 `key`、`decode_host`、`active_physical_cards`、`released_ns` 和 `deliveries`。
 - 每条交付按 `key`、`prompt_sha256` 连接 P 端的 `prefill_ids`、D 端的 `committed_decode_ids`、完整客户端 `client_ids`，以及 `kv_sent_bytes`、`kv_received_bytes`、`local_prefill_tokens`、`client_finished_ns` 和 `finish_reason`。传输字节统一取同一层的有效 KV 载荷，不含协议开销。定长计分请求必须以 `length` 结束。记录缺失时不能填默认值。
+
+## PD 交接边界
+
+采集器先用冻结的 P/D 协议和原版轨迹核定每请求的交接位置。保留 P 实际处理的输入范围、传输的块和状态组、D 接收范围、首步输入位置、回退事件与两端原始计数。用匹配的请求和块身份核实成功接收，不能只靠收发字节相等。
+
+有的路径只移交前 N−1 个输入位置的状态，由 D 消费最后一个输入 token 才能开始生成。仅在协议事先声明且轨迹逐项一致时，把这个位置归到 D 的首步输入。它占用测量时间，贡献 0 个输出 token。若 P 已向客户端交付首个输出 token，则由 `prefill_ids` 另行扣除。两个位置分别核对，禁止统一减一。
+
+`local_prefill_tokens` 记录协议规定的首步输入之外、D 本地执行的额外 Prefill 数量。裁判从原始位置和调度事件核算，必须为 0。KV 接收失败后回退、未经声明的尾部重算以及不能核实边界的记录均不得入榜。
