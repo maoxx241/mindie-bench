@@ -25,6 +25,9 @@ same_origin_task_hashes = []
 analogical_task_hashes = []
 target_files = ["vllm_ascend/ops/triton/kda/kda.py"]
 
+[edit_scope]
+files = ["vllm_ascend/ops/triton/kda/kda.py"]
+
 [budget]
 max_turns = 120
 max_npu_runs = 8
