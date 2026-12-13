@@ -123,7 +123,9 @@ def verify_payload(row: dict) -> None:
     require(choice["token_ids"] and kv["last_token_id"] != choice["token_ids"][0], "producer token in output")
     if item["answer"] is None:
         require(choice["finish_reason"] == "length" and
-                len(choice["token_ids"]) == item["body"]["max_tokens"], "short or extraneous output")
+                len(choice["token_ids"]) == item["body"]["max_tokens"],
+                f"short or extraneous output at index {item['index']}: "
+                f"{len(choice['token_ids'])}/{item['body']['max_tokens']} ({choice['finish_reason']})")
         require(len(output) >= 64 and len(set(output.lower().split())) >= 12, "degenerate output")
     else:
         require(choice["finish_reason"] == "stop" and output == item["answer"], "incorrect answer")
@@ -221,6 +223,17 @@ def read_offset(path: Path, start: int) -> str:
         return src.read().decode(errors="replace")
 
 
+def request_errors(stage: str, results: list, start_ns: int) -> list[dict]:
+    """Keep empty-message transport exceptions distinguishable without resubmitting a request."""
+    elapsed = time.monotonic_ns() - start_ns
+    return [
+        dict(stage=stage, index=i, error=type(exc).__name__, detail=repr(exc)[:300],
+             cause=type(exc.__cause__).__name__ if exc.__cause__ is not None else None,
+             cohort_elapsed_ns=elapsed)
+        for i, exc in enumerate(results) if isinstance(exc, BaseException)
+    ]
+
+
 async def measure(client, dest: Path, name: str, plan: list[dict]) -> dict:
     directory = dest / name
     directory.mkdir()
@@ -239,7 +252,7 @@ async def measure(client, dest: Path, name: str, plan: list[dict]) -> dict:
     launch = time.monotonic_ns()
     prefill = await asyncio.gather(*(prefill_request(client, item, directory) for item in plan),
                                    return_exceptions=True)
-    p_errors = [str(r)[:300] for r in prefill if isinstance(r, BaseException)]
+    p_errors = request_errors("prefill", prefill, launch)
     if p_errors:
         (directory / "prefill-failures.json").write_bytes(compact(p_errors))
         raise ValueError(f"prefill errors {p_errors[:2]}")
@@ -248,7 +261,7 @@ async def measure(client, dest: Path, name: str, plan: list[dict]) -> dict:
     decode_start = time.monotonic_ns()
     responses = await asyncio.gather(*(decode_request(client, r, directory) for r in prefill),
                                      return_exceptions=True)
-    failures = [str(r)[:300] for r in responses if isinstance(r, BaseException)]
+    failures = request_errors("decode", responses, decode_start)
     rows = [r for r in responses if isinstance(r, dict)]
     (directory / "responses.json").write_bytes(compact(dict(errors=failures, rows=rows)))
     require(not failures and len(rows) == len(plan), f"client errors {failures[:2]}")
@@ -289,9 +302,16 @@ def schedule(phase: str, secret: str) -> list[tuple[str, list[dict]]]:
     return [(name, requests(sha([secret, phase, name]), width, length, qa)) for name, width, length, qa in blocks]
 
 
-async def run(args) -> None:
+def measurement_client():
     import httpx
 
+    # A wave spends seconds on the opposite service. Do not carry idle sockets
+    # across that gap or retry a possibly committed P/D request.
+    limits = httpx.Limits(max_connections=128, max_keepalive_connections=0)
+    return httpx.AsyncClient(timeout=180, trust_env=False, limits=limits)
+
+
+async def run(args) -> None:
     os.umask(0o077)
     status = json.loads(BASE.read_bytes())
     require(status["ready"] and re.fullmatch(r"[a-z0-9-]{1,72}", args.label), "invalid run")
@@ -304,7 +324,7 @@ async def run(args) -> None:
                 blocks=[], passed=False)
     (directory / "admission.json").write_bytes(compact(info))
     try:
-        async with httpx.AsyncClient(timeout=180, trust_env=False, limits=httpx.Limits(max_connections=128)) as client:
+        async with measurement_client() as client:
             for name, plan in jobs:
                 info["blocks"].append(await measure(client, directory, name, plan))
                 (directory / "progress.json").write_bytes(compact(info))

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import runpy
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -153,6 +155,109 @@ def metrics(n, p, warm=0, qa=0):
         ):
             lines.append(f'vllm:{metric}{{engine="{engine}",model_name="{MODEL}"{key}}} {count}.0')
     return "\n".join(lines)
+
+
+@pytest.mark.tier0
+def test_measurement_client_disables_only_idle_connection_reuse(monkeypatch):
+    monkeypatch.setitem(sys.modules, "httpx", SimpleNamespace(Limits=dict, AsyncClient=dict))
+    pd = runpy.run_path(str(TASK / "a3_pd.py"))
+    assert pd["measurement_client"]() == dict(
+        timeout=180, trust_env=False, limits=dict(max_connections=128, max_keepalive_connections=0)
+    )
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("failed_stage", ["prefill", "decode"])
+def test_transport_failure_preserves_blank_exception_and_stops_batch(tmp_path, monkeypatch, failed_stage):
+    pd = runpy.run_path(str(TASK / "a3_pd.py"))
+    name, plan = pd["schedule"]("final", SEED)[2]
+    assert len(plan) == 48
+    service = status(1, CONFIG)
+    for role in ("p", "d"):
+        path = tmp_path / f"{role}.log"
+        path.write_text(HEADER if role == "p" else "", encoding="utf-8")
+        service["roles"][role]["log"] = str(path)
+    state = tmp_path / "status.json"
+    put(state, service)
+    monkeypatch.setitem(pd["measure"].__globals__, "BASE", state)
+    indices = {item["body"]["messages"][0]["content"]: item["index"] for item in plan}
+    calls = {"prefill": [], "decode": []}
+
+    class ReadError(Exception):
+        pass
+
+    class Client:
+        async def get(self, url):
+            text = metrics(0, ":18911/" in url)
+            return SimpleNamespace(raise_for_status=lambda: SimpleNamespace(text=text, content=text.encode()))
+
+        async def post(self, url, *, headers, json):
+            stage = "prefill" if ":18911/" in url else "decode"
+            index = indices[json["messages"][0]["content"]]
+            calls[stage].append(index)
+            if stage == "decode":
+                assert json["max_tokens"] == 128 and "min_tokens" not in json and "ignore_eos" not in json
+            if stage == failed_stage and index == 17:
+                raise ReadError() from ConnectionResetError()
+            key = "chatcmpl-" + headers["X-Request-Id"]
+            body = dict(id=key)
+            if stage == "prefill":
+                body["kv_transfer_params"] = dict(remote_request_id=key + "-11111111", remote_block_ids=[[1]])
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: SimpleNamespace(json=lambda: body))
+
+    message = "prefill errors" if failed_stage == "prefill" else "client errors"
+    with pytest.raises(ValueError, match=message):
+        asyncio.run(pd["measure"](Client(), tmp_path, name, plan))
+    assert sorted(calls["prefill"]) == list(range(48))
+    folder = tmp_path / name
+    assert not (folder / "evidence.json").exists()
+    if failed_stage == "prefill":
+        assert calls["decode"] == [] and not (folder / "responses.json").exists()
+        errors = json.loads((folder / "prefill-failures.json").read_bytes())
+    else:
+        assert sorted(calls["decode"]) == list(range(48))
+        report = json.loads((folder / "responses.json").read_bytes())
+        assert [r["item"]["index"] for r in report["rows"]] == [i for i in range(48) if i != 17]
+        errors = report["errors"]
+    (error,) = errors
+    assert error.pop("cohort_elapsed_ns") >= 0
+    assert error == dict(stage=failed_stage, index=17, error="ReadError", detail="ReadError()",
+                         cause="ConnectionResetError")
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize(("reason", "size"), [("stop", 14), ("length", 14), ("stop", 128)])
+def test_one_incomplete_or_stopped_decode_invalidates_all_48_responses(reason, size):
+    pd = runpy.run_path(str(TASK / "a3_pd.py"))
+    _, items = pd["schedule"]("final", SEED)[1]
+    rows = [row(item, i, 100) for i, item in enumerate(items)]
+    p_log, d_log = receipts(rows)
+    data = dict(rows=rows, start_ns=100, decode_start_ns=103, end_ns=rows[-1]["end_ns"],
+                p_log=p_log, d_log=d_log, listeners=ENDPOINTS,
+                counters=dict(local_compute=48, local_cache_hit=0, external_kv_transfer=144, generation=48 * 128))
+    assert pd["validate"](data, items)["tokens"] == 48 * 128
+    response = rows[17]["d"]
+    choice = response["choices"][0]
+    choice.update(finish_reason=reason, token_ids=choice["token_ids"][:size])
+    response["usage"].update(completion_tokens=size, total_tokens=4 + size)
+    data["counters"]["generation"] = 47 * 128 + size
+    with pytest.raises(ValueError, match=rf"short or extraneous output at index 17: {size}/128 \({reason}\)"):
+        pd["validate"](data, items)
+
+
+@pytest.mark.tier0
+def test_quality_gate_accepts_stop_only_for_the_correct_answer():
+    pd = runpy.run_path(str(TASK / "a3_pd.py"))
+    _, items = pd["schedule"]("warm", WARM)[1]
+    sample = row(items[0], 1, 100)
+    pd["verify_payload"](sample)
+    choice = sample["d"]["choices"][0]
+    choice["finish_reason"] = "length"
+    with pytest.raises(ValueError, match="incorrect answer"):
+        pd["verify_payload"](sample)
+    choice.update(finish_reason="stop", message={"content": "wrong"})
+    with pytest.raises(ValueError, match="incorrect answer"):
+        pd["verify_payload"](sample)
 
 
 def make_record(root: Path, order="ABBA"):
