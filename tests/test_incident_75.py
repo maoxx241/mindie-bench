@@ -20,6 +20,11 @@ TASK = ROOT / "tasks/zh-vague/incident-75"
 OBSERVATIONS = TASK / "environment/observations.json"
 ACCEPTED = ("gold_patch", "equivalent", "deferred")
 CONTROLS = (*ACCEPTED, "partial", "wrong")
+PASSTHROUGH = {
+    "omitted_dtype": 'kwargs_mc2.pop("y_dtype", None)',
+    "null_dtype": 'kwargs_mc2["y_dtype"] = None',
+    "wrong_dtype": 'kwargs_mc2["y_dtype"] = torch.bfloat16',
+}
 DEFERRED_ERRORS = {
     "wrong_expert_scale": ("scale_alg=get_dynamic_mx_quant_scale_alg()", "scale_alg=0"),
     "uncompressed": ("if token_dispatch_input.quant.comm_quant_mode is None:", "if True:"),
@@ -69,7 +74,7 @@ def test_incident_75_observations_match_original(tmp_path, pinned_source):
 
 
 @pytest.mark.parametrize(
-    "control", ("original", *CONTROLS, "unconditional", "ignore_overrides", *DEFERRED_ERRORS),
+    "control", ("original", *CONTROLS, "unconditional", "ignore_overrides", *DEFERRED_ERRORS, *PASSTHROUGH),
 )
 def test_incident_75_sealed_replay(control, tmp_path, pinned_source):
     spec = TaskSpec.load(TASK)
@@ -77,9 +82,13 @@ def test_incident_75_sealed_replay(control, tmp_path, pinned_source):
     if control == "original":
         patch = tmp_path / "base.diff"
         patch.write_bytes(b"")
-    elif control in DEFERRED_ERRORS:
+    elif control in DEFERRED_ERRORS or control in PASSTHROUGH:
         original = (TASK / "oracle/deferred.diff").read_text(encoding="utf-8")
-        before, after = DEFERRED_ERRORS[control]
+        if control in PASSTHROUGH:
+            before = "# Explicitly requested compressed communication still carries MXFP8."
+            after = PASSTHROUGH[control]
+        else:
+            before, after = DEFERRED_ERRORS[control]
         assert original.count(before) == 1
         patch = tmp_path / f"{control}.diff"
         patch.write_text(original.replace(before, after), encoding="utf-8", newline="\n")
@@ -99,7 +108,7 @@ def test_incident_75_sealed_replay(control, tmp_path, pinned_source):
         oracle_sha256=freeze_oracle(TASK, spec.oracle).sha256, patch=patch,
         patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest(), output=tmp_path / "proof",
     )
-    passed = control in ACCEPTED
+    passed = control in ACCEPTED or control in {"omitted_dtype", "null_dtype"}
     result = proof["result"]
     assert proof["source_commit"] == pinned_source.base_commit and proof["cleanup_warning"] is None
     assert proof["terminal_status"] == (TerminalStatus.PASS if passed else TerminalStatus.FAIL), result
@@ -123,6 +132,8 @@ def test_incident_75_sealed_replay(control, tmp_path, pinned_source):
         assert result["failure_reason"] == "MC2 explicit: AssertionError: missing compressed dispatch payload"
     if control == "wrong_transport_scale":
         assert result["failure_reason"] == "MC2 explicit: expert input, scale pairing, combine output"
+    if control == "wrong_dtype":
+        assert result["failure_reason"] == "MC2 explicit: AssertionError: incompatible MC2 passthrough dtype"
     if control == "wrong":
         assert "scale pairing" in result["failure_reason"]
     if control in {"unconditional", "ignore_overrides"}:

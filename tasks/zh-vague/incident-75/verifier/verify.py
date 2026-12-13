@@ -82,7 +82,8 @@ def dispatch(*, x, scales, quant_mode, expert_ids, **kwargs):
     else:
         assert quant_mode == 0, "unexpected MC2 dispatch mode"
         if x.dtype == FP8:
-            assert kwargs.get("y_dtype") == FP8
+            # NO_QUANT inherits the prequantized input dtype when no override is provided.
+            assert kwargs.get("y_dtype") in (None, FP8), "incompatible MC2 passthrough dtype"
             assert scales.dtype == E8M0 and scales.shape == (len(x), x.shape[1] // 32), "invalid MC2 scales"
     payload, order, counts, scales = route(x, expert_ids, scales)
     groups = counts if kwargs["expert_token_nums_type"] else counts.cumsum(0)
