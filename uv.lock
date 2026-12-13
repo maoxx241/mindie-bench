@@ -1965,6 +1965,7 @@ knowledge = [
 dev = [
     { name = "pytest" },
     { name = "ruff" },
+    { name = "zstandard" },
 ]
 
 [package.metadata]
@@ -1980,6 +1981,7 @@ provides-extras = ["export", "knowledge"]
 dev = [
     { name = "pytest", specifier = ">=8,<10" },
     { name = "ruff", specifier = ">=0.11,<1" },
+    { name = "zstandard", specifier = ">=0.23,<1" },
 ]
 
 [[package]]

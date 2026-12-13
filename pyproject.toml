@@ -19,7 +19,7 @@ knowledge = ["mindie-knowledge @ git+https://github.com/mindie-agent/knowledge@a
 mindie-bench = "mindie_bench.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
+dev = ["pytest>=8,<10", "ruff>=0.11,<1", "zstandard>=0.23,<1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -65,3 +65,47 @@ def test_original_catalog_failure_survives_a_separate_backend_shutdown_failure(c
             session.closed and session.process.poll() == 7
             for session in gateway.knowledge.sessions.values()
         )
+
+
+@pytest.mark.parametrize("hidden", ["kb_query", "kb_explain", "knowledge_query", "query", ""])
+def test_g1_uses_observed_catalog_not_only_declared_component(case, hidden):
+    import sys
+
+    from test_knowledge_broker import SERVER
+
+    from mindie_bench.models import MCPServer
+    from mindie_bench.runner.profile_builder import build_profile
+
+    tools = [{"name": "remote_exec_command"}]
+    if hidden:
+        tools.append({"name": hidden})
+    script = case["root"] / "catalog.py"
+    script.write_text(SERVER.replace(
+        '[{"name":"knowledge_query"},{"name":"knowledge_explain"}]', json.dumps(tools)
+    ))
+    config = case["config"].model_copy(deep=True)
+    config.runtime_read_paths = [str(script)]
+    group = GroupConfig(mcp_servers={
+        "unified": MCPServer(
+            command=sys.executable, args=["-I", str(script)], component="remote-dev",
+            required_tools=["remote_exec_command"],
+        )
+    })
+    config.groups[Group.G1] = group
+    trial = case["root"] / "g1"
+    trial.mkdir()
+    profile = build_profile(trial, case["spec"], Group.G1, config)
+    paths = runtime_paths(config, profile)
+    with Gateway(
+        config.harness, case["spec"], case["task"], case["repo"], trial / "broker.jsonl",
+        use_unix_socket=platform.system() == "Linux",
+    ) as gateway:
+        profile.env["MINDIE_BENCH_GATEWAY"] = gateway.url
+        bind_mcp_transport(profile)
+        if hidden:
+            with pytest.raises(ValueError, match="G1 MCP server .* exposes knowledge tools"):
+                probe_servers(profile, group, paths, trial, gateway)
+        else:
+            assert probe_servers(profile, group, paths, trial, gateway)["unified"]["tool_names"] == [
+                "remote_exec_command"
+            ]

@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("mindie_knowledge")
+
 from mindie_bench.evaluation.strategy_selection import (
     PILOT_CASES,
     StrategyContinuationExecutor,

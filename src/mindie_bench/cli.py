@@ -40,6 +40,11 @@ def parser():
         evidence = commands.add_parser(name, help=description)
         evidence.add_argument("--input", type=Path, required=True)
         evidence.add_argument("--output", type=Path, required=True)
+    inventory = commands.add_parser("task-audit", help="audit difficulty, proof tier and duplicate tasks")
+    inventory.add_argument("--tasks", type=Path, action="append", required=True)
+    inventory.add_argument("--tier", choices=["l1", "l2", "l3"], required=True)
+    inventory.add_argument("--rechecks", type=Path, help="fresh local L2 proofs by instance ID")
+    inventory.add_argument("--output", type=Path, required=True)
     coverage = commands.add_parser(
         "coverage", help="check whether a study can answer its declared metric questions"
     )
@@ -65,7 +70,9 @@ def parser():
     soundness.add_argument("--config", type=Path, required=True)
     soundness.add_argument("--tier", choices=["l2", "l3"], required=True)
     soundness.add_argument("--output", type=Path, required=True)
-    soundness.add_argument("--promote", action="store_true")
+    proof_mode = soundness.add_mutually_exclusive_group()
+    proof_mode.add_argument("--promote", action="store_true")
+    proof_mode.add_argument("--recheck", action="store_true", help="save proof only under a new output root")
     demo = commands.add_parser(
         "demo", help="run a fully synthetic end-to-end example with zero model calls"
     )
@@ -168,6 +175,15 @@ def parser():
     strategy_pilot.add_argument("--repetitions", type=int, default=2)
     strategy_pilot.add_argument("--selector-mode", choices=["reference", "claude"], default="reference")
     strategy_pilot.add_argument("--output", type=Path, required=True)
+    handoff = commands.add_parser(
+        "handoff-pilot", help="check unified MCP and plan a synthetic native CLI handoff study"
+    )
+    handoff.add_argument("--agent-root", type=Path, required=True)
+    handoff.add_argument("--host", choices=["codex", "agy", "dsh"], action="append")
+    handoff.add_argument("--output", type=Path, required=True)
+    handoff.add_argument("--repetitions", type=int, default=1)
+    handoff.add_argument("--timeout", type=int, default=480, help="seconds per model session")
+    handoff.add_argument("--execute", action="store_true", help="use signed-in CLIs for billable trials")
     from mindie_bench.host_acceptance.cli import add_host_accept_subparser
 
     add_host_accept_subparser(commands)
@@ -177,6 +193,22 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "handoff-pilot":
+            from mindie_bench.runner.handoff_pilot import run as run_handoff
+
+            report = run_handoff(
+                args.agent_root, args.output, execute=args.execute, repetitions=args.repetitions,
+                timeout=args.timeout, hosts=args.host or ["codex", "agy", "dsh"],
+            )
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            if not args.execute:
+                return 0
+            stable = all(report[k] for k in ("candidate_unchanged", "runner_unchanged", "plan_unchanged"))
+            if not stable or any(
+                row["valid"] != row["planned"] for row in report["summary"]
+            ):
+                return 2
+            return int(any(row["completed_fail"] for row in report["summary"]))
         if args.command == "host-accept":
             from mindie_bench.host_acceptance.cli import dispatch_host_accept
 
@@ -305,6 +337,7 @@ def main(argv=None):
                 tier=args.tier,
                 output=args.output.resolve(),
                 promote=args.promote,
+                recheck=args.recheck,
             )
         elif args.command == "audit-report":
             from mindie_bench.evaluation.accounting import audit_report
@@ -322,7 +355,7 @@ def main(argv=None):
                 repetitions=args.repetitions,
                 k=args.k,
             )
-        elif args.command in {"run", "matrix", "validate", "coverage"}:
+        elif args.command in {"run", "matrix", "validate", "coverage", "task-audit"}:
             task_args = args.tasks if isinstance(args.tasks, list) else [args.tasks]
             paths = []
             for task_arg in task_args:
@@ -337,7 +370,12 @@ def main(argv=None):
                 raise ValueError("duplicate task instance IDs")
             config_path = getattr(args, "config", None)
             config = ExperimentConfig.load(config_path) if config_path else None
-            if args.command == "coverage":
+            if args.command == "task-audit":
+                from mindie_bench.evaluation.task_audit import audit_tasks
+
+                result = audit_tasks(paths, specs, args.tier, args.rechecks)
+                write_json(args.output, result, exclusive=True)
+            elif args.command == "coverage":
                 from mindie_bench.evaluation.coverage import assess_coverage, default_targets
 
                 result = assess_coverage(

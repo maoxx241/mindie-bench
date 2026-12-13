@@ -27,12 +27,17 @@ for line in sys.stdin:
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "slow-synthetic-startup", "version": "1"},
         }
-    else:
+    elif request["method"] == "tools/list":
         result = {"tools": [
             {"name": name, "description": "Synthetic startup contract fixture",
              "inputSchema": {"type": "object", "properties": {}}}
             for name in ["remote_bash", "knowledge_query", "knowledge_explain"]
         ]}
+    else:
+        # Modern clients can probe server/discover before initialize.
+        print(json.dumps({"jsonrpc":"2.0", "id":request["id"],
+                          "error":{"code":-32601, "message":"Method not found"}}), flush=True)
+        continue
     print(json.dumps({"jsonrpc":"2.0", "id":request["id"], "result":result}), flush=True)
 """
 

@@ -88,6 +88,13 @@ flowchart TB
 
 ## 核心能力与子命令一览
 
+### Codex、Antigravity 与 DSH 的统一插件试跑
+
+`uv run mindie-bench handoff-pilot --agent-root ../MindIE-Agent --output reports/plan`
+检查三端 Skill、MCP 工具隔离和真实账本交付，默认不调用模型。加 `--execute` 并选择新输出目录可用本机已登录的 CLI 比较普通文件、实验账本、账本加 Skill 三种接管方式。此入口只使用公开合成输入。真实任务、原生并行和 A5 实测的分组见[三端评测设计](docs/native-handoff.md)。
+
+运行 `uv run mindie-bench task-audit --tasks tasks --tier l2 --output reports/l2.json`，先检查回执层级、种子、重复题和难度分布。实际复验和结论门槛见[题目难度与最终判定](docs/task-quality.md)。
+
 ### 1. 五大评测层级与消融工作流（Evaluation Tiers）
 
 | 评测层级 / 工作流定位 | 对应 `mindie-bench` 命令与入口 | 核心机制与验收标准 |

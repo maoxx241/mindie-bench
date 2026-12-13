@@ -170,7 +170,8 @@ def test_relative_worktree_paths_keep_the_callers_identity_and_cleanup(case, mon
     assert (case["repo"] / "module.py").read_text() == "VALUE = 1\n"
 
 
-def test_soundness_api_accepts_relative_task_and_output_paths(case, monkeypatch):
+@pytest.mark.parametrize("recheck", [False, True])
+def test_soundness_api_accepts_relative_task_and_output_paths(case, monkeypatch, recheck):
     from mindie_bench.runner.soundness import check_soundness
 
     (case["task"] / "oracle/gold_patch.diff").write_text(
@@ -180,7 +181,19 @@ def test_soundness_api_accepts_relative_task_and_output_paths(case, monkeypatch)
         newline="\n",
     )
     monkeypatch.chdir(case["root"])
-    proof = check_soundness(Path("task"), case["config"], tier="l2", output=Path("soundness"))
+    receipt = Path("task/soundness_receipt.json")
+    if recheck:
+        receipt.write_bytes(b"preserve prior receipt")
+    proof = check_soundness(
+        Path("task"), case["config"], tier="l2", output=Path("soundness"), recheck=recheck
+    )
+    if recheck:
+        assert receipt.read_bytes() == b"preserve prior receipt"
+        assert Path("soundness/soundness_receipt.json").is_file()
+        with pytest.raises(FileExistsError):
+            check_soundness(Path("task"), case["config"], tier="l2", output=Path("soundness"), recheck=True)
+    else:
+        assert receipt.is_file()
     assert proof["before_reward"] == 0
     assert proof["after_reward"] == 1
     assert proof["errors"] == []

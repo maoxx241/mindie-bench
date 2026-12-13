@@ -240,6 +240,12 @@ class TaskSpec(StrictModel):
             proof = read_json(root / "soundness_receipt.json")
             if (
                 proof.get("task_sha256") != task_hash(root)
+                or proof.get("tier") not in spec.environment
+                or proof.get("source_commit") != spec.environment[proof["tier"]].base_commit
+                or type(proof.get("model_calls")) is not int
+                or proof["model_calls"] != 0
+                or type(proof.get("before_reward")) not in (int, float)
+                or type(proof.get("after_reward")) not in (int, float)
                 or proof.get("before_reward") != 0.0
                 or proof.get("after_reward") != 1.0
                 or proof.get("status") != "completed"

@@ -20,7 +20,6 @@ SPEC.loader.exec_module(publisher)
 FIXTURE = Path(__file__).with_name("fixtures") / "release-transaction"
 REVISION = "b616a38f77ca17573e4ed22ee23c08c09adefac7"
 VERSION = "0.13.2"
-CONSUMER = Path(importlib.util.find_spec("mindie_knowledge").origin).parent.parent
 
 
 @pytest.fixture
@@ -126,7 +125,8 @@ class ReleaseAPI:
 
 
 def invoke(api, bundle):
-    return publisher.publish(api, bundle, consumer=CONSUMER, version=VERSION, revision=REVISION)
+    consumer = Path(pytest.importorskip("mindie_knowledge").__file__).parent.parent
+    return publisher.publish(api, bundle, consumer=consumer, version=VERSION, revision=REVISION)
 
 
 def test_complete_bundle_is_verified_with_the_real_consumer_before_it_becomes_public(bundle):
@@ -158,7 +158,7 @@ def test_cli_without_forwarded_key_fails_before_any_draft_transaction(bundle):
     result = subprocess.run([
         sys.executable, str(SCRIPTS / "publish_release.py"),
         "--repository", "mindie-agent/knowledge", "--version", VERSION,
-        "--revision", REVISION, "--assets", str(bundle), "--consumer", str(CONSUMER),
+        "--revision", REVISION, "--assets", str(bundle), "--consumer", str(bundle),
     ], env=env, capture_output=True, text=True, check=False, timeout=10, **flags)
     assert result.returncode != 0
     assert "main-only release deploy key is unavailable" in result.stderr

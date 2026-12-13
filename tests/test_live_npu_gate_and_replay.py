@@ -22,7 +22,6 @@ from pathlib import Path
 
 import pytest
 
-from mindie_bench.evaluation.knowledge_tiered_support import GradedUnit, Store, distill_selected
 from mindie_bench.evaluation.mechanism_replay import (
     DECISION_SCHEMA,
     MAX_MERGED_BODY_BYTES,
@@ -30,11 +29,6 @@ from mindie_bench.evaluation.mechanism_replay import (
     collect_m6_repository_evidence,
     evaluate_mechanism_replay,
     prepare_learner_prompt_view,
-)
-from mindie_bench.evaluation.strategy_selection import (
-    load_combined_routing_index,
-    prepare_strategy_selector_view,
-    run_strategy_selection_pilot,
 )
 from mindie_bench.runner.qualification_gate import (
     CommandReceipt,
@@ -392,6 +386,8 @@ def _live_replay_bodies() -> tuple[str, str]:
 
 
 def test_live_a2_end_to_end_mechanism_replay_and_graded_repository(sandbox, tmp_path):
+    from mindie_bench.evaluation.knowledge_tiered_support import GradedUnit, Store, distill_selected
+
     target, _root = sandbox
     preflight = _remote_sh(target, "npu-smi info | grep -m1 -o '910B4'")
     assert preflight.returncode == 0 and "910B4" in preflight.stdout
@@ -547,6 +543,12 @@ def test_live_a2_end_to_end_mechanism_replay_and_graded_repository(sandbox, tmp_
 
 
 def test_live_a2_and_a3_strategy_selection_navigation_and_abc_cells(live_targets):
+    from mindie_bench.evaluation.strategy_selection import (
+        load_combined_routing_index,
+        prepare_strategy_selector_view,
+        run_strategy_selection_pilot,
+    )
+
     a2_target = live_targets["A2"]
     a3_target = live_targets["A3"]
     a2_root = f"/tmp/mindie-npu-test-bench-{uuid.uuid4().hex}"

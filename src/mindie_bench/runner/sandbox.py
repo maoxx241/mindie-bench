@@ -42,6 +42,7 @@ def native_command(
     gateway_port: int | None = None,
     gateway_socket: Path | None = None,
     directory_watchers: bool = False,
+    codex_managed_preferences: bool = False,
     loopback_listener_port: int | None = None,
     loopback_client_ports: tuple[int, ...] = (),
     ephemeral_loopback_listener: bool = False,
@@ -84,6 +85,14 @@ def native_command(
             lines.append(f"(allow file-write* (subpath {json.dumps(str(path))}))")
         if policy_path.name == "agent.sb":
             lines.append('(deny file-read* (regex #"/state-v[0-9]+/graded/blobs(/|$)"))')
+        if codex_managed_preferences:
+            # Codex synchronizes macOS managed configuration before thread/start.
+            # Restrict the read to its preference domain, with no plist or write grants.
+            lines.append('(allow user-preference-read (preference-domain "com.openai.codex"))')
+            lines.append(
+                '(allow mach-lookup (global-name "com.apple.cfprefsd.daemon") '
+                '(global-name "com.apple.cfprefsd.agent"))'
+            )
         if directory_watchers:
             # Kimi's native file watcher uses FSEvents and visits the workspace
             # ancestors. Grant directory entries, never sibling file contents.

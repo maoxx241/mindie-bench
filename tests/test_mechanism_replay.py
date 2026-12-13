@@ -12,11 +12,11 @@ import json
 import shutil
 from copy import deepcopy
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from mindie_bench.cli import main as cli_main
-from mindie_bench.evaluation.knowledge_tiered_support import Engine, GradedUnit, Store, distill_selected
 from mindie_bench.evaluation.mechanism_replay import (
     CASES,
     DECISION_SCHEMA,
@@ -28,6 +28,9 @@ from mindie_bench.evaluation.mechanism_replay import (
     run_host_mechanism_replay,
     verify_prompt_isolation,
 )
+
+if TYPE_CHECKING:
+    from mindie_bench.evaluation.knowledge_tiered_support import GradedUnit
 
 M1 = "M1-01"
 M2 = "M2-01"
@@ -383,6 +386,8 @@ def _u1_body(repeats: int = 74) -> str:
 
 
 def _u1_unit(*, repeats: int = 74) -> GradedUnit:
+    from mindie_bench.evaluation.knowledge_tiered_support import GradedUnit
+
     body = _u1_body(repeats)
     metadata = {
         "schema": "mindie-graded-unit/1",
@@ -495,6 +500,9 @@ def _m6_decision(unit: GradedUnit, before_body: str, after_body: str) -> dict:
 
 @pytest.mark.tier1
 def test_m6_incomplete_related_body_cannot_merge_past_the_16k_boundary(tmp_path):
+    pytest.importorskip("mindie_knowledge")
+    from mindie_bench.evaluation.knowledge_tiered_support import Engine, Store
+
     gitleaks = shutil.which("gitleaks") or next(
         (str(path) for path in Path.home().glob(".cache/mindie-agent/gitleaks/*/*/gitleaks")),
         None,
@@ -546,6 +554,9 @@ def test_m6_incomplete_related_body_cannot_merge_past_the_16k_boundary(tmp_path)
 
 @pytest.mark.tier1
 def test_m6_real_graded_repository_u1_to_u2_retains_conditions_and_anti_bloat(tmp_path):
+    pytest.importorskip("mindie_knowledge")
+    from mindie_bench.evaluation.knowledge_tiered_support import Store, distill_selected
+
     gitleaks = shutil.which("gitleaks") or next(
         (str(path) for path in Path.home().glob(".cache/mindie-agent/gitleaks/*/*/gitleaks")),
         None,

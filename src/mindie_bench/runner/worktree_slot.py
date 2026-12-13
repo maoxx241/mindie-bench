@@ -269,6 +269,8 @@ class WorktreeSlot:
                     *command,
                     "diff",
                     "--name-only",
+                    "-z",
+                    "--no-renames",
                     "--no-ext-diff",
                     "--no-textconv",
                     "HEAD",
@@ -276,11 +278,9 @@ class WorktreeSlot:
                 ],
                 check=True,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
                 timeout=self.remaining_timeout(60),
                 **subprocess_window_kwargs(),
-            ).stdout.splitlines()
+            ).stdout.split(b"\0")
             untracked = subprocess.run(
                 [*command, "ls-files", "--others", "--exclude-standard", "-z", *diff_paths()],
                 check=True,
@@ -289,7 +289,7 @@ class WorktreeSlot:
                 **subprocess_window_kwargs(),
             ).stdout.split(b"\0")
             modified = set(
-                changed
+                [os.fsdecode(name) for name in changed if name]
                 + [
                     os.fsdecode(name)
                     for name in untracked

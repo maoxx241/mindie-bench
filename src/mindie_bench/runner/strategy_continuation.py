@@ -254,7 +254,7 @@ class StrategyContinuationExecutor:
             evidence["verifier_drain_grace_sec"] = VERIFIER_DRAIN_GRACE_SEC
             verdict, record = local_verifier(
                 root, workspace, profile, trial_dir, verifier_window,
-                runtime_reads, oracle_manifest=manifest,
+                runtime_reads, slot=slot, oracle_manifest=manifest,
             )
             evidence["verifier_record"] = record
             passed = verdict.reward == 1.0

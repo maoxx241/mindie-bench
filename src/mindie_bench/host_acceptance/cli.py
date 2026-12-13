@@ -439,6 +439,7 @@ def add_host_accept_subparser(commands: Any) -> argparse.ArgumentParser:
     target = sub.add_mutually_exclusive_group(required=True)
     target.add_argument("--host", choices=list(ALL_HOSTS), help="single host plugin to verify")
     target.add_argument("--all-hosts", action="store_true", help="verify all 8 host plugins")
+    sub.add_argument("--agent-root", type=Path, help="check unified source MCP only for one host")
     sub.add_argument("--plugin-dir", type=Path, default=None)
     sub.add_argument("--plugins-root", type=Path, default=None)
     sub.add_argument("--wheelhouse-stage", type=Path, default=None)
@@ -453,6 +454,19 @@ def add_host_accept_subparser(commands: Any) -> argparse.ArgumentParser:
 
 
 def dispatch_host_accept(args: argparse.Namespace) -> int:
+    if args.agent_root is not None:
+        from mindie_bench.host_acceptance.source import source_acceptance
+
+        if (args.all_hosts or args.scenarios != ",".join(ALL_SCENARIOS) or any((
+            args.plugin_dir, args.plugins_root, args.wheelhouse_stage, args.baseline_wheelhouse_stage,
+            args.baseline_plugin_dir, args.install_script, args.redactor,
+        ))):
+            raise ValueError("source MCP checks require --host without release or scenario options")
+        report = source_acceptance(args.agent_root, args.host, args.timeout)
+        if args.output:
+            write_json(args.output, report, exclusive=True)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
     hosts = ALL_HOSTS if args.all_hosts else (args.host,)
     scenarios = [s.strip() for s in str(args.scenarios).split(",") if s.strip()]
     report = run_host_acceptance(

@@ -1,7 +1,6 @@
 """Real native declarations produce assets accepted by the released selector."""
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import subprocess
@@ -15,7 +14,7 @@ from consumer_contract import load_consumer
 from prepare_plugin_metadata import prepare
 
 FIXTURES = Path(__file__).with_name("fixtures") / "plugin-release"
-CONSUMER = Path(importlib.util.find_spec("mindie_knowledge").origin).parent.parent
+CONSUMER = Path(pytest.importorskip("mindie_knowledge").__file__).parent.parent
 VERSION = "0.1.27"
 
 

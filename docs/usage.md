@@ -3,7 +3,7 @@
 ## Zero-model demonstration
 
 ```sh
-uv sync --locked --all-extras
+uv sync --locked --extra export
 uv run mindie-bench demo --output reports/demo
 uv run mindie-bench score --input reports/demo/run
 ```
@@ -13,6 +13,33 @@ trials in real OS sandboxes, exercises parent-side CPU replay and an external
 verifier, freezes receipts, and writes JSON/Markdown identity comparisons.
 The fixture is prominently labelled synthetic. It measures no MindIE lift.
 Existing run directories are never overwritten or resumed.
+
+The public CI environment installs the export extra and development dependencies.
+The optional `knowledge` extra pins private Knowledge and Diagnostics revisions.
+Use `uv sync --locked --all-extras` with repository access for the full integration
+suite, then run `uv run --all-extras pytest -m "not live_npu"`. Tests requiring
+the released consumer, organizer or strategy index report skips in public CI.
+Public CI alone cannot establish compatibility with those components.
+
+## Task eligibility
+
+Use `task-audit --tasks tasks --tier l2 --output reports/l2.json` to inspect
+registered proof tiers, seed overlap, repeated cases and prompt hints. Add
+`--rechecks reports/rechecks` to require fresh zero-model L2 evidence under
+each instance ID. The [task review](task-quality.md) explains the denominators,
+difficulty calibration and independent performance gates. A successful inventory
+can contain blocked tasks. Review their reasons before scheduling a matrix.
+
+The local verifier exposes the selected `MINDIE_BENCH_CPU_PYTHON` under
+`MINDIE_BENCH_PYTHON` for judges using only that variable. An explicit generic
+interpreter retains precedence. Use executable paths, preserving venv links.
+
+## Local handoff pilot
+
+See [three-host study design](native-handoff.md) for `handoff-pilot`. It runs a
+public synthetic handoff through signed-in CLIs only with `--execute`. Its local
+profiles, permissions and model aliases make it unsuitable for sealed tasks.
+The isolated `run` driver and its settings below are separate.
 
 ## Native experiment
 
@@ -56,8 +83,11 @@ an explicit `cache_creation_usd_per_million` rate. Missing cache-write pricing
 withholds the dollar estimate instead of silently charging the base input rate.
 
 Native G1 requires a real remote-dev MCP server. G2/G3 also require a real
-knowledge server; native trials initialize each required server and inspect its
-tool catalog before the model starts. Declare exact component revisions.
+knowledge server. Native trials initialize each required server and inspect its
+tool catalog before the model starts. G1 rejects observed knowledge tools
+(`kb_*`, `knowledge_*`, `query`, `explain`) even when the declared requirements
+list only remote tools. For the unified server, use its remote-only catalog
+and verify file and CLI access separately. Declare exact component revisions.
 `runtime_read_paths` must grant only the installed interpreters, libraries and
 component source needed by those commands. Do not grant a whole home directory,
 business source repository, or benchmark task tree.
@@ -125,9 +155,12 @@ tool calls/results, per-step token counters and the terminal turn reason.
 
 The outer benchmark sandbox already confines the harness process, so the DSH
 profile is launched with `DSH_PERMISSION_MODE=danger-full-access`; a nested DSH
-Seatbelt would fail on macOS. G0, G1 and G2 are supported. G3 native capture is
-unsupported for DSH because the benchmark capture adapter currently consumes
-the Codex/Claude native Stop and transcript protocols.
+Seatbelt would fail on macOS. DSH capture for G3 and capture-enabled G4
+requires a graded corpus, `capture_protocol = "graded-c6"`, an explicit
+`capture_command`, a `dsh_summary_plugin` and at least 1200 seconds for
+`capture_timeout_sec`. The completed turn must bind exactly one owned
+`session.v4.jsonl.zstd` for that session and workspace. This binding alone
+does not establish successful distillation or downstream reuse.
 
 ## Task contract
 
@@ -283,7 +316,8 @@ The `native` object accompanies the general adapter payload; the bundled
 first-party capture adapter requires it. For Claude Code it contains the actual
 `session_id`, `prompt_id`, transcript path and native Stop event path. The runner
 checks the event identity, workspace and owned transcript location before using
-the native mindie-agent-cc extractor and organizer. Kimi is not connected.
+the native mindie-agent-cc extractor and organizer. Kimi requires the owned
+session's wire transcript and matching workspace state.
 
 It must deterministically redact before saving, invoke the intended installed
 capture/indexing code, write actual Markdown into `destination`, use only

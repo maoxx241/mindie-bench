@@ -255,3 +255,14 @@ def test_dsh_step_end_with_usage_is_not_capture_ready_before_turn_end():
         2,
     )
     assert not driver.native_session_capture().capture_ready
+
+
+def test_one_missing_step_prevents_a_complete_token_total():
+    driver = DshDriver()
+    for usage in ({"outputTokens": 2}, {
+        "inputTokens": 4, "outputTokens": 6, "cacheReadTokens": 0, "cacheWriteTokens": 0,
+    }):
+        driver.consume({"type": "status", "phase": "step_end", "usage": usage}, 1, 1)
+    tokens = driver.trajectory().tokens
+    assert not tokens.complete
+    assert tokens.output == 8

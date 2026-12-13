@@ -192,6 +192,15 @@ def probe_servers(profile, group_config, read_paths, trial_dir, gateway):
                         "required MCP catalog is paginated; configure the exact component adapter"
                     )
                 tools = {tool["name"]: tool for tool in catalog["tools"]}
+                if len(tools) != len(catalog["tools"]):
+                    raise ValueError(f"MCP server {name} returned duplicate tool names")
+                if profile.fingerprint["group"] == "G1":
+                    leaked = sorted(
+                        tool for tool in tools
+                        if tool.startswith(("kb_", "knowledge_")) or tool in {"query", "explain"}
+                    )
+                    if leaked:
+                        raise ValueError(f"G1 MCP server {name} exposes knowledge tools: {leaked}")
                 required = set(spec.required_tools)
                 if not required:
                     if not supports_default_capability(spec.component, tools):

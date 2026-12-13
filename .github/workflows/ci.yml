@@ -37,7 +37,9 @@ jobs:
           python-version: '3.13'
       - if: runner.os == 'Linux'
         run: bash .github/scripts/setup_linux_sandbox.sh
-      - run: uv sync --locked --all-extras
+      # Public pull requests cannot read the optional private knowledge repositories.
+      # Keep export, capture codecs and the entire public test suite in all three jobs.
+      - run: uv sync --locked --extra export
       - run: uv run ruff check .
       - run: uv run pytest -m "not live_npu" --basetemp="${{ runner.temp }}/mb-ci"
       - run: uv run mindie-bench demo --output reports/ci-synthetic

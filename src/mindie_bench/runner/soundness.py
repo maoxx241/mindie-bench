@@ -24,9 +24,13 @@ from mindie_bench.runner.verifier import local_verifier, remote_verifier
 from mindie_bench.runner.worktree_slot import WorktreeSlot
 
 
-def check_soundness(task_root: Path, config, *, tier: str, output: Path, promote: bool = False):
+def check_soundness(
+    task_root: Path, config, *, tier: str, output: Path, promote: bool = False, recheck: bool = False
+):
     task_root = task_root.resolve(strict=True)
     output = output.resolve()
+    if recheck and (promote or output.is_relative_to(task_root)):
+        raise ValueError("recheck requires a separate output directory and cannot promote a task")
     task = TaskSpec.load(task_root, require_soundness_receipt=False)
     environment = task.environment[tier]
     patch = task_root / "oracle/gold_patch.diff"
@@ -34,7 +38,7 @@ def check_soundness(task_root: Path, config, *, tier: str, output: Path, promote
         raise ValueError("soundness requires an external gold_patch.diff")
     if promote and task.task.evidence != "candidate":
         raise ValueError("only candidate tasks can be promoted; synthetic fixtures remain synthetic")
-    output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=not recheck)
     profile = build_profile(output, task, Group.G0, config)
     slot = WorktreeSlot(environment, output / "workspace", task_root)
     remote = None
@@ -87,12 +91,15 @@ def check_soundness(task_root: Path, config, *, tier: str, output: Path, promote
                         output,
                         task.budget.verifier_timeout_sec,
                         paths,
+                        slot=slot,
                         oracle_manifest=oracle_manifest,
                         oracle_contract=task.oracle,
                         performance_contract=task.performance,
                         inference_contract=task.inference,
                     )
                 write_json(output / f"verifier_{stage}.verdict.json", record)
+                if record.get("edit_scope", {}).get("rejected"):
+                    raise ValueError(f"{stage} violates the task edit scope")
                 return value
             finally:
                 for suffix in ["stdout", "stderr", "remote.json"]:
@@ -104,6 +111,8 @@ def check_soundness(task_root: Path, config, *, tier: str, output: Path, promote
         proof["before_reward"] = before.reward
         if before.oracle_status == "oracle_tampered":
             raise ValueError("oracle_tampered cannot establish a valid failing source")
+        if before.timed_out or before.verification_status == "unsupported":
+            raise ValueError("a timeout or unsupported environment cannot establish a failing source")
         if before.reward != 0.0:
             raise ValueError("base source already passes; this is not a valid fail-to-pass task")
         if remote:
@@ -175,5 +184,5 @@ def check_soundness(task_root: Path, config, *, tier: str, output: Path, promote
             )
         manifest.write_text(text, encoding="utf-8", newline="\n")
     proof["task_sha256"] = task_hash(task_root)
-    write_json(task_root / "soundness_receipt.json", proof)
+    write_json((output if recheck else task_root) / "soundness_receipt.json", proof)
     return proof

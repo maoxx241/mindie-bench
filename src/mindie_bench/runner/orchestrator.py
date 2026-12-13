@@ -351,6 +351,7 @@ def run_trial(
                 gateway_port=gateway.port,
                 gateway_socket=gateway.unix_socket,
                 directory_watchers=config.harness.name == "kimi",
+                codex_managed_preferences=config.harness.name == "codex",
                 loopback_client_ports=(
                     getattr(native_service_instance, "ports", None) or (native_service_instance.port,)
                     if native_service_instance
@@ -499,6 +500,7 @@ def run_trial(
                         trial_dir,
                         task.budget.verifier_timeout_sec,
                         paths,
+                        slot=slot,
                         oracle_manifest=oracle_manifest,
                         oracle_contract=task.oracle,
                         performance_contract=task.performance,

@@ -96,6 +96,7 @@ class DshDriver:
         self._turn = 1
         self._tokens = [0, 0, 0, 0]
         self._usage_seen = False
+        self._usage_incomplete = False
         self._turn_usage_seen = False
         self._public_ids = set()
         self._base_command: tuple[str, ...] | None = None
@@ -216,6 +217,11 @@ class DshDriver:
                 self._turn_usage_seen = False
             elif phase == "step_end":
                 usage = event.get("usage")
+                if not isinstance(usage, dict) or not all(
+                    type(usage.get(key)) is int and usage[key] >= 0
+                    for key in ("inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens")
+                ):
+                    self._usage_incomplete = True
                 if isinstance(usage, dict):
                     values = [
                         usage.get("inputTokens", 0),
@@ -304,6 +310,6 @@ class DshDriver:
                 input_cached=self._tokens[1],
                 cache_creation=self._tokens[2],
                 output=self._tokens[3],
-                complete=True,
+                complete=not self._usage_incomplete,
             )
         return self.result

@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("mindie_knowledge")
+
 from mindie_bench.cli import main as cli_main
 from mindie_bench.evaluation.knowledge_tiered_support import (
     build_strategy_navigation_cards as _strategy_cards,

@@ -10,11 +10,7 @@ from mindie_bench.evaluation.strategy_adoption import (
     judge_continuation,
     observe_strategy_adoption,
 )
-from mindie_bench.evaluation.strategy_selection import (
-    PILOT_CASES,
-    plan_strategy_selection_cells,
-    run_strategy_selection_cell,
-)
+from mindie_bench.evaluation.strategy_selection_cases import PILOT_CASES
 from mindie_bench.models import ToolCall, Trajectory
 from mindie_bench.runner.drivers.codex import CodexDriver
 from mindie_bench.runner.strategy_continuation import ContinuationExecution
@@ -203,6 +199,12 @@ def test_missing_delivered_body_or_revision_is_incomplete_evidence(body):
 @pytest.mark.tier0
 @pytest.mark.parametrize("passed", [True, None])
 def test_cell_retains_native_observations_even_without_a_verifier_outcome(passed):
+    pytest.importorskip("mindie_knowledge")
+    from mindie_bench.evaluation.strategy_selection import (
+        plan_strategy_selection_cells,
+        run_strategy_selection_cell,
+    )
+
     cell = next(row for row in plan_strategy_selection_cells([CASE], repetitions=1)[0] if row.arm == "A")
     execution = ContinuationExecution(
         payload={}, terminal_status="pass" if passed else "infra", completed=True,

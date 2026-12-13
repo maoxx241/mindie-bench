@@ -673,14 +673,13 @@ def test_windows_pid_exit_probe_never_calls_os_kill(
     monkeypatch, handle, error, exit_code, expected
 ):
     kernel32 = _FakeKernel32(handle, error, exit_code)
-    monkeypatch.setattr(kda_build_cache.os, "name", "nt")
+    # Changing os.name globally can put a first import of ctypes on the wrong platform.
+    windows_os = SimpleNamespace(
+        name="nt", kill=lambda *args: pytest.fail("os.kill(pid, 0) must never run on Windows")
+    )
+    monkeypatch.setattr(kda_build_cache, "os", windows_os)
     monkeypatch.setattr(
         kda_build_cache, "_windows_kernel32", lambda: (kernel32, lambda: kernel32.error)
-    )
-    monkeypatch.setattr(
-        kda_build_cache.os,
-        "kill",
-        lambda *args: pytest.fail("os.kill(pid, 0) must never run on Windows"),
     )
 
     assert kda_build_cache._pid_exited(4321) is expected

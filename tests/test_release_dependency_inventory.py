@@ -6,6 +6,8 @@ import sys
 from importlib import metadata
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parents[1] / ".github/scripts/check_release_dependencies.py"
 
 
@@ -29,6 +31,7 @@ def test_same_local_source_cannot_masquerade_as_a_formal_dependency():
 
 
 def test_released_consumer_process_api_reads_the_actual_local_candidate_version():
+    pytest.importorskip("mindie_knowledge")
     from mindie_knowledge.component_runtime import read_versions
 
     assert read_versions(sys.executable, ["mindie-bench"]) == {

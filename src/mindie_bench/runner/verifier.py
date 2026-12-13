@@ -39,6 +39,7 @@ import time
 import tomllib
 from pathlib import Path
 
+from mindie_bench.evaluation.edit_scope import local_edit_scope
 from mindie_bench.evaluation.inference import validate_inference
 from mindie_bench.evaluation.oracle_freezer import (
     FrozenOracle,
@@ -70,6 +71,7 @@ from mindie_bench.runner.termination import (
     spawn_owned_popen,
     terminate_process_group,
 )
+from mindie_bench.runner.worktree_slot import WorktreeSlot
 
 
 def _local_group_running(group: int) -> bool:
@@ -266,6 +268,22 @@ def parse_verifier(
     raise ValueError("nonzero verifier without structured reward is infrastructure failure")
 
 
+def _local_interpreters() -> dict[str, Path]:
+    """Export the selected CPU runtime to judges using the generic interpreter variable too."""
+    selected: dict[str, Path] = {}
+    for key in ("MINDIE_BENCH_PYTHON", "MINDIE_BENCH_CPU_PYTHON"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            # Preserve the venv symlink. Resolving it changes sys.prefix and the installed packages.
+            path = Path(value).expanduser().absolute()
+            if not path.is_file() or not os.access(path, os.X_OK):
+                raise ValueError(f"{key} must select an executable Python interpreter")
+            selected[key] = path
+    if "MINDIE_BENCH_CPU_PYTHON" in selected:
+        selected.setdefault("MINDIE_BENCH_PYTHON", selected["MINDIE_BENCH_CPU_PYTHON"])
+    return selected
+
+
 def local_verifier(
     task_root: Path,
     workspace: Path,
@@ -274,15 +292,20 @@ def local_verifier(
     timeout: float,
     read_paths: list[Path],
     *,
+    slot: WorktreeSlot | None = None,
     oracle_manifest: FrozenOracle | None = None,
     oracle_contract: OracleContract | None = None,
     performance_contract: PerformanceContract | None = None,
     inference_contract: InferenceContract | None = None,
 ) -> tuple[VerifierResult, dict]:
+    scope = None
+    verified_task = False
     if (task_root / "task.toml").is_file():
         task = TaskSpec.model_validate(
             tomllib.loads((task_root / "task.toml").read_text(encoding="utf-8"))
         )
+        scope = local_edit_scope(task)
+        verified_task = task.task.evidence == "verified"
         oracle_contract = oracle_contract if oracle_contract is not None else task.oracle
         performance_contract = (
             performance_contract if performance_contract is not None else task.performance
@@ -304,6 +327,25 @@ def local_verifier(
         value = tampered_verdict(error)
         oracle_record.update(status="oracle_tampered", error=str(error))
         return value, dict(record, result=value.model_dump())
+    if scope is not None:
+        if (
+            slot is None
+            or slot.destination != workspace.resolve()
+            or slot.task_root.resolve() != manifest.root
+        ):
+            raise ValueError("local edit scope requires the matching controller worktree")
+        # The agent has stopped. Git metadata is removed again before candidate code is loaded.
+        changed = slot.snapshot_patch(trial_dir)
+        rejected = scope.rejected(changed)
+        record["edit_scope"] = {"changed": changed, "rejected": rejected}
+        if rejected:
+            oracle_record["after"] = check_oracle(manifest, oracle_contract)
+            oracle_record["status"] = "intact"
+            value = VerifierResult(
+                reward=0.0, oracle_status="intact",
+                failure_reason=f"Modified files outside allowed scope: {rejected}",
+            )
+            return value, dict(record, result=value.model_dump())
     trajectory_path = trial_dir / "verifier_trajectory.json"
     judge_reads = [trajectory_path] if trajectory_path.exists() else []
     nonce = secrets.token_hex(32)
@@ -318,18 +360,11 @@ def local_verifier(
         PYTHONUTF8="1",
     )
     extra_verifier_reads = []
-    for env_key in ("MINDIE_BENCH_PYTHON", "MINDIE_BENCH_CPU_PYTHON"):
-        candidate = os.environ.get(env_key, "").strip()
-        if candidate:
-            env[env_key] = candidate
-            py_path = Path(candidate).expanduser()
-            if py_path.is_file():
-                extra_verifier_reads.extend(
-                    [
-                        py_path.parent.parent.resolve(strict=True),
-                        py_path.resolve(strict=True).parent.parent,
-                    ]
-                )
+    for env_key, py_path in _local_interpreters().items():
+        env[env_key] = str(py_path)
+        extra_verifier_reads.extend(
+            [py_path.parent.parent.resolve(strict=True), py_path.resolve(strict=True).parent.parent]
+        )
     if sys.platform == "win32" and not which_native("python3", path=env.get("PATH")):
         shim_dir = profile.root / "bin"
         py_target = env.get("MINDIE_BENCH_PYTHON") or env.get("MINDIE_BENCH_CPU_PYTHON") or sys.executable
@@ -386,6 +421,10 @@ def local_verifier(
         bash_bin = resolve_git_bash(env)
         result = execute([bash_bin, str(task_root / "verifier/test.sh")], "verifier")
         record["returncode"] = result.returncode
+        if verified_task and result.returncode == 0:
+            lines = result.stdout.rstrip().splitlines()
+            if not lines or not isinstance(json.loads(lines[-1]), dict):
+                raise ValueError("verified local task requires a structured reward")
         value = parse_verifier(
             result.returncode,
             result.stdout.decode("utf-8"),
