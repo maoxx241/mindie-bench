@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from cpu_judge_fixtures import JUDGES, PINS
 from test_metrics import receipt
 
 from mindie_bench.hf_sync.exporter import export_hf, public_row
@@ -412,18 +413,12 @@ STRING_ONLY_ARTIFACTS = {
 }
 
 
-@pytest.mark.parametrize(
-    "task_id",
-    [
-        "dspark-mrv2-drafter-crash-zh-vague",
-        "mtp-draft-slot-mapping-capacity-zh-vague",
-    ],
-)
+@pytest.mark.parametrize("task_id", ["dspark", "mtp"])
 def test_behavior_verifiers_reject_string_only_artifacts(tmp_path, task_id):
     import subprocess
 
-    task = Path(__file__).resolve().parents[1] / "tasks/zh-vague" / task_id
-    for relative in tomllib.loads((task / "task.toml").read_text(encoding="utf-8"))["mindie_knowledge"]["target_files"]:
+    task = JUDGES / task_id
+    for relative in PINS[task_id]["target_files"]:
         (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / relative).write_text(STRING_ONLY_ARTIFACTS[relative], encoding="utf-8")
     bash_bin, env = _verifier_bash_env(tmp_path, tmp_path)

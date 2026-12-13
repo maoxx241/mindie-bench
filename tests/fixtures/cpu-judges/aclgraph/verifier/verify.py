@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verifier for vllm-ascend-aclgraph-capture-and-replay-zh."""
+"""Regression guard for ACL graph capture, replay and eager fallback."""
 
 from __future__ import annotations
 
