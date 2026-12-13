@@ -423,7 +423,7 @@ def engineering(task: str, workspace: Path, seed: bytes, digest: str, report: di
     and expected results live outside the submitted workspace. Only the inputs
     of the current split cross into the candidate process, via standard input.
     """
-    if not re.fullmatch(r"(performance|optimization|transfer)/[a-z][a-z0-9-]+", task):
+    if not re.fullmatch(r"(performance|optimization|transfer|field)/[a-z][a-z0-9-]+", task):
         raise ValueError("unknown engineering task")
     root = ENGINEERING / task
     path = root / "judge.py"
