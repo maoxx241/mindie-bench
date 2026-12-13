@@ -134,24 +134,11 @@ def parser():
     release.add_argument("--output", type=Path, required=True)
     release.add_argument("--python", default=sys.executable)
     collect = commands.add_parser(
-        "release-collect", help="gate product publication on exact component benchmark evidence"
+        "release-collect", help="check selected benchmark reports and runner revisions across platforms"
     )
     collect.add_argument("--manifest", type=Path, required=True)
     collect.add_argument("--input", type=Path, action="append", required=True)
     collect.add_argument("--output", type=Path, required=True)
-    value = commands.add_parser(
-        "value-collect", help="collect stable product-value tasks and component scenarios"
-    )
-    value.add_argument("--suite", type=Path, required=True)
-    value.add_argument("--manifest", type=Path, required=True)
-    value.add_argument("--output", type=Path, required=True)
-    verify_value = commands.add_parser(
-        "value-verify", help="recompute a release gate from published value observations"
-    )
-    verify_value.add_argument("--suite", type=Path, required=True)
-    verify_value.add_argument("--evidence", type=Path, required=True)
-    verify_value.add_argument("--release-manifest", type=Path)
-    verify_value.add_argument("--output", type=Path)
     replay = commands.add_parser(
         "mechanism-replay",
         help="prepare isolated learner prompt views or evaluate M1-01..M6-01 mechanism decisions",
@@ -279,36 +266,6 @@ def main(argv=None):
             write_json(args.output, result)
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0 if result["readiness"]["ready"] else 1
-        elif args.command == "value-collect":
-            from mindie_bench.value_release import collect
-
-            result = collect(suite=args.suite, manifest=args.manifest, output=args.output)
-        elif args.command == "value-verify":
-            from mindie_bench.value_release import (
-                evaluate,
-                verify_publication,
-                write_report,
-            )
-
-            result = (
-                verify_publication(
-                    suite=args.suite, evidence=args.evidence, manifest=args.release_manifest
-                )
-                if args.release_manifest
-                else evaluate(read_json(args.suite), read_json(args.evidence))
-            )
-            if not args.release_manifest:
-                from mindie_bench.value_controls import require_collector_source
-
-                result["collector_source"] = require_collector_source(result["runner_release"])
-            if args.output:
-                write_report(result, args.output)
-                if args.release_manifest:
-                    from mindie_bench.value_publish import write_component_views
-
-                    write_component_views(
-                        result, read_json(args.release_manifest), args.output / "components"
-                    )
         elif args.command == "release-run":
             from mindie_bench.release import run_release_suite
 

@@ -304,7 +304,9 @@ def test_source_mode_does_not_claim_legacy_upgrade_or_other_host(tmp_path):
         ["--host", "cc"],
         ["--host", "codex", "--scenarios", "upgrade_cutover"],
     ):
-        assert main(["host-accept", "--agent-root", str(tmp_path), *flags]) == 2
+        with pytest.raises(SystemExit) as rejected:
+            main(["host-accept", "--agent-root", str(tmp_path), *flags])
+        assert rejected.value.code == 2
 
 
 def test_agy_terminal_root_is_the_trial_after_adding_the_source(tmp_path):
