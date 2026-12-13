@@ -6,27 +6,40 @@ difficulty = "hard"
 evidence = "verified"
 cluster = "kda-varlen-chunk-state"
 role = "seed"
+
 [task.source]
-repository = "vllm-project/vllm-ascend"
-fix_commit = "4c354e13a09eebec491ba1f652eb1801fa30b86a"
-issue = "stream-c-v3-seed"
 pair_id = "kda-varlen-chunk-state"
 groups = ["G2", "G3"]
-validation_scope = "CPU tensor verification of variable-length KDA prefill chunk state recurrence with tail-chunk boundary clamping and non-multiple-of-BT sequence isolation"
+fixture = "MindIE Bench KDA CPU transfer v2. Derived from a local constructed vLLM-Ascend tensor fixture, not an upstream bug or NPU kernel."
+origin_commit = "9936a1df5c94f3b0df5630fc3b7c1139110162a7"
+origin_function = "chunk_kda_varlen_prefill_recurrence"
+origin_function_sha256 = "ee2f68e1781d84471826955bed884bc5c5a7e72b68afea8a9c49f97fc8f3e199"
+projection = "Single-function projection with checkpoint timing fault. Sibling implementation and annotations removed."
+baseline_sha256 = "5fa65cc05c4786e853516e2f674871b359192bb19e829e0701f736ade73a5382"
+validation_scope = "CPU packed KDA prefill residuals, per-chunk incoming checkpoints, final states and isolation."
+
 [mindie_knowledge]
 corpus_id = "ascend"
 knowledge_gradient = "no_hit"
 same_origin_task_hashes = []
 analogical_task_hashes = []
 target_files = ["vllm_ascend/ops/triton/kda/kda.py"]
+
 [budget]
 max_turns = 120
 max_npu_runs = 8
 timeout_sec = 600
 verifier_timeout_sec = 180
-[environment.l2]
-repo_path = "/Users/maoxx241/code/vllm-ascend"
-base_commit = "9936a1df5c94f3b0df5630fc3b7c1139110162a7"
 
-[edit_scope]
-files = ["vllm_ascend/ops/triton/kda/kda.py"]
+[environment.l2]
+repo_path = "../../../repositories/kda-seed-485ce8f1181d"
+base_commit = "485ce8f1181d024dbd1e1d9ead526b8b5668a13d"
+
+[oracle]
+protected_paths = ["baseline"]
+
+[[oracle.probes]]
+name = "kda-seed-tensor-control"
+command = ["bash", "{oracle}/verifier/test.sh", "--control"]
+expected_returncode = 0
+stdout_sha256 = "175a85bafcb21bef50db86e1810ffee17bf3dff6657d42b1566b866b6b2b69da"

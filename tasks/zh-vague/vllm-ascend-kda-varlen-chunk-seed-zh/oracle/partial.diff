@@ -1,0 +1,13 @@
+diff --git a/vllm_ascend/ops/triton/kda/kda.py b/vllm_ascend/ops/triton/kda/kda.py
+index 980af9b..32556bb 100644
+--- a/vllm_ascend/ops/triton/kda/kda.py
++++ b/vllm_ascend/ops/triton/kda/kda.py
+@@ -52,7 +52,7 @@ def chunk_kda_varlen_prefill_recurrence(
+         num_chunks = cdiv(seq_len, chunk_size)
+         for chunk_idx in range(num_chunks):
+             c_start = bos + chunk_idx * chunk_size
+-            c_end = min(c_start + chunk_size, T_total)
++            c_end = min(c_start + chunk_size, eos)
+ 
+             k_c = k[0, c_start:c_end].to(torch.float32)
+             v_c = v[0, c_start:c_end].to(torch.float32)
