@@ -192,6 +192,7 @@ def test_fixture_only_solution_cannot_pass_hidden_inputs(tmp_path, task):
 @pytest.mark.parametrize("arm", ["public/solution", "gold", "equivalent", "partial", "wrong"])
 @pytest.mark.parametrize("task", [
     "performance/rank-wait", "field/service-17", "field/service-28", "field/service-41", "field/service-33",
+    "field/service-16", "field/service-44", "field/service-55", "field/service-62",
 ])
 def test_external_engineering_controls(task, arm, tmp_path):
     root = SCRIPT.parents[2] / "benchmarks/engineering" / task

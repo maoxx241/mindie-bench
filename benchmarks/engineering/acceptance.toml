@@ -1,0 +1,19 @@
+# Controller only. Candidates see a single symptom, the authorized environment and budget.
+[replay]
+functional = ["service-44"]
+performance = ["service-16", "service-55", "service-62"]
+accuracy = ["service-28", "service-33"]
+budget_seconds = 900
+groups = ["G0", "G2"]
+tools_only = ["service-16", "service-28"]
+repetitions = 2
+
+[controls]
+functional = ["service-17"]
+performance = ["service-41"]
+
+[hardware]
+performance = ["qwen4_pd_decode"]
+protocol = "qwen4-a3-config-2"
+budget_seconds = 14400
+metric = "delivered_decode_tokens_per_second_per_leased_physical_card"
