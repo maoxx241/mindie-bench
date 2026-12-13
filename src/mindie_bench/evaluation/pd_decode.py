@@ -12,7 +12,15 @@ import argparse
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, computed_field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    computed_field,
+    model_validator,
+)
 
 BUDGET_NS = 14_400 * 10**9
 ID = Annotated[str, Field(min_length=1, pattern=r"^\S+$")]
@@ -23,6 +31,34 @@ Tokens = tuple[NonNegativeInt, ...]
 
 class Record(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
+
+
+class Driver(Record):
+    """One host's installed HDK and the running versions reported by host and container."""
+
+    sku: str = Field(pattern=r"^Ascend(910_[0-9]+|950(DT|PR)_[0-9]+)$")
+    release: str = Field(pattern=r"^\d+\.\d+\.[a-zA-Z0-9.]+$")
+    build: str = Field(pattern=r"^V\d+R\d+C\d+SPC\d+B\d+$")
+    firmware: str = Field(pattern=r"^\d+(\.\d+)+$")
+    host_driver: ID
+    container_driver: ID
+
+    @model_validator(mode="after")
+    def admit(self) -> Driver:
+        if self.release != self.host_driver or self.release != self.container_driver:
+            raise ValueError("installed, host and container drivers disagree")
+        # The A3 timing fleet is pinned separately from A5. 26.1.1 can report
+        # healthy devices while introducing a large ACLGraph replay stall.
+        if self.sku.startswith("Ascend910_") and (self.release, self.build) != (
+            "26.2.rc1", "V100R001C12SPC001B242",
+        ):
+            raise ValueError("unapproved A3 timing driver")
+        return self
+
+
+class Deployment(Record):
+    prefill: Driver
+    decode: Driver
 
 
 class Request(Record):
@@ -41,6 +77,7 @@ class Plan(Record):
     """Frozen by the controller before granting access to the development service."""
 
     decode_host: ID
+    deployment: Deployment
     leased_physical_cards: Cards
     blocks: tuple[Block, ...] = Field(min_length=6, max_length=6)
 
@@ -63,6 +100,7 @@ class Delivery(Record):
 class Observation(Record):
     key: ID
     decode_host: ID
+    deployment: Deployment
     active_physical_cards: Cards
     released_ns: NonNegativeInt
     deliveries: tuple[Delivery, ...]
@@ -104,6 +142,8 @@ def score(plan: Plan, trial: Trial) -> Score:
     elapsed = tokens = 0
     previous_end = trial.sealed_ns
     for block, run in zip(plan.blocks, trial.blocks, strict=True):
+        if run.deployment != plan.deployment:
+            raise ValueError("Prefill or Decode hardware changed after admission")
         if run.key != block.key or run.released_ns < previous_end:
             raise ValueError("wrong block order or overlapping measurement windows")
         active = set(run.active_physical_cards)

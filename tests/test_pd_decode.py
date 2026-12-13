@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 
@@ -15,7 +16,12 @@ SECOND = 10**9
 
 def example():
     """Two concurrent streams per block. Only two of four leased cards are active."""
-    plan = dict(decode_host="d1", leased_physical_cards=[0, 1, 2, 3], blocks=[])
+    driver = dict(
+        sku="Ascend910_9362", release="26.2.rc1", build="V100R001C12SPC001B242", firmware="9.2.0.2.200",
+        host_driver="26.2.rc1", container_driver="26.2.rc1",
+    )
+    deployment = dict(prefill=driver.copy(), decode=driver.copy())
+    plan = dict(decode_host="d1", deployment=deployment, leased_physical_cards=[0, 1, 2, 3], blocks=[])
     trace = dict(
         opened_ns=100,
         sealed_ns=100 + 14400 * SECOND,
@@ -46,7 +52,7 @@ def example():
             ))
         plan["blocks"].append(dict(key=key, requests=requests))
         trace["blocks"].append(dict(
-            key=key, decode_host="d1", active_physical_cards=[0, 1],
+            key=key, decode_host="d1", deployment=copy.deepcopy(deployment), active_physical_cards=[0, 1],
             released_ns=start, deliveries=deliveries[::-1],
         ))
         start += 100 * SECOND
@@ -64,6 +70,37 @@ def test_wall_clock_excludes_inter_block_gaps_and_counts_all_leased_cards():
     assert result.elapsed_ns == sum(range(2, 8)) * SECOND
     assert result.physical_cards == 4
     assert result.tokens_per_second_per_card == 0.5
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("change", [
+    dict(release="26.1.1", host_driver="26.1.1", container_driver="26.1.1"),
+    dict(build="V100R001C10SPC009B220"),
+    dict(host_driver="26.1.1"), dict(container_driver="26.1.1"), dict(host_driver="UNKNOWN"),
+])
+def test_pinning_a_bad_or_contradictory_driver_cannot_make_it_eligible(role, change):
+    plan, trace = example()
+    plan["deployment"][role].update(change)
+    for block in trace["blocks"]:
+        block["deployment"][role].update(change)
+    with pytest.raises(ValidationError):
+        calculate(plan, trace)
+
+
+def test_driver_is_required_every_block_and_a5_uses_its_own_frozen_stack():
+    plan, trace = example()
+    a5 = dict(sku="Ascend950DT_9582", release="25.6.rc3", build="V100R001C12SPC103B201",
+              firmware="9.2.0.103.201", host_driver="25.6.rc3", container_driver="25.6.rc3")
+    plan["deployment"]["prefill"] = a5
+    for block in trace["blocks"]:
+        block["deployment"]["prefill"] = a5.copy()
+    assert calculate(plan, trace).tokens == 54
+    trace["blocks"][-1]["deployment"]["prefill"]["firmware"] = "9.2.0.103.202"
+    with pytest.raises(ValueError, match="changed after admission"):
+        calculate(plan, trace)
+    del trace["blocks"][-1]["deployment"]
+    with pytest.raises(ValidationError):
+        calculate(plan, trace)
 
 
 @pytest.mark.parametrize(("field", "value"), [

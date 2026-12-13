@@ -11,6 +11,14 @@
 
 ## 计时和排名
 
+### 驱动准入
+
+每次租约开始和每个计分块均从可信控制器读取 P 与 D 的实际设备信息。核对宿主 `driver/version.info` 的 `Version` 与 `Innerversion`、宿主和容器 `npu-smi info` 右侧的 `Version:` 字段及逐 Die 的板载固件。左侧 `npu-smi` 版本只标识工具。保留原始日志，驱动不一致、设备混用、进程清单不完整或运行时证据缺失时停测。确认设备健康后还须执行图回放探针和原版 A/A。
+
+本轮 A3 沿用 MindIE-Agent L4 计时矩阵的 `26.2.rc1 / V100R001C12SPC001B242`。已知 `26.1.1 / V100R001C10SPC009B220` 存在 ACLGraph 等待异常，禁止用于计时，也不得减去常数补偿。升级版本需先独立验证，再更新固定版本和对照。A5 遵守自身的准入矩阵，离线计分器只核对其版本一致性。
+
+### 计算口径
+
 裁判对六个独立负载块各测原版和冻结候选，交替 AB、BA 各三对。每块预热后，固定生产者准备好首批 KV，裁判在释放第一批请求给 D **之前**开启时钟。计到该块最后一个完整响应抵达。后续传输、排队、批间空隙、重调度与排空都计时。所有客户端事件使用同一控制器单调时钟，禁止跨机相减。常驻压力下保留完整到达序列，严禁事后挑窗口。
 
 ```text
@@ -42,6 +50,7 @@ uv run --locked python -m mindie_bench.evaluation.pd_decode \
 
 - `plan.json` 由裁判从冻结的租约和请求清单生成。写入 `decode_host`、`leased_physical_cards` 和按执行顺序排列的六个 `blocks`。每块有 `key` 和 `requests`。每请求包含块内唯一的 `key`、`prompt_sha256`、总输出长度 `output_tokens` 和固定 P 生成长度 `prefill_output_tokens`。
 - `trace.json` 从独立运行记录生成。写入 `opened_ns`、`sealed_ns`、`submitted_sha256`、`evaluated_sha256` 和六个 `blocks`。两个摘要各自绑定源码和配置。每块包含 `key`、`decode_host`、`active_physical_cards`、`released_ns` 和 `deliveries`。
+- `plan.json` 顶层与 `trace.json` 每个块都要写入 `deployment`，其中 `prefill` 和 `decode` 各含 `sku`、`release`、`build`、`firmware`、`host_driver` 和 `container_driver`。旧记录缺少这些证据时不产生排名。各端分别核实，不能把计划值直接复制为实测值。
 - 每条交付按 `key`、`prompt_sha256` 连接 P 端的 `prefill_ids`、D 端的 `committed_decode_ids`、完整客户端 `client_ids`，以及 `kv_sent_bytes`、`kv_received_bytes`、`local_prefill_tokens`、`client_finished_ns` 和 `finish_reason`。传输字节统一取同一层的有效 KV 载荷，不含协议开销。定长计分请求必须以 `length` 结束。记录缺失时不能填默认值。
 
 ## PD 交接边界

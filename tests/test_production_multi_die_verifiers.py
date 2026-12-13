@@ -27,6 +27,7 @@ from mindie_bench.runner.host_platform import (
     write_command_alias,
     write_executable_shim,
 )
+from mindie_bench.runner.verifier import parse_verifier
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TASKS_ROOT = REPO_ROOT / "tasks/production-multi-die"
@@ -130,12 +131,14 @@ def test_dual_die_unpatched_and_patched_workspaces_are_distinguished(tmp_path):
     assert before.returncode == 1
     assert before_payload["reward"] == 0.0
     assert before_payload["failure_reason"].startswith("source_missing:")
+    assert parse_verifier(before.returncode, before.stdout).verification_status == "failed"
 
     _apply_dual_patch(workspace)
     after, after_payload = _run_verifier(DUAL, workspace, fake_bin)
     assert after.returncode == 1
     assert after_payload["reward"] == 0.0
     assert after_payload["failure_reason"].startswith("unsupported:")
+    assert parse_verifier(after.returncode, after.stdout).verification_status == "unsupported"
     detail = json.loads(
         [line for line in after.stderr.splitlines() if line.strip()][-1]
     )
@@ -299,7 +302,20 @@ def _failed_runtime_receipt(error: str | None = None) -> dict:
                 "device_phy_ids": [0, 1],
                 "errors": [error, error],
                 "rank_outputs": ranks,
-            }
+            },
+            "negative_control": {
+                "status": "failed",
+                "role": "negative_control",
+                "production_path": False,
+                "negative_control": True,
+                "device_phy_ids": [1, 2],
+                "errors": [error, error],
+                "rank_outputs": [
+                    dict(row, role="negative_control", production_path=False,
+                         negative_control=True, guard={"observed": "rejected"})
+                    for row in ranks
+                ],
+            },
         },
         "shm": {"available": True, "residuals": []},
         "errors": [error, error],
@@ -399,23 +415,22 @@ def test_dual_die_judge_classifies_only_the_observed_cann_capability_gap():
     }
     assert judge.runtime_unsupported_reason(failed_cleanup) is None
 
-    negative_guard = _failed_runtime_receipt()
-    negative_guard["measurements"]["negative_control"] = {
-        "role": "negative_control",
-        "production_path": False,
-        "negative_control": True,
-        "status": "failed",
-        "rank_outputs": [
-            {
-                "role": "negative_control",
-                "guard": {"observed": "accepted"},
-                "cleanup": {"status": "ok"},
-                "error": "candidate guard accepted cross-package",
-            }
-            for _ in range(2)
-        ],
-    }
-    assert judge.runtime_unsupported_reason(negative_guard) is None
+    for defect in (
+        {"guard": {"observed": "accepted"}},
+        {"guard": None},
+        {"cleanup": {"status": "failed"}},
+        {"error": "RuntimeError: HCCL bootstrap timeout"},
+        {"rank": 1},
+    ):
+        negative = _failed_runtime_receipt()
+        negative["measurements"]["negative_control"]["rank_outputs"][0].update(defect)
+        assert judge.runtime_unsupported_reason(negative) is None
+    partial = _failed_runtime_receipt()
+    del partial["measurements"]["negative_control"]
+    assert judge.runtime_unsupported_reason(partial) is None
+    dirty = _failed_runtime_receipt()
+    dirty["shm"]["residuals"] = ["hccl_unreleased"]
+    assert judge.runtime_unsupported_reason(dirty) is None
 
     missing_operator = _failed_runtime_receipt(
         "AttributeError: module 'torch_npu' has no attribute 'npu_mm_all_reduce_base'"
@@ -446,6 +461,32 @@ def test_dual_die_judge_maps_the_cann_gap_to_unsupported_with_raw_error(tmp_path
     assert message.startswith("unsupported:matmul_all_reduce_kernel_unavailable")
     assert "does not support opType [MatmulAllReduce]" in message
     assert caught.value.workload_receipt["status"] == "failed"
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize(
+    "exit_code, status, reason, unsupported",
+    [
+        (3, "unsupported", "unsupported:npu_runtime_unavailable: no torch_npu", True),
+        (3, "failed", "unsupported:npu_runtime_unavailable: no torch_npu", False),
+        (1, "unsupported", "unsupported:npu_runtime_unavailable: no torch_npu", False),
+        (3, "unsupported", "unsupported:guard_rejected", False),
+    ],
+)
+def test_dual_die_rejects_contradictory_runtime_statuses(
+    tmp_path, monkeypatch, exit_code, status, reason, unsupported,
+):
+    judge = _load_module(DUAL / "verifier/production_judge.py", "dual_die_runtime_status")
+
+    def fake_run(command, **kwargs):
+        config = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+        receipt = {key: config[key] for key in ("task_id", "schema", "nonce")}
+        receipt.update(status=status, reason=reason)
+        return subprocess.CompletedProcess(command, exit_code, json.dumps(receipt), "")
+
+    monkeypatch.setattr(judge.subprocess, "run", fake_run)
+    with pytest.raises(judge.Unsupported if unsupported else judge.WorkloadFailed):
+        judge.run_workload(tmp_path, (0, 1, 2, 3), (0, 1), (1, 2))
 
 
 @pytest.mark.tier0
@@ -552,6 +593,8 @@ def test_dual_die_judge_parses_a3_phy_ids_and_selects_real_pairs():
 +===========================+===============+======================+
 | No running processes found in NPU 0                              |
 +===========================+===============+======================+
+| No running processes found in NPU 1                              |
++===========================+===============+======================+
 """
     dies = judge.parse_npu_smi(capture)
     assert sorted(dies) == [0, 1, 2, 3]
@@ -564,6 +607,20 @@ def test_dual_die_judge_parses_a3_phy_ids_and_selects_real_pairs():
         judge.select_pairs([1, 0, 2, 3], dies)
     with pytest.raises(judge.Unsupported, match="lease_visible_order_not_tp2_aligned"):
         judge.select_pairs([0, 2, 1, 3], dies)
+    for truncated, missing_phy in (
+        (capture.split("Process id")[0], 0),
+        (capture.split("No running processes found in NPU 1")[0], 2),
+        (capture.split("No running processes found in NPU 1")[0] + "No running processes found in NPU 1", 2),
+    ):
+        with pytest.raises(judge.Unsupported, match=f"leased_die_process_state_unknown:{missing_phy}"):
+            judge.select_pairs([0, 1, 2, 3], judge.parse_npu_smi(truncated))
+    # A process on either chip excludes the package, even if an idle line also appears.
+    occupied = capture + "| 1     1                 | 12345         | VLLMWorker_DP       | 55063 |\n"
+    with pytest.raises(judge.Unsupported, match="leased_die_busy:2:npu-process"):
+        judge.select_pairs([0, 1, 2, 3], judge.parse_npu_smi(occupied))
+    inconsistent = capture.replace("0     2 ", "1     2 ")
+    with pytest.raises(judge.Unsupported, match="inconsistent_a3_die_mapping:2"):
+        judge.select_pairs([0, 1, 2, 3], judge.parse_npu_smi(inconsistent))
     dies[2]["busy"] = True
     with pytest.raises(judge.Unsupported, match="leased_die_busy"):
         judge.select_pairs([0, 1, 2, 3], dies)
@@ -616,6 +673,7 @@ def test_private_oracle_bundle_runs_without_environment_fixture(tmp_path):
     )
     assert payload["reward"] == 0.0
     assert payload["failure_reason"].startswith("unsupported:npu_smi_unavailable")
+    assert parse_verifier(completed.returncode, completed.stdout).verification_status == "unsupported"
 
 
 @pytest.mark.tier1
@@ -682,6 +740,12 @@ def test_unsupported_private_bundles_fail_closed_without_model_or_peer(tmp_path,
     )
     assert payload["reward"] == 0.0
     assert payload["failure_reason"].startswith("unsupported:")
+    assert parse_verifier(completed.returncode, completed.stdout).verification_status == "unsupported"
+    # Missing candidate source is still a business failure, even without the runtime.
+    (workspace / target_files[0]).unlink()
+    failed, source_error = _run_verifier(task, workspace, fake_bin)
+    assert source_error["failure_reason"].startswith("source_missing:")
+    assert parse_verifier(failed.returncode, failed.stdout).verification_status == "failed"
 
 
 
