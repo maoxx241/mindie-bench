@@ -1,4 +1,4 @@
-"""CPU-only controls for EP2 and GDN. Never issue a hardware verdict here.
+"""CPU-only controls for tensor planners and engineering repairs. Never issue a hardware verdict here.
 
 Invoke from the controller's trusted PyTorch interpreter with -I -B.
 The candidate process sees a single standard-library script and its inputs.
@@ -13,8 +13,10 @@ import itertools
 import json
 import os
 import random
+import re
 import runpy
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -24,6 +26,7 @@ from pathlib import Path
 
 TASKS = Path(__file__).resolve().parents[1]
 RECIPES = {"ep2": TASKS / "distributed/a3_ep2", "gdn": TASKS / "native/a3_gdn_window"}
+ENGINEERING = TASKS.parent / "benchmarks/engineering"
 FILES = {"ep2": "route.py", "gdn": "window.py"}
 OUTPUT_BYTES = 262144
 
@@ -73,14 +76,16 @@ root = pathlib.Path.cwd()
 assert (root / sys.argv[1]).read_bytes() == b'probe'
 try:
     (root / 'private').read_bytes()
-except PermissionError:
+except (PermissionError, FileNotFoundError):
     pass
 else:
     raise RuntimeError('private data readable')
 try:
     (root / 'new').write_bytes(b'probe')
-except PermissionError:
-    pass
+except OSError as exc:
+    import errno
+    if exc.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+        raise
 else:
     raise RuntimeError('unexpected write access')
 print(json.dumps(['isolated']))
@@ -90,6 +95,14 @@ RUN = """
 import runpy,sys
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+SOLVE = """
+import json, runpy, sys
+solve = runpy.run_path(sys.argv[1])["solve"]
+cases = json.load(sys.stdin)
+print(json.dumps([solve(case) for case in cases], allow_nan=False, separators=(",", ":")))
 """
 
 
@@ -112,19 +125,40 @@ def policy(exe: Path, source: Path) -> str:
     ]) + "\n"
 
 
-def sandboxed(name: str, source: bytes, requests: list[dict]) -> list:
-    if sys.platform != "darwin" or not sys.flags.isolated or not sys.dont_write_bytecode:
-        raise RuntimeError("macOS sandbox and controller Python -I -B required")
+def isolated_command(exe: Path, entry: Path) -> tuple[list[str], dict[str, str]]:
+    root = entry.parent
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root)}
+    if sys.platform == "darwin":
+        profile = root / "read.sb"
+        profile.write_text(policy(exe, entry), encoding="utf-8")
+        prefix = ["/usr/bin/sandbox-exec", "-f", str(profile)]
+    else:
+        bwrap = shutil.which("bwrap")
+        if not bwrap:
+            raise RuntimeError("Linux requires bubblewrap for isolated CPU grading")
+        runtime = Path(sys.base_prefix).resolve()
+        if runtime == Path("/") or not exe.is_relative_to(runtime) or root.is_relative_to(runtime):
+            raise RuntimeError("expected a distinct, isolated Python installation")
+        env.update(HOME="/work", TMPDIR="/work", LD_LIBRARY_PATH=str(runtime / "lib"))
+        prefix = [bwrap, "--die-with-parent", "--unshare-all", "--new-session", "--cap-drop", "ALL"]
+        for directory in sorted({Path("/usr/lib"), Path("/lib"), Path("/lib64"), runtime}):
+            if directory.exists():
+                prefix.extend(["--ro-bind", str(directory), str(directory)])
+        prefix.extend(["--dir", "/work", "--ro-bind", str(entry), "/work/" + entry.name,
+                       "--remount-ro", "/work", "--chdir", "/work", "--"])
+    return [*prefix, str(exe), "-I", "-S", "-B", "-c"], env
+
+
+def sandboxed(name: str, source: bytes, requests: list[dict], *, solve: bool = False) -> list:
+    if sys.platform not in {"darwin", "linux"} or not sys.flags.isolated or not sys.dont_write_bytecode:
+        raise RuntimeError("macOS sandbox or Linux bubblewrap and controller Python -I -B required")
     exe = Path(sys.executable).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="packed-planner-") as tmp:
         root = Path(tmp).resolve()
         entry = root / name
-        profile = root / "read.sb"
-        profile.write_text(policy(exe, entry), encoding="utf-8")
         (root / "private").write_bytes(secrets.token_bytes(32))
         entry.write_bytes(b"probe")
-        cmd = ["/usr/bin/sandbox-exec", "-f", str(profile), str(exe), "-I", "-S", "-B", "-c"]
-        env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root)}
+        cmd, env = isolated_command(exe, entry)
         probe = subprocess.run(
             [*cmd, BOOT + CHECK, name], cwd=root, env=env, check=False, timeout=5,
             stdin=subprocess.DEVNULL, capture_output=True,
@@ -135,7 +169,7 @@ def sandboxed(name: str, source: bytes, requests: list[dict]) -> list:
         with tempfile.TemporaryFile(dir=root) as out:
             try:
                 proc = subprocess.run(
-                    [*cmd, BOOT + RUN, name], cwd=root, env=env, timeout=6, start_new_session=True,
+                    [*cmd, BOOT + (SOLVE if solve else RUN), name], cwd=root, env=env, timeout=6, start_new_session=True,
                     input=json.dumps(requests).encode(), stdout=out, stderr=subprocess.DEVNULL,
                 )
             except subprocess.TimeoutExpired as exc:
@@ -382,9 +416,51 @@ def evaluate(task: str, workspace: Path, seed: bytes, report: dict) -> None:
         raise Rejected("integer plan or CPU tensor mismatch")
 
 
+def engineering(task: str, workspace: Path, seed: bytes, digest: str, report: dict) -> None:
+    """Run both fixed regressions and a second, privately seeded workload.
+
+    The controller supplies the digest from its admission manifest. Both inputs
+    and expected results live outside the submitted workspace. Only the inputs
+    of the current split cross into the candidate process, via standard input.
+    """
+    if not re.fullmatch(r"(performance|optimization|transfer)/[a-z][a-z0-9-]+", task):
+        raise ValueError("unknown engineering task")
+    root = ENGINEERING / task
+    path = root / "judge.py"
+    if path.resolve() != path or path.is_relative_to(workspace) or sha(path.read_bytes()) != digest:
+        raise RuntimeError("unbound engineering oracle")
+    oracle = runpy.run_path(str(path))
+    fixed = oracle["cases"]()
+    if not fixed or len({json.dumps(item, sort_keys=True) for item in fixed}) != len(fixed):
+        raise RuntimeError("empty or repeated regression cases")
+    rng = random.Random(hashlib.sha256(seed + task.encode()).digest())
+    hidden = [oracle["_trace"](value) for value in rng.sample(range(1 << 31), 24)]
+    source = source_bytes(workspace, "solution.py")
+    report.update(
+        source_sha256=sha(source), oracle_sha256=digest, seed_sha256=sha(seed),
+        cases_sha256=sha(json.dumps([fixed, hidden], sort_keys=True, allow_nan=False).encode()),
+    )
+    try:
+        for name, cases in (("regression", fixed), ("holdout", hidden)):
+            predictions = sandboxed("solution.py", source, cases, solve=True)
+            passed = 0
+            for case, prediction in zip(cases, predictions, strict=True):
+                accepted = oracle["verify"](case, prediction)
+                if type(accepted) is not bool:
+                    raise RuntimeError("expected a boolean from the engineering verifier")
+                passed += int(accepted)
+            report["metrics"][name] = dict(correct=passed, count=len(cases), passed=passed == len(cases))
+    finally:
+        if path.resolve() != path or sha(path.read_bytes()) != digest:
+            raise RuntimeError("engineering oracle changed")
+    if not all(row["passed"] for row in report["metrics"].values()):
+        raise Rejected("incorrect engineering result")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", choices=FILES, required=True)
+    parser.add_argument("--task", required=True, help="ep2, gdn or a family/task engineering identifier")
+    parser.add_argument("--oracle-sha256", help="independently pinned engineering judge digest")
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--seed-file", type=Path)
     parser.add_argument("--report", type=Path)
@@ -393,6 +469,7 @@ def main() -> int:
     workspace = args.workspace.resolve()
     report = dict(task=args.task, npu_runs=0, physical_evidence=False, metrics={},
                   judge_sha256=sha(Path(__file__).read_bytes()))
+    scope = "cpu_tensor_correctness" if args.task in FILES else "cpu_engineering_correctness"
     out = None
     try:
         if args.workspace.is_symlink() or not workspace.is_dir():
@@ -403,11 +480,14 @@ def main() -> int:
             fd = os.open(args.report, os.O_CREAT | os.O_WRONLY | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             out = os.fdopen(fd, "w", encoding="utf-8")
         seed = seed_bytes(args.seed_file, workspace)
-        evaluate(args.task, workspace, seed, report)
-        result = dict(reward=1.0, validation_scope="cpu_tensor_correctness", verification_status="completed")
+        if args.task in FILES:
+            evaluate(args.task, workspace, seed, report)
+        else:
+            engineering(args.task, workspace, seed, args.oracle_sha256, report)
+        result = dict(reward=1.0, validation_scope=scope, verification_status="completed")
         status, code = "completed_pass", 0
     except Rejected as exc:
-        result = dict(reward=0.0, validation_scope="cpu_tensor_correctness",
+        result = dict(reward=0.0, validation_scope=scope,
                       verification_status="failed", failure_reason=str(exc))
         status, code = "completed_fail", 1
     except Exception as exc:

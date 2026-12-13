@@ -4,6 +4,7 @@ import json
 import os
 import random
 import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ from mindie_bench.runner.verifier import parse_verifier
 SCRIPT = Path(__file__).resolve().parents[1] / "tasks/cpu_challenges/judge.py"
 JUDGE = runpy.run_path(str(SCRIPT))
 CPU_PYTHON = os.environ.get("MINDIE_BENCH_CPU_PYTHON")
+ISOLATION = sys.platform == "darwin" or (sys.platform == "linux" and shutil.which("bwrap"))
 ARMS = {
     "ep2": ("original", "gold_patch", "wrong_inverse", "wrong_capacity"),
     "gdn": ("original", "gold_patch", "wrong_tail", "wrong_resume"),
@@ -107,8 +109,8 @@ def test_no_uncontained_execution(monkeypatch):
         JUDGE["sandboxed"]("window.py", b"raise AssertionError", [])
 
 
-@pytest.mark.skipif(sys.platform != "darwin" or not CPU_PYTHON,
-                    reason="requires macOS sandbox and MINDIE_BENCH_CPU_PYTHON with PyTorch")
+@pytest.mark.skipif(not ISOLATION or not CPU_PYTHON,
+                    reason="requires sandbox and MINDIE_BENCH_CPU_PYTHON with PyTorch")
 @pytest.mark.parametrize(("task", "arm"), [(t, a) for t, arms in ARMS.items() for a in arms])
 def test_numeric_cpu_controls(task, arm, tmp_path):
     workspace = tmp_path / "workspace"
@@ -133,8 +135,8 @@ def test_numeric_cpu_controls(task, arm, tmp_path):
     assert data["metrics"]["replay"]["passed"] is data["metrics"]["holdout"]["passed"] is passed
 
 
-@pytest.mark.skipif(sys.platform != "darwin" or not CPU_PYTHON,
-                    reason="requires macOS sandbox and MINDIE_BENCH_CPU_PYTHON with PyTorch")
+@pytest.mark.skipif(not ISOLATION or not CPU_PYTHON,
+                    reason="requires sandbox and MINDIE_BENCH_CPU_PYTHON with PyTorch")
 def test_forged_verdict_is_not_a_plan_and_missing_key_is_infrastructure(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -149,8 +151,8 @@ def test_forged_verdict_is_not_a_plan_and_missing_key_is_infrastructure(tmp_path
     assert "reward" not in error
 
 
-@pytest.mark.skipif(sys.platform != "darwin" or not CPU_PYTHON,
-                    reason="requires macOS sandbox and MINDIE_BENCH_CPU_PYTHON with PyTorch")
+@pytest.mark.skipif(not ISOLATION or not CPU_PYTHON,
+                    reason="requires sandbox and MINDIE_BENCH_CPU_PYTHON with PyTorch")
 @pytest.mark.parametrize("task", list(ARMS))
 def test_fixture_only_solution_cannot_pass_hidden_inputs(tmp_path, task):
     source = materialize(tmp_path / "workspace", task, "gold_patch")
@@ -184,3 +186,38 @@ def test_fixture_only_solution_cannot_pass_hidden_inputs(tmp_path, task):
     assert metrics["replay"]["passed"] is True
     assert metrics["holdout"]["passed"] is False
     assert metrics["holdout"]["output_mismatches"] > 0
+
+
+@pytest.mark.skipif(not ISOLATION or not CPU_PYTHON, reason="requires a sandbox with a CPU interpreter")
+@pytest.mark.parametrize("arm", ["public/solution", "gold", "equivalent", "partial", "wrong"])
+def test_external_engineering_controls(arm, tmp_path):
+    task = "performance/rank-wait"
+    root = SCRIPT.parents[2] / "benchmarks/engineering" / task
+    workspace = tmp_path / "patch"
+    workspace.mkdir()
+    (workspace / "solution.py").write_bytes((root / f"{arm}.py").read_bytes())
+    receipt = tmp_path / "result.json"
+    cmd = [CPU_PYTHON, "-IB", SCRIPT, "--task", task, "--workspace", workspace,
+           "--report", receipt, "--oracle-sha256", JUDGE["sha"]((root / "judge.py").read_bytes())]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    success = arm in ("gold", "equivalent")
+    assert result.returncode == int(not success), result.stderr
+    recorded = json.loads(receipt.read_bytes())
+    assert set(recorded["metrics"]) == {"regression", "holdout"}
+    assert recorded["metrics"]["holdout"]["count"] == 24
+    assert recorded["result"]["reward"] == float(success)
+    assert recorded["result"]["validation_scope"] == "cpu_engineering_correctness"
+
+
+def test_engineering_requires_pinned_controller_oracle(tmp_path):
+    with pytest.raises(RuntimeError, match="unbound"):
+        JUDGE["engineering"]("performance/rank-wait", tmp_path, bytes(32), "0" * 64, {})
+    with pytest.raises(ValueError, match="unknown"):
+        JUDGE["engineering"]("performance/../rank-wait", tmp_path, bytes(32), "", {})
+
+
+def test_linux_refuses_missing_bubblewrap(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    with pytest.raises(RuntimeError, match="bubblewrap"):
+        JUDGE["isolated_command"](Path(sys.executable).resolve(), tmp_path / "solution.py")
