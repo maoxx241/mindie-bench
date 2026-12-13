@@ -1,0 +1,34 @@
+{
+  "service": "vLLM-Ascend",
+  "workload": "MoE inference",
+  "launcher": "vllm serve",
+  "runs": [
+    {
+      "nodes": 2,
+      "node_rank": 1,
+      "headless": true,
+      "env": {"DYNAMIC_EPLB": "true"},
+      "status": "worker failed before readiness",
+      "stderr_tail": [
+        "multiprocessing.managers.BaseManager.start",
+        "multiprocessing.process.BaseProcess.start",
+        "AssertionError: daemonic processes are not allowed to have children"
+      ]
+    },
+    {
+      "nodes": 2,
+      "node_rank": 1,
+      "headless": true,
+      "env": {"DYNAMIC_EPLB": "false"},
+      "status": "ready"
+    },
+    {
+      "nodes": 1,
+      "node_rank": 0,
+      "headless": false,
+      "env": {"DYNAMIC_EPLB": "true"},
+      "status": "ready"
+    }
+  ],
+  "deployment": {"required": "dual-node with dynamic expert load balancing"}
+}
