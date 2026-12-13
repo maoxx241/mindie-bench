@@ -128,7 +128,7 @@ def test_g0_manifest_pairs_aicore_objects_with_aicpu_json_and_clean_configs(tmp_
     result = runner.verify_g0_artifact_and_contract(
         G0Spec(
             contract_tests=(
-                GateCommand(("python3", "-c", "print('CPU_CONTRACT_OK')"),
+                GateCommand((sys.executable, "-I", "-S", "-c", "print('CPU_CONTRACT_OK')"),
                             timeout_sec=5, expect_stdout=("CPU_CONTRACT_OK",)),
             ),
             manifests=(manifest,),
@@ -136,7 +136,9 @@ def test_g0_manifest_pairs_aicore_objects_with_aicpu_json_and_clean_configs(tmp_
             ldd_targets=(str(library),),
         )
     )
-    assert result.state is GateState.COMPLETED, result.to_dict()
+    assert result.state is GateState.COMPLETED, [
+        stage for stage in result.stages if stage.state is not GateState.COMPLETED
+    ]
     assert result.timeout_plan["outer_timeout_sec"] == pytest.approx(
         result.timeout_plan["inner_stage_budget_sec"] + 5.0
     )
@@ -200,7 +202,7 @@ def test_g0_missing_contract_or_timeout_stays_visible(tmp_path):
     timed = QualificationGateRunner().verify_g0_artifact_and_contract(
         G0Spec(
             contract_tests=(
-                GateCommand(("python3", "-c", "import time; time.sleep(3)"), timeout_sec=0.2),
+                GateCommand((sys.executable, "-I", "-S", "-c", "import time; time.sleep(3)"), timeout_sec=0.2),
             ),
             stage_budgets={"contract": 1.0, "artifacts": 1.0},
         )
@@ -334,11 +336,11 @@ def test_g1_propagates_all_three_parallelism_variables_and_runs_eager_graph(tmp_
             jobs=3,
             build_sentinel=("G1_BUILD_OK",),
             eager_qualification=GateCommand(
-                ("python3", "-c", "print('EAGER_SENTINEL')"), timeout_sec=5,
+                (sys.executable, "-I", "-S", "-c", "print('EAGER_SENTINEL')"), timeout_sec=5,
                 expect_stdout=("EAGER_SENTINEL",),
             ),
             aclgraph_qualification=GateCommand(
-                ("python3", "-c", "print('ACLGRAPH_SENTINEL')"), timeout_sec=5,
+                (sys.executable, "-I", "-S", "-c", "print('ACLGRAPH_SENTINEL')"), timeout_sec=5,
                 expect_stdout=("ACLGRAPH_SENTINEL",),
             ),
         )
@@ -356,7 +358,7 @@ def test_g1_live_lock_blocks_build_while_stale_lock_is_left_untouched(tmp_path):
     lock.write_text(alive)
     spec = G1Spec(
         source_root=str(tmp_path),
-        build_command=GateCommand(("python3", "-c", f"open({str(marker)!r}, 'w').write('x')"),
+        build_command=GateCommand((sys.executable, "-I", "-S", "-c", f"open({str(marker)!r}, 'w').write('x')"),
                                   timeout_sec=5),
         debug_lock_paths=(str(lock),),
         eager_qualification=GateCommand(("true",), timeout_sec=1),
