@@ -144,7 +144,7 @@ def isolated_command(exe: Path, entry: Path) -> tuple[list[str], dict[str, str]]
         for directory in sorted({Path("/usr/lib"), Path("/lib"), Path("/lib64"), runtime}):
             if directory.exists():
                 prefix.extend(["--ro-bind", str(directory), str(directory)])
-        prefix.extend(["--dir", "/work", "--ro-bind", str(entry), "/work/" + entry.name,
+        prefix.extend(["--tmpfs", "/work", "--ro-bind", str(entry), "/work/" + entry.name,
                        "--remount-ro", "/work", "--chdir", "/work", "--"])
     return [*prefix, str(exe), "-I", "-S", "-B", "-c"], env
 
