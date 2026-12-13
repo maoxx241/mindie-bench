@@ -123,7 +123,7 @@ def test_large_private_bundle_travels_on_stdin_and_is_not_shell_expanded(task):
     literal = "$(printf expanded) `printf more` ${HOME}\nMINDIE_ORACLE_JSON\n"
     probe = OracleProbe(
         name="literal",
-        command=["python3", "-c", "import sys; sys.stdout.write(sys.argv[1])", literal],
+        command=["python3", "-c", "import sys; sys.stdout.buffer.write(sys.argv[1].encode())", literal],
         expected_returncode=0,
         stdout_sha256=hashlib.sha256(literal.encode()).hexdigest(),
     )
@@ -132,7 +132,7 @@ def test_large_private_bundle_travels_on_stdin_and_is_not_shell_expanded(task):
     value, record = remote_verifier(root, remote, trial, 10, frozen, contract, None)
     program, marker, payload = remote.calls[0][0].partition(b"<<'MINDIE_ORACLE_JSON'\n")
     assert marker and len(program) < 128 * 1024 < len(payload)
-    assert value.reward == 1 and value.oracle_status == "intact"
+    assert value.reward == 1 and value.oracle_status == "intact", value.failure_reason
     assert record["oracle"]["before"] == record["oracle"]["after"]
     assert not list(remote.tmp.glob("mindie-oracle.*"))
 
