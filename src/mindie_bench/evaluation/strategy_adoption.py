@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 from itertools import islice
 
-from mindie_bench.evaluation.unified_knowledge import pinned_unit, unified_result
+from mindie_bench.evaluation.unified_knowledge import pinned_unit, unified_page, unified_result
 from mindie_bench.models import Trajectory
 
 MAX_REFS = 64
@@ -49,12 +49,15 @@ def delivered_explain_refs(payload):
     """Only complete v3 body receipts can establish that a unit was loaded."""
     data = unified_result("kb_explain", payload)
     if data is None:
+        page = unified_page("kb_explain", payload)
+        if page is not None:
+            return project_explain_refs(page)[0], False
         return None, False
     return project_explain_refs(data)
 
 
 def project_explain_refs(data):
-    """Project only after unified_result has validated every body and revision."""
+    """Project only after validating every visible body and revision."""
     rows = [*data["units"], *data.get("requires", [])]
     refs = list(dict.fromkeys(pinned_unit(row["ref"]) for row in rows[:MAX_REFS]))
     return refs, len(rows) <= MAX_REFS

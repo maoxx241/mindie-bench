@@ -16,6 +16,7 @@ from mindie_bench.evaluation.broker_knowledge import summarize_broker_knowledge
 from mindie_bench.evaluation.strategy_adoption import delivered_explain_refs, observe_strategy_adoption
 from mindie_bench.evaluation.unified_knowledge import (
     project_private_preview,
+    unified_page,
     unified_preview,
     unified_result,
 )
@@ -39,7 +40,7 @@ def _unit_ref(root: Path, path: Path) -> str:
     return f"mindie://{path.relative_to(root / 'nodes').with_suffix('').as_posix()}@{revision}"
 
 
-def _assert_private_spill(profile, call, reply, pin, prerequisites):
+def _assert_private_spill(profile, call, reply, pins, prerequisites):
     """Compare the actual upstream receipt, private artifact and foreground bytes."""
     log = profile.private_root / "mcp" / call["session_id"] / "protocol.jsonl"
     frames = {
@@ -53,7 +54,7 @@ def _assert_private_spill(profile, call, reply, pin, prerequisites):
     assert upstream["isError"] is False and delivered_explain_refs(upstream) == (None, False)
     raw = json.loads(upstream["content"][0]["text"])
     assert raw["ready_to_apply"] is False and raw["truncated"] is True
-    assert raw["units"] == [{"ref": pin, "ready_to_apply": False}]
+    assert raw["units"] == [{"ref": pin, "ready_to_apply": False} for pin in pins]
     assert raw["requires"] == [{"ref": ref, "ready_to_apply": False} for ref in prerequisites]
     assert raw["known_ref_hits"] == []
     spill = raw["spill"]
@@ -63,7 +64,7 @@ def _assert_private_spill(profile, call, reply, pin, prerequisites):
     assert len(contents) == spill["bytes"] > spill["threshold_bytes"]
     assert hashlib.sha256(contents).hexdigest() == spill["sha256"]
     saved = json.loads(contents)
-    assert saved["op_id"] == raw["op_id"] and saved["units"][0]["ref"] == pin
+    assert saved["op_id"] == raw["op_id"] and [row["ref"] for row in saved["units"]] == pins
     assert [row["ref"] for row in saved["requires"]] == prerequisites
     public = json.dumps(reply)
     for private in (str(profile.private_root), str(path), "full_output_path", "/spills/", "body",
@@ -80,7 +81,7 @@ def test_unified_agent_private_knowledge(case, corpus, host):
     product = Path(checkout).resolve(strict=True)
     config, trial, profile = setup_profile(case, corpus)
     source = product / "corpora"
-    # Exercise one small unit and one oversized unit with its actual inherited dependencies.
+    # Exercise a multi-unit spill, then read one unit and its real dependencies in two pages.
     unit = (
         source
         / "nodes/agent-engineering/engineering/verification/unit-superpowers-claim-evidence-scope.md"
@@ -156,13 +157,16 @@ def test_unified_agent_private_knowledge(case, corpus, host):
             assert card["unit_id"] == unit.stem
             result = call(6, "kb_explain", refs=[card["ref"]], intent="reference")["result"]
             [loaded] = json.loads(result["content"][0]["text"])["units"]
-            assert loaded["body"].strip() == unit.read_text().split("\n---\n", 1)[1].strip()
+            assert loaded["body"].strip() == unit.read_text(encoding="utf-8").split("\n---\n", 1)[1].strip()
             assert call(7, "kb_explain", refs=[])["result"]["isError"] is True
             pin = _unit_ref(source, large)
             loaded_pin = pin.rsplit("/", 1)[1]
-            reply = call(8, "kb_explain", refs=[pin], intent="reference")
+            pins = [pin, card["ref"]]
+            reply = call(8, "kb_explain", refs=pins, intent="reference")
             preview = unified_preview("kb_explain", reply["result"])
-            assert preview and preview["units"] == [{"ref": pin, "unit_id": large.stem}]
+            assert preview and preview["units"] == [
+                {"ref": pin, "unit_id": large.stem}, {"ref": card["ref"], "unit_id": unit.stem}
+            ]
             assert preview["ready_to_apply"] is False and "kb_explain" in preview["continuation_hint"]
             assert preview["requires"] == [
                 {"ref": _unit_ref(source, dep), "unit_id": dep.stem} for dep in dependencies
@@ -173,22 +177,26 @@ def test_unified_agent_private_knowledge(case, corpus, host):
             initial = observe_strategy_adoption(candidate_ids=[large.stem], broker_knowledge=interim)
             assert initial["loaded_strategy_refs"] == [] and not initial["loading_observation_complete"]
             refs = [entry["ref"] for entry in preview["requires"]]
-            saved = _assert_private_spill(profile, interim["calls"][-1], reply, pin, refs)
+            saved = _assert_private_spill(profile, interim["calls"][-1], reply, pins, refs)
 
             # Recover using only foreground refs. The preview must not deduplicate unread bodies.
-            deps = call(9, "kb_explain", refs=refs, intent="reference")["result"]
-            supplied = unified_result("kb_explain", deps)
-            assert supplied and supplied["known_ref_hits"] == [] and supplied["requires"] == []
-            assert [r["ref"] for r in supplied["units"]] == refs
-            for row, dep, stored in zip(supplied["units"], dependencies, saved["requires"], strict=True):
+            single = dict(refs=[pin], intent="reference", token_budget=3900)
+            deps = call(9, "kb_explain", **single)["result"]
+            supplied = unified_page("kb_explain", deps)
+            assert supplied and supplied["known_ref_hits"] == [] and supplied["units"] == []
+            assert supplied["ready_to_apply"] is False and "kb_explain" in supplied["continuation_hint"]
+            assert [r["ref"] for r in supplied["requires"]] == refs
+            assert delivered_explain_refs(deps) == ([ref.rsplit("/", 1)[1] for ref in refs], False)
+            for row, dep, stored in zip(supplied["requires"], dependencies, saved["requires"], strict=True):
                 assert row["body"] == stored["body"]
-                assert row["body"].strip() == dep.read_text().split("\n---\n", 1)[1].strip()
-            recovered = call(10, "kb_explain", refs=[pin], intent="reference")["result"]
+                assert row["body"].strip() == dep.read_text(encoding="utf-8").split("\n---\n", 1)[1].strip()
+            recovered = call(10, "kb_explain", **single)["result"]
             payload = unified_result("kb_explain", recovered)
             assert payload and payload["known_ref_hits"] == refs and payload["requires"] == []
             [target] = payload["units"]
             assert target["ref"] == pin and target["body"] == saved["units"][0]["body"]
-            assert target["body"].strip() == large.read_text().split("\n---\n", 1)[1].strip()
+            assert target["body"].strip() == large.read_text(encoding="utf-8").split("\n---\n", 1)[1].strip()
+            assert payload["usage"]["snapshot_digest"] == supplied["usage"]["snapshot_digest"]
             assert delivered_explain_refs(recovered) == ([loaded_pin], True)
         finally:
             stop_front(front)
@@ -198,15 +206,17 @@ def test_unified_agent_private_knowledge(case, corpus, host):
     assert summary["admitted_calls"] == summary["completed_calls"] == 7
     assert (summary["successful_calls"], summary["failed_calls"], summary["incomplete_calls"]) == (5, 2, 0)
     assert [c["is_error"] for c in summary["calls"]] == [True, False, False, True, False, False, False]
-    assert summary["preview_calls"] == 1
+    assert summary["preview_calls"] == summary["page_calls"] == 1
     bounded, prerequisites, final = summary["calls"][-3:]
     assert bounded["delivery"] == "preview" and bounded["loaded_refs"] == []
     assert not bounded["refs_complete"] and bounded["response_sha256"] != bounded["delivered_sha256"]
     assert prerequisites["loaded_refs"] == [ref.rsplit("/", 1)[1] for ref in refs]
-    assert final["loaded_refs"] == bounded["requested_refs"] == [loaded_pin]
-    for complete in (prerequisites, final):
-        assert complete["delivery"] == "complete" and complete["refs_complete"]
-        assert complete["response_sha256"] == complete["delivered_sha256"]
+    assert bounded["requested_refs"] == [loaded_pin, card["ref"].rsplit("/", 1)[1]]
+    assert prerequisites["delivery"] == "page" and not prerequisites["refs_complete"]
+    assert final["loaded_refs"] == prerequisites["requested_refs"] == [loaded_pin]
+    assert final["delivery"] == "complete" and final["refs_complete"]
+    for inline in (prerequisites, final):
+        assert inline["response_sha256"] == inline["delivered_sha256"]
     adoption = observe_strategy_adoption(candidate_ids=[large.stem], broker_knowledge=summary)
     assert adoption["loaded_strategy_refs"] == [loaded_pin]
     assert not adoption["loading_observation_complete"] and adoption["applied_strategy_refs"] is None
@@ -233,6 +243,49 @@ def receipt(*, row=None, **overrides):
         | overrides
     )
     return {"isError": False, "content": [{"type": "text", "text": json.dumps(data)}]}
+
+
+def prerequisite_page(**changes):
+    dependency = "unit-explain-dependency"
+    fields = dict(
+        truncated=True, intent="reference", budget_met=False, budget_excluded=[REF],
+        matched_count=1, admitted_count=0, omitted_count=1, units=[], known_ref_hits=[],
+        usage=dict(snapshot_digest="sha256:" + "a" * 64, estimated_tokens=90),
+        requires=[dict(ref=f"mindie://graph/{dependency}@1", unit_id=dependency, revision=1,
+                       body="Read this complete prerequisite.", ready_to_apply=False)],
+    )
+    return receipt(**(fields | changes))
+
+
+@pytest.mark.parametrize("changes", [
+    {"usage": {}}, {"usage": {"estimated_tokens": 12, "snapshot_digest": "wrong"}},
+    {"ready_to_apply": True}, {"budget_met": True}, {"omitted_count": 0},
+    {"admitted_count": False}, {"matched_count": 2}, {"budget_excluded": None},
+    {"full_output_path": "/private/data"}, {"warnings": [{"spill": {"path": "/private/data"}}]},
+    {"requires": [{"ref": REF, "unit_id": UNIT, "revision": 2, "body": "", "ready_to_apply": False}]},
+    {"requires": [{"ref": REF, "unit_id": UNIT, "revision": 2, "body": "x", "ready_to_apply": True}]},
+])
+def test_bad_pages_never_load_a_body_or_expose_artifacts(changes):
+    raw = prerequisite_page(**changes)
+    assert unified_page("kb_explain", raw) is None
+    assert delivered_explain_refs(raw) == (None, False)
+    safe = project_private_preview("kb_explain", raw)
+    assert safe and safe["isError"] and "/private/" not in json.dumps(safe)
+
+
+def test_only_a_complete_visible_prerequisite_can_advance_a_page():
+    raw = prerequisite_page()
+    assert unified_result("kb_explain", raw) is None and unified_preview("kb_explain", raw) is None
+    assert unified_page("kb_explain", raw)["requires"][0]["body"]
+    assert project_private_preview("kb_explain", raw) is None
+    assert delivered_explain_refs(raw) == (["unit-explain-dependency@1"], False)
+    empty = prerequisite_page(requires=[])
+    assert unified_preview("kb_explain", empty) is None
+    assert delivered_explain_refs(empty) == ([], False)
+    for bad in (raw | {"spill": {}}, raw | {"structuredContent": {"foo": "bar"}},
+                raw | {"content": raw["content"] * 2}):
+        assert unified_page("kb_explain", bad) is None
+        assert project_private_preview("kb_explain", bad)["isError"]
 
 
 @pytest.mark.tier0
@@ -272,8 +325,8 @@ def test_probe_requires_both_unified_tools_and_rejects_legacy_aliases():
 
 
 @pytest.mark.parametrize("host", ["codex", "dsh"])
-@pytest.mark.parametrize("preview", [False, True])
-def test_native_knowledge_observations_do_not_promote_delivery_to_adoption(case, host, preview):
+@pytest.mark.parametrize("delivery", ["complete", "preview", "page"])
+def test_native_knowledge_observations_do_not_promote_delivery_to_adoption(case, host, delivery):
     driver = driver_for(host)
     driver.server_components = {"private": "knowledge"}
     nav = {
@@ -293,7 +346,9 @@ def test_native_knowledge_observations_do_not_promote_delivery_to_adoption(case,
         ],
     }
     reply = receipt()
-    if preview:
+    if delivery == "page":
+        reply = prerequisite_page()
+    elif delivery == "preview":
         raw = receipt(truncated=True, units=[dict(ref=REF, ready_to_apply=False)])
         reply = project_private_preview("kb_explain", raw)
     for index, (name, args, result) in enumerate(
@@ -339,9 +394,19 @@ def test_native_knowledge_observations_do_not_promote_delivery_to_adoption(case,
     observed = observe_strategy_adoption(candidate_ids=[UNIT], trajectory=trajectory)
     result = trajectory.calls[-1].result_observation
     assert result.classification == "success"
-    assert result.classification_reason == ("kb_preview" if preview else "kb_receipt_completed")
-    assert result.knowledge_refs_complete is (not preview)
-    assert observed["loaded_strategy_refs"] == ([] if preview else [f"{UNIT}@2"])
+    assert result.classification_reason == ("kb_receipt_completed" if delivery == "complete" else f"kb_{delivery}")
+    assert result.knowledge_refs_complete is (delivery == "complete")
+    assert aux["knowledge_measurement"]["page_calls"] == int(delivery == "page")
+    assert result.knowledge_loaded_refs == {
+        "preview": [], "complete": [f"{UNIT}@2"], "page": ["unit-explain-dependency@1"],
+    }[delivery]
+    # The strategy under evaluation is the target. A different prerequisite
+    # is visible in the trajectory but cannot establish loading that strategy.
+    assert observed["loaded_strategy_refs"] == ([f"{UNIT}@2"] if delivery == "complete" else [])
+    if delivery == "page":
+        dependencies = observe_strategy_adoption(candidate_ids=["unit-explain-dependency"], trajectory=trajectory)
+        assert dependencies["loaded_strategy_refs"] == ["unit-explain-dependency@1"]
+        assert dependencies["loading_observation_complete"] is False
     assert observed["applied_strategy_refs"] is None
 
 

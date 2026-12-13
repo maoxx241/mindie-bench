@@ -29,6 +29,9 @@ if surface == "remote": names -= kb
 if surface == "kb": names = kb
 if fault == "extra": names.add("other_server")
 ref = "mindie://runtime/graph/unit-graph@1"
+parent = "mindie://runtime/graph/unit-capture@2"
+snapshot = "sha256:" + "a" * 64
+explains = 0
 src, dst = sys.stdin.buffer, sys.stdout.buffer
 while line := src.readline():
     framed = line.startswith(b"Content-Length:")
@@ -53,19 +56,34 @@ while line := src.readline():
             data = {"error_code":"unknown_tool","effect_state":"applied" if fault == "leak" else "not_applied"}
         else:
             result = {"isError":False}
-            data = {"schema": f"mindie-kb-{op[3:]}-result/3", "op_id":"op_abc123","effect_state":"completed"}
+            data = {"schema": f"mindie-kb-{op[3:]}-result/3", "op_id":f"op_{req['id']}",
+                    "effect_state":"completed", "usage":{"snapshot_digest":snapshot,"estimated_tokens":0}}
             if op == "kb_query":
                 assert inputs["navigation_only"] is True
+                data.pop("usage")  # The default navigation-only response is compact.
                 data["cards"] = [{"unit_id":"unit-graph","ref":ref}]
             elif op == "kb_explain":
-                assert inputs["refs"] == [ref]
+                assert inputs == {"refs":[ref], "intent":"reference"}
+                explains += 1
+                assert explains <= (2 if fault == "prerequisite" else 1)
                 data.update(units=[{"unit_id":"unit-graph","ref":ref if fault!="revision" else ref[:-1]+"2",
                                     "revision":1 if fault!="revision" else 2,"body":"verified body"}],ready_to_apply=False)
+                if fault == "prerequisite":
+                    data.update(intent="reference", matched_count=1, admitted_count=1, omitted_count=0,
+                                budget_met=True, budget_excluded=[], requires=[], known_ref_hits=[parent])
+                    if explains == 1:
+                        dep = dict(unit_id="unit-capture", revision=2, ref=parent,
+                                   body="Check the capture bucket.", ready_to_apply=False)
+                        data.update(truncated=True, budget_met=False, budget_excluded=[ref],
+                                    admitted_count=0, omitted_count=1, known_ref_hits=[], units=[], requires=[dep])
                 if fault == "spill":
                     data.update(truncated=True, spill={"path":"/private/never-export"})
                     data["units"] = [{"ref":ref,"ready_to_apply":False}]
             else:
                 raise AssertionError("unexpected active remote operation")
+        if "usage" in data:
+            while data["usage"]["estimated_tokens"] != (size := (len(json.dumps(data).encode()) + 3) // 4):
+                data["usage"]["estimated_tokens"] = size
         result["content"] = [{"type":"text","text":json.dumps(data)}]
     else:
         assert name == "ping" and not framed
@@ -97,7 +115,7 @@ def make_checkout(root: Path, fault: str = "", host: str = "codex") -> Path:
 
 
 @pytest.mark.parametrize("host", ["codex", "agy"])
-@pytest.mark.parametrize("fault,delivery", [("", "body"), ("spill", "preview")])
+@pytest.mark.parametrize("fault,delivery", [("", "body"), ("spill", "preview"), ("prerequisite", "body")])
 def test_unified_acceptance_covers_excluded_operations_and_delivered_revision(tmp_path, host, fault, delivery):
     root = make_checkout(tmp_path / "source", fault, host)
     output = tmp_path / "source-report.json"
@@ -115,6 +133,7 @@ def test_unified_acceptance_covers_excluded_operations_and_delivered_revision(tm
         else:
             assert "knowledge" not in row
     assert "never-export" not in output.read_text()
+    assert "unit-capture" not in output.read_text()
     assert main(args) == 2
     assert read_json(output) == report
 

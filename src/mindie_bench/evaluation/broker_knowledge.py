@@ -111,7 +111,7 @@ def summarize_broker_knowledge(
                     elapsed = _number(event.get("elapsed_sec"))
                     if type(event.get("is_error")) is not bool:
                         raise ValueError("broker knowledge completion has no explicit error flag")
-                    if event.get("delivery") not in ("complete", "preview", "error"):
+                    if event.get("delivery") not in ("complete", "page", "preview", "error"):
                         raise ValueError("broker knowledge completion has no valid delivery status")
                     call.update(
                         end_line=line_number,
@@ -128,6 +128,10 @@ def summarize_broker_knowledge(
                         call["is_error"] or call["loaded_refs"] or call["refs_complete"]
                     ):
                         raise ValueError("preview contradicts a failed call or complete delivery")
+                    if call["delivery"] == "page" and (
+                        call["operation"] != "explain" or call["refs_complete"] or call["loaded_refs"] is None
+                    ):
+                        raise ValueError("invalid knowledge page")
                     if event["is_error"] != (event["delivery"] == "error"):
                         raise ValueError("broker knowledge delivery contradicts error status")
                     last_finished[key] = observed
@@ -182,6 +186,7 @@ def summarize_broker_knowledge(
         completed_calls=len(completed),
         successful_calls=sum(row["is_error"] is False for row in completed),
         preview_calls=sum(row["delivery"] == "preview" for row in completed),
+        page_calls=sum(row["delivery"] == "page" for row in completed),
         failed_calls=sum(row["is_error"] is True for row in completed),
         incomplete_calls=len(rows) - len(completed),
         calls=rows,

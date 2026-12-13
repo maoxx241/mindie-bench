@@ -39,6 +39,7 @@ from mindie_bench.evaluation.strategy_adoption import (
 from mindie_bench.evaluation.unified_knowledge import (
     UNIFIED_TOOLS,
     project_private_preview,
+    unified_page,
     unified_result,
 )
 from mindie_bench.runner.host_platform import PipeReader, PipeWriter, subprocess_window_kwargs
@@ -303,7 +304,7 @@ class KnowledgeSession:
                     raise ValueError("knowledge server returned an invalid tool catalog")
                 selected = [tool for tool in catalog if tool["name"] in TOOLS]
                 projected = dict(frame, result=dict(result, tools=selected))
-            preview = False
+            preview = page = False
             if request and request["tool"]:
                 safe = project_private_preview(request["tool"], result)
                 if safe is not None:
@@ -341,6 +342,7 @@ class KnowledgeSession:
                 elif tool == "kb_explain":
                     loaded, complete = (None, False) if "error" in frame else delivered_explain_refs(result)
                     failed = loaded is None
+                    page = not failed and not complete and unified_page(tool, result) is not None
                     refs = {"loaded_refs": loaded, "refs_complete": complete}
                 else:
                     failed = "error" in frame or unified_result(tool, result) is None
@@ -353,7 +355,7 @@ class KnowledgeSession:
                     elapsed_sec=time.monotonic() - request["started"],
                     response_sha256=hashlib.sha256(line).hexdigest(),
                     delivered_sha256=hashlib.sha256(delivered).hexdigest(),
-                    delivery="preview" if preview else "error" if failed else "complete",
+                    delivery="preview" if preview else "error" if failed else "page" if page else "complete",
                     is_error=failed,
                     **refs,
                 )

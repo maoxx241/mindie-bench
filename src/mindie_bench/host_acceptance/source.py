@@ -16,11 +16,12 @@ import tempfile
 import time
 from pathlib import Path
 
-from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS, unified_preview, unified_result
+from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS, unified_result
 from mindie_bench.host_acceptance import build_sandbox_env
 from mindie_bench.host_acceptance.manifests import MCPServerSpec
 from mindie_bench.host_acceptance.mcp_wire import MCPWireSession
 from mindie_bench.io import read_json, sha256_file
+from mindie_bench.runner.mcp_probe import probe_explanation
 
 _COMMON = UNIFIED_TOOLS
 _FILES = {
@@ -91,13 +92,12 @@ def _check_knowledge(wire: MCPWireSession, deadline: float) -> dict[str, str]:
     if not nav or not nav["cards"]:
         raise ValueError("kb_query did not return a pinned navigation card")
     ref = nav["cards"][0]["ref"]
-    reply = wire.call_tool("kb_explain", {"refs": [ref], "intent": "reference"}, deadline)
-    result = unified_result("kb_explain", reply)
-    preview = unified_preview("kb_explain", reply)
-    delivered = result or preview
-    if not delivered or [row["ref"] for row in delivered["units"]] != [ref]:
+    delivered, _ = probe_explanation(
+        nav, ref, lambda args: wire.call_tool("kb_explain", args, deadline), deadline
+    )
+    if [row["ref"] for row in delivered["units"]] != [ref]:
         raise ValueError("kb_explain did not return the selected revision")
-    return {"ref": ref, "delivery": "body" if result else "preview"}
+    return {"ref": ref, "delivery": "preview" if delivered.get("delivery") == "preview" else "body"}
 
 
 def _check_surface(root: Path, host: str, surface: str, deadline: float, warnings: list[str]) -> dict:

@@ -628,6 +628,7 @@ def trajectory_metrics(
                 completed_calls=broker_knowledge["completed_calls"],
                 successful_calls=broker_knowledge["successful_calls"],
                 preview_calls=broker_knowledge["preview_calls"],
+                page_calls=broker_knowledge["page_calls"],
                 failed_calls=broker_knowledge["failed_calls"],
                 incomplete_calls=broker_knowledge["incomplete_calls"],
                 timing_complete=knowledge_timing["complete"],
@@ -636,6 +637,11 @@ def trajectory_metrics(
             if broker_knowledge is not None
             else dict(
                 basis="native_tool_trajectory/1",
+                page_calls=sum(
+                    call.result_observation is not None
+                    and call.result_observation.classification_reason == "kb_page"
+                    for call in knowledge
+                ),
                 preview_calls=sum(
                     call.result_observation is not None
                     and call.result_observation.classification_reason == "kb_preview"

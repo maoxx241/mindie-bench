@@ -8,6 +8,7 @@ from collections.abc import Mapping
 
 UNIFIED_TOOLS = frozenset({"kb_query", "kb_explain"})
 _CARD_GROUPS = ("cards", "foundation_cards", "reference_cards")
+_SPILL_FIELDS = frozenset({"full_output_path", "ephemeral_spill", "spill", "preview", "_omitted_keys"})
 _PINNED = re.compile(
     r"mindie://(?:[a-z0-9][a-z0-9-]{0,63}/)*(?:[a-z0-9][a-z0-9-]{0,63}|_common)/"
     r"(unit-[a-z0-9][a-z0-9-]{2,119})@([1-9][0-9]*)"
@@ -93,16 +94,70 @@ def _valid_receipt(tool: str, envelope: Mapping, data: dict) -> bool:
 def _bounded(tool: str, data: dict) -> bool:
     # A compact query may legitimately truncate its list of navigation cards.
     return (
-        bool({"full_output_path", "ephemeral_spill", "spill", "preview", "_omitted_keys"} & data.keys())
+        bool(_SPILL_FIELDS & data.keys())
         or data.get("delivery") == "preview"
         or (tool == "kb_explain" and data.get("truncated") is True)
     )
+
+
+def unified_page(tool: str, envelope: object) -> dict | None:
+    """Recognize a budget-limited page of whole bodies, distinct from a private spill."""
+    if tool != "kb_explain" or not isinstance(envelope, Mapping):
+        return None
+    data = _text_payload(envelope)
+    if (not data or not _valid_receipt(tool, envelope, data)
+            or set(envelope) - {"content", "isError", "structuredContent", "structured_content"}
+            or set(envelope["content"][0]) != {"type", "text"}
+            or "delivery" in data or data.get("truncated") is not True
+            or data.get("budget_met") is not False or data.get("ready_to_apply") is not False
+            or data.get("intent") not in ("apply", "reference")):
+        return None
+    # Never pass through a second preview, artifact path or clipped nested record.
+    pending = [data]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if _SPILL_FIELDS.intersection(value):
+                return None
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    usage = data.get("usage")
+    counts = [data.get(k) for k in ("matched_count", "admitted_count", "omitted_count")]
+    if (not isinstance(usage, dict) or not isinstance(usage.get("snapshot_digest"), str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", usage["snapshot_digest"])
+            or any(type(n) is not int or n < 0 for n in counts)
+            or not counts[2] or counts[0] != counts[1] + counts[2]):
+        return None
+    size = len(envelope["content"][0]["text"].encode("utf-8"))
+    if (size > 24 * 1024 or type(usage.get("estimated_tokens")) is not int
+            or not 0 < usage["estimated_tokens"] <= (size + 3) // 4):
+        return None
+    units, requires = data.get("units"), data.get("requires")
+    if not isinstance(units, list) or not isinstance(requires, list) or len(units) > counts[1]:
+        return None
+    rows = units + requires
+    if not all(_valid_row(row, body=True) for row in rows):
+        return None
+    if len({row["ref"] for row in rows}) != len(rows):
+        return None
+    if counts[1] == 0 and any(row.get("ready_to_apply") is not False for row in requires):
+        return None
+    for name in ("budget_excluded", "known_ref_hits"):
+        refs = data.get(name)
+        if not isinstance(refs, list) or not all(isinstance(r, str) and r for r in refs):
+            return None
+    if {row["ref"] for row in units}.intersection(data["budget_excluded"]):
+        return None
+    return data
 
 
 def unified_preview(tool: str, envelope: object) -> dict | None:
     """Allow only versioned reference identities across the private spill boundary."""
     data = _text_payload(envelope)
     if not data or not _bounded(tool, data) or not _valid_receipt(tool, envelope, data):
+        return None
+    if unified_page(tool, envelope) is not None:
         return None
     query = tool == "kb_query"
     groups = (*_CARD_GROUPS, "units") if query else ("units", "requires")
@@ -122,6 +177,8 @@ def unified_preview(tool: str, envelope: object) -> dict | None:
         pins[group] = rows
     if query:
         hint = "Repeat kb_query with navigation_only=true and a smaller token_budget."
+    elif len(pins["units"]) > 1:
+        hint = "Call kb_explain once per missing ref from the original request. Keep intent and conditions."
     elif pins.get("requires"):
         hint = "Use kb_explain on requires[].ref in order, then repeat the original request."
     else:
@@ -141,6 +198,8 @@ def unified_preview(tool: str, envelope: object) -> dict | None:
 def project_private_preview(tool: str, envelope: object) -> dict | None:
     """Never forward host paths, raw previews or a second structured copy to the foreground."""
     if not isinstance(envelope, Mapping):
+        return None
+    if unified_page(tool, envelope) is not None:
         return None
     # Single-block SDK receipts only. A second block must not bypass spill redaction
     # by making the normal text decoder reject the entire response.

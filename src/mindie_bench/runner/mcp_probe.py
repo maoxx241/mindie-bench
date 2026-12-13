@@ -11,7 +11,7 @@ and exposes its required tool schema over stdio before the foreground agent is l
   exceptions are attached via `BaseException.add_note`.
 
 [Timeouts & Locks]
-- Per-request RPC read budget: `45.0s`.
+- RPC read budget: `45.0s`. All knowledge reads share one budget including continuations.
 - Graceful EOF drain (`close_probe`): `_STEP_TIMEOUT_SECONDS` (default `15.0s`), followed by
   `SIGTERM` -> `2.0s` -> `SIGKILL` -> `5.0s` on the owned process group.
 
@@ -26,9 +26,16 @@ import json
 import os
 import subprocess
 import time
+from collections.abc import Callable
+from itertools import count
 
 from mindie_bench import __version__
-from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS, unified_preview, unified_result
+from mindie_bench.evaluation.unified_knowledge import (
+    UNIFIED_TOOLS,
+    unified_page,
+    unified_preview,
+    unified_result,
+)
 from mindie_bench.io import digest
 from mindie_bench.remote_tools import EXECUTION, REMOTE_SURFACES
 from mindie_bench.runner.host_platform import PipeReader, subprocess_window_kwargs
@@ -36,6 +43,8 @@ from mindie_bench.runner.sandbox import native_command
 from mindie_bench.runner.termination import spawn_owned_popen, terminate_process_group
 
 _STEP_TIMEOUT_SECONDS = float(os.environ.get("MINDIE_BENCH_MCP_PROBE_TIMEOUT_SECONDS", "15.0"))
+_READ_TIMEOUT_SECONDS = 45.0
+_MAX_EXPLAIN_CALLS = 16
 
 
 def supports_default_capability(component: str, available) -> bool:
@@ -48,7 +57,66 @@ def supports_default_capability(component: str, available) -> bool:
     )
 
 
-def _probe_unified(tools, conditions, send, response):
+def _snapshot(receipt: dict) -> str | None:
+    usage = receipt.get("usage")
+    return usage.get("snapshot_digest") if isinstance(usage, dict) else None
+
+
+def probe_explanation(
+    nav: dict, ref: str, request: Callable[[dict], dict], deadline: float
+) -> tuple[dict, dict]:
+    """Repeat the same pinned request on this session while whole prerequisites arrive."""
+    seen: set[str] = set()
+    snapshot = _snapshot(nav)
+    for _ in range(_MAX_EXPLAIN_CALLS):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("kb_explain preflight budget exhausted")
+        reply = request({"refs": [ref], "intent": "reference"})
+        if time.monotonic() >= deadline:
+            raise TimeoutError("kb_explain preflight budget exhausted")
+        page = unified_page("kb_explain", reply)
+        data = page or unified_result("kb_explain", reply)
+        if not seen and page is None:
+            # An initial spill still proves only that the pinned identity was visible.
+            data = data or unified_preview("kb_explain", reply)
+            if data is None:
+                raise ValueError("invalid or failed kb_explain receipt during zero-model preflight")
+            if snapshot is not None and _snapshot(data) not in (None, snapshot):
+                raise ValueError("kb_explain changed its navigation snapshot")
+            return data, reply
+        # A compact navigation card has no usage. The first verified page binds the session.
+        if snapshot is None and page is not None:
+            snapshot = _snapshot(page)
+        if not data or not nav["cards"] or not snapshot or _snapshot(data) != snapshot:
+            raise ValueError("kb_explain continuation lost its snapshot")
+        hits = data.get("known_ref_hits")
+        if (
+            data.get("intent") != "reference" or data["ready_to_apply"] is not False
+            or data.get("unresolved") or not isinstance(hits, list)
+            or not all(isinstance(hit, str) for hit in hits) or sorted(hits) != sorted(seen)
+        ):
+            raise ValueError("kb_explain continuation changed intent or prior deliveries")
+        counts = tuple(data.get(key) for key in ("matched_count", "admitted_count", "omitted_count"))
+        expected = (1, 0, 1) if page else (1, 1, 0)
+        if counts != expected or any(type(n) is not int for n in counts):
+            raise ValueError("kb_explain continuation has inconsistent admission counts")
+        dependencies = [row["ref"] for row in data.get("requires", [])]
+        if ref in dependencies or seen.intersection(dependencies) or len(set(dependencies)) != len(dependencies):
+            raise ValueError("kb_explain repeated or substituted a prerequisite")
+        if page is None:
+            if (
+                [row["ref"] for row in data["units"]] != [ref]
+                or data.get("budget_met") is not True or data.get("budget_excluded")
+            ):
+                raise ValueError("kb_explain continuation did not deliver the selected revision")
+            return data, reply
+        if page["units"] or page["budget_excluded"] != [ref] or not dependencies:
+            raise ValueError("kb_explain prerequisite page did not advance the selected revision")
+        seen.update(dependencies)
+    raise ValueError("kb_explain preflight page limit exceeded")
+
+
+def _probe_unified(tools, conditions, send, response, *, deadline=None):
     """Exercise both v3 read tools without granting the foreground any private paths."""
     missing = UNIFIED_TOOLS - tools.keys()
     if missing:
@@ -57,7 +125,11 @@ def _probe_unified(tools, conditions, send, response):
     if tools.keys() != UNIFIED_TOOLS:
         raise ValueError("unified knowledge server exposes unexpected tools")
 
-    def call(identity, tool, arguments):
+    identities = count(3)  # initialize and tools/list used 1 and 2 on this wire.
+    if deadline is None:
+        deadline = time.monotonic() + _READ_TIMEOUT_SECONDS
+
+    def call(tool, arguments):
         schema = tools[tool].get("inputSchema")
         if (
             not isinstance(schema, dict) or schema.get("type") != "object"
@@ -93,6 +165,7 @@ def _probe_unified(tools, conditions, send, response):
             )
         if not valid:
             raise ValueError(f"invalid {tool} SDK argument types")
+        identity = next(identities)
         send(
             dict(
                 jsonrpc="2.0",
@@ -101,26 +174,28 @@ def _probe_unified(tools, conditions, send, response):
                 params=dict(name=tool, arguments=arguments),
             )
         )
-        result = response(identity)
-        data = unified_result(tool, result)
-        if data is None:
-            data = unified_preview(tool, result)
-            if data is None:
-                raise ValueError(f"invalid or failed {tool} receipt during zero-model preflight")
-        return data, dict(
+        return response(identity)
+
+    def receipt(tool, result, data):
+        return dict(
             tool=tool, response_sha256=digest(result), status="completed",
             delivery="preview" if data.get("delivery") == "preview" else "complete",
         )
 
-    nav, read = call(
-        3, "kb_query", dict(query="benchmark readiness", conditions=conditions, navigation_only=True)
+    query = call(
+        "kb_query", dict(query="benchmark readiness", conditions=conditions, navigation_only=True)
     )
+    nav = unified_result("kb_query", query) or unified_preview("kb_query", query)
+    if nav is None:
+        raise ValueError("invalid or failed kb_query receipt during zero-model preflight")
+    read = receipt("kb_query", query, nav)
     # An empty hit list is valid. Exercise the SDK's unresolved-reference response
     # without assuming a specific private corpus unit is installed.
     cards = nav["cards"]
     ref = cards[0]["ref"] if cards else "mindie://bench/readiness/unit-bench-readiness@1"
-    body, explanation = call(4, "kb_explain", dict(refs=[ref], intent="reference"))
-    resolved = any(unit["ref"] == ref for unit in body["units"])
+    body, reply = probe_explanation(nav, ref, lambda args: call("kb_explain", args), deadline)
+    explanation = receipt("kb_explain", reply, body)
+    resolved = [unit["ref"] for unit in body["units"]] == [ref]
     loaded = resolved and explanation["delivery"] == "complete"
     if not resolved and (
         cards
@@ -228,9 +303,10 @@ def probe_servers(profile, group_config, read_paths, trial_dir, gateway):
                     process.stdin.write((json.dumps(value) + "\n").encode())
                     process.stdin.flush()
 
-                def response(identity):
+                def response(identity, deadline=None):
                     nonlocal buffer
-                    deadline = time.monotonic() + 45
+                    if deadline is None:
+                        deadline = time.monotonic() + _READ_TIMEOUT_SECONDS
                     while time.monotonic() < deadline:
                         while b"\n" not in buffer:
                             remaining = deadline - time.monotonic()
@@ -298,9 +374,11 @@ def probe_servers(profile, group_config, read_paths, trial_dir, gateway):
                     tool_schema_sha256=digest(catalog),
                 )
                 if unified:
+                    deadline = time.monotonic() + _READ_TIMEOUT_SECONDS
                     observed[name].update(
                         _probe_unified(
-                            tools, profile.fingerprint["knowledge_conditions"], send, response
+                            tools, profile.fingerprint["knowledge_conditions"], send,
+                            lambda identity: response(identity, deadline), deadline=deadline,
                         )
                     )
             except BaseException as error:

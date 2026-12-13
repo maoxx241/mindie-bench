@@ -99,6 +99,8 @@ def test_knowledge_coverage_with_missing_private_journal_survives_aggregation(
         assert primary["knowledge_query_sec"] is None
         assert primary["llm_and_exploration_sec"] is None
         assert auxiliary["knowledge_measurement"]["preview_calls"] is None
+        assert auxiliary["knowledge_measurement"]["page_calls"] is None
+        assert auxiliary["knowledge_measurement"]["observed_named_page_count_lower_bound"] == 0
         assert auxiliary["knowledge_measurement"]["observed_named_preview_count_lower_bound"] == 0
         assert auxiliary["knowledge_queries_count"] is None
         assert auxiliary["knowledge_explains_count"] is None

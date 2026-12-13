@@ -18,7 +18,12 @@ from mindie_bench.evaluation.strategy_adoption import (
     project_explain_refs,
     tool_name,
 )
-from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS, unified_preview, unified_result
+from mindie_bench.evaluation.unified_knowledge import (
+    UNIFIED_TOOLS,
+    unified_page,
+    unified_preview,
+    unified_result,
+)
 from mindie_bench.models import ToolCall, ToolResultObservation
 from mindie_bench.remote_tools import (
     EXECUTION,
@@ -293,6 +298,12 @@ def _observation(call, payload, *, source, native_status=None, error=None):
             observed.classification_reason = "kb_receipt_completed"
             if name == "kb_explain":
                 observed.knowledge_loaded_refs, observed.knowledge_refs_complete = project_explain_refs(data)
+        elif (page := unified_page(name, payload)) is not None:
+            observed.result_schema = page["schema"]
+            observed.classification = "success"
+            observed.classification_reason = "kb_page"
+            observed.knowledge_loaded_refs = project_explain_refs(page)[0]
+            observed.knowledge_refs_complete = False
         elif (preview := unified_preview(name, payload)) is not None:
             observed.result_schema = preview["schema"]
             observed.classification = "success"
