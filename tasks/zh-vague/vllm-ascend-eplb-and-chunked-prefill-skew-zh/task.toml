@@ -23,3 +23,6 @@ verifier_timeout_sec = 120
 [environment.l2]
 repo_path = "/Users/maoxx241/code/vllm-ascend"
 base_commit = "276ce64b2ab60a15d1bd89adc1ef86af4675e902"
+
+[edit_scope]
+files = ["vllm_ascend/eplb/eplb_updator.py", "vllm_ascend/ascend_config.py"]

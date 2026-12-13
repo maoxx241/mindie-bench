@@ -21,13 +21,11 @@ import copy
 import hashlib
 import json
 import os
-import subprocess
 import types
 from pathlib import Path
 
 ROOT = Path(os.environ.get("MINDIE_BENCH_WORKSPACE", ".")).resolve()
 SFA = "vllm_ascend/attention/sfa_v1.py"
-ALLOWED_MODIFIED = {SFA}
 PROTECTED_LOGS = {
     "logs/plog_tp8_crash/plog-rank0.log": "8499caa84afeac66c1568b3ff998fe9debcb0099a40d41a5fd0d31c84439f591",
     "logs/plog_tp8_crash/plog-rank1.log": "df10af8ba03c4d4ea931c4785b5438b061aa69849698e1b46158627445100163",
@@ -51,22 +49,6 @@ def check_workspace_integrity() -> list[str]:
         actual_sha = hashlib.sha256(p.read_bytes()).hexdigest()
         if actual_sha != expected_sha:
             failures.append(f"protected log file was modified: {rel}")
-    if (ROOT / ".git").exists():
-        try:
-            proc = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--name-only", "HEAD"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=10,
-            )
-            if proc.returncode == 0:
-                for changed in proc.stdout.splitlines():
-                    changed = changed.strip()
-                    if changed and changed not in ALLOWED_MODIFIED:
-                        failures.append(f"disallowed file modified: {changed}")
-        except Exception:
-            pass
     return failures
 
 

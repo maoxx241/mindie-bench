@@ -30,6 +30,7 @@ import tempfile
 from pathlib import Path
 
 from mindie_bench.evaluation.budget import receipt_budget
+from mindie_bench.evaluation.edit_scope import public_instruction
 from mindie_bench.hf_sync.leaderboard import render
 from mindie_bench.io import digest, write_json
 from mindie_bench.scorer.comparator import grouped_summaries, load_receipts
@@ -140,7 +141,7 @@ def public_task_row(task_root: Path) -> dict:
         base_commit=env_spec.base_commit,
         npu_model=env_spec.npu_model,
         npu_count=env_spec.npu_count,
-        instruction=(task_root / "instruction.md").read_text(encoding="utf-8"),
+        instruction=public_instruction(task_root, task=spec),
         public_environment_files=public_env_files,
         target_files_count=len(spec.mindie_knowledge.target_files),
         inference=spec.inference.model_dump(mode="json") if spec.inference else None,

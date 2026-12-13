@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 
+from mindie_bench.evaluation.edit_scope import local_edit_scope, public_instruction
 from mindie_bench.evaluation.task_audit import audit_tasks
+from mindie_bench.hf_sync.exporter import public_task_row
 from mindie_bench.io import read_json, task_hash, write_json
-from mindie_bench.models import TaskSpec
+from mindie_bench.models import EditScope, TaskSpec
 from mindie_bench.runner.soundness import check_soundness
 from mindie_bench.runner.verifier import _local_interpreters
 
@@ -149,7 +151,7 @@ def test_controller_rejects_out_of_scope_edit_when_dotgit_is_hidden(case):
 
     root = case["task"]
     spec = root / "task.toml"
-    spec.write_text(spec.read_text().replace("synthetic-dtype", "vllm-ascend-kda-varlen-chunk-eval-zh"))
+    spec.write_text(spec.read_text() + '\n[edit_scope]\nfiles = ["module.py"]\n')
     task = TaskSpec.load(root)
     trial = case["root"] / "judge"
     trial.mkdir()
@@ -173,23 +175,82 @@ def test_controller_rejects_out_of_scope_edit_when_dotgit_is_hidden(case):
         slot.cleanup()
 
 
-def test_historical_scope_policy_covers_all_frozen_restricted_judges():
-    from mindie_bench.evaluation.edit_scope import local_edit_scope
-
-    for root in ZH.iterdir():
-        if not (root / "task.toml").exists():
-            continue
-        spec = TaskSpec.load(root)
-        if "l2" not in spec.environment:
-            continue
-        source = "".join(path.read_text() for path in (root / "verifier").glob("*.py"))
-        restricted = any(
-            symbol in source for symbol in ("ALLOWED_FILES", "ALLOWED_MODIFIED", "ALLOWED_PREFIXES")
-        )
+def test_registered_scopes_match_public_prompts_and_audit():
+    roots = sorted(path.parent for path in ZH.glob("*/task.toml"))
+    specs = [TaskSpec.load(root) for root in roots]
+    report = audit_tasks(roots, specs, "l2", None)
+    assert report["eval_filename_hints"] == report["eval_target_path_hints"] == 12
+    assert sum(row["edit_scope_enforced"] for row in report["tasks"]) == 13
+    for root, spec, row in zip(roots, specs, report["tasks"], strict=True):
+        text = public_instruction(root)
+        raw = (root / "instruction.md").read_bytes().decode("utf-8")
         scope = local_edit_scope(spec)
-        assert (scope is not None) == restricted, root.name
-        if scope is not None:
-            assert scope.rejected(spec.mindie_knowledge.target_files) == []
-            assert scope.rejected(["elsewhere.py"]) == ["elsewhere.py"]
-            for prefix in ("tests/", "docs/"):
-                assert bool(scope.rejected([prefix + "check.py"])) == (prefix not in source)
+        assert public_task_row(root)["instruction"] == text
+        assert row["instruction_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+        assert row["edit_scope_enforced"] == (scope is not None)
+        if scope is None:
+            assert text == raw
+            continue
+        constraints = text.removeprefix(raw)
+        for path in (*scope.files, *scope.prefixes):
+            assert f"`{path}`" in constraints
+        assert scope.rejected(spec.mindie_knowledge.target_files) == []
+        assert scope.rejected(["elsewhere.py", "tests_extra/a.py"]) == ["elsewhere.py", "tests_extra/a.py"]
+        for prefix in ("tests/", "docs/"):
+            assert bool(scope.rejected([prefix + "nested/check.py"])) == (prefix not in scope.prefixes)
+        if "mla-decode" in root.name:
+            assert "vllm_ascend/attention/mla_v1.py" in scope.files
+
+
+def test_scope_is_independent_of_task_name_and_knowledge_hints(case):
+    root = case["task"]
+    path = root / "task.toml"
+    original = path.read_text().replace("synthetic-dtype", "vllm-ascend-sampler-triton-topk-unfiltered-zh")
+    original = original.replace("module.py", "private-only.py")
+    path.write_text(original)
+    raw = (root / "instruction.md").read_bytes().decode()
+    assert local_edit_scope(TaskSpec.load(root)) is None
+    assert public_instruction(root) == public_task_row(root)["instruction"] == raw
+    path.write_text(original + '\n[edit_scope]\nfiles = ["public.py"]\nprefixes = ["tests/"]\n')
+    spec = TaskSpec.load(root)
+    text = public_instruction(root)
+    assert text.startswith(raw) and "private-only.py" not in text
+    assert "public.py" in text and "tests/" in text
+    assert spec.edit_scope.rejected(["public.py", "tests/a.py", "private-only.py"]) == ["private-only.py"]
+    row = audit_tasks([root], [spec], "l2", None)["tasks"][0]
+    assert not row["target_path_in_prompt"] and not row["target_filename_in_prompt"]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"files": [""]},
+        {"files": ["a.py", "a.py"]},
+        {"files": ["a.py/"]},
+        {"files": ["a.py\nother.py"]},
+        {"files": ["a.py"], "prefixes": ["a.py/"]},
+        {"files": ["a/../b.py"]},
+        {"files": ["a//b.py"]},
+        {"files": ["/b.py"]},
+        {"files": ["C:/b.py"]},
+        {"files": ["a\\b.py"]},
+        {"files": ["./b.py"]},
+        {"prefixes": [""]},
+        {"prefixes": ["./"]},
+        {"prefixes": [".git/"]},
+        {"prefixes": ["tests"]},
+        {"prefixes": ["tests/*/"]},
+    ],
+)
+def test_invalid_edit_scope_fails_closed(data):
+    with pytest.raises(ValueError, match="edit_scope"):
+        EditScope.model_validate(data)
+
+
+@pytest.mark.parametrize("tiers", [("l1",), ("l3",), ("l2", "l3")])
+def test_scope_cannot_be_declared_for_tiers_without_controller_check(case, tiers):
+    payload = case["spec"].model_dump()
+    payload["environment"] = dict.fromkeys(tiers, payload["environment"]["l2"])
+    with pytest.raises(ValueError, match="L2-only"):
+        TaskSpec.model_validate(payload | {"edit_scope": {"prefixes": ["tests/"]}})

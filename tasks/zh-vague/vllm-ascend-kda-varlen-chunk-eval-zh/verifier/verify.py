@@ -6,7 +6,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import subprocess
 import sys
 import types
 from pathlib import Path
@@ -14,25 +13,6 @@ from pathlib import Path
 import torch
 
 ROOT = Path(os.environ.get("MINDIE_BENCH_WORKSPACE", ".")).resolve()
-ALLOWED_FILES = {"vllm_ascend/ops/triton/kda/kda.py"}
-
-
-def check_diff_scope() -> None:
-    if not (ROOT / ".git").exists():
-        return
-    proc = subprocess.run(
-        ["git", "diff", "--name-only"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return
-    changed = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
-    unexpected = changed - ALLOWED_FILES
-    if unexpected:
-        raise AssertionError(f"Modified files outside allowed scope: {sorted(unexpected)}")
 
 
 def load_kda_module():
@@ -167,7 +147,6 @@ def reference_mixed_forward(
 
 
 def verify() -> dict:
-    check_diff_scope()
     kda_mod = load_kda_module()
     assert hasattr(kda_mod, "chunk_kda_varlen_mixed_continuation"), (
         "Missing chunk_kda_varlen_mixed_continuation in vllm_ascend/ops/triton/kda/kda.py"

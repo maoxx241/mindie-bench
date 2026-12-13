@@ -11,32 +11,12 @@ import json
 import math
 import os
 import struct
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(os.environ.get("MINDIE_BENCH_WORKSPACE", ".")).resolve()
 TARGET_REL = "vllm_ascend/quantization/modelslim_config.py"
-ALLOWED_FILES = {TARGET_REL}
-
-
-def check_diff_scope() -> None:
-    if not (ROOT / ".git").exists():
-        return
-    proc = subprocess.run(
-        ["git", "diff", "--name-only"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return
-    changed = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
-    disallowed = {p for p in changed if p not in ALLOWED_FILES and not p.startswith("tests/")}
-    if disallowed:
-        raise AssertionError(f"Modified files outside allowed scope {sorted(ALLOWED_FILES)}: {sorted(disallowed)}")
 
 
 def load_modelslim_preflight_functions():
@@ -170,7 +150,6 @@ def verify_corrupted_scale_detection(preflight_fn) -> None:
 
 def main() -> None:
     try:
-        check_diff_scope()
         read_fn, vram_fn, preflight_fn = load_modelslim_preflight_functions()
         verify_workspace_checkpoint(read_fn, vram_fn, preflight_fn)
         verify_corrupted_scale_detection(preflight_fn)

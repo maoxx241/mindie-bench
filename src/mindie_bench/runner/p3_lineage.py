@@ -38,6 +38,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
+from mindie_bench.evaluation.edit_scope import instruction_sha256, public_instruction
 from mindie_bench.evaluation.oracle_freezer import freeze_oracle
 from mindie_bench.evaluation.split_manifest import validate_g3_timeline
 from mindie_bench.io import digest, task_hash, tree_hash
@@ -85,17 +86,6 @@ def _digest_or_unreadable(producer, role: str, reasons: list[str]) -> str | None
         reasons.append(f"{role}_invalid:{type(exc).__name__}")
         return None
 
-
-def _hash_file(path: Path, *, max_bytes: int | None = None) -> str:
-    hasher = hashlib.sha256()
-    read = 0
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            read += len(chunk)
-            if max_bytes is not None and read > max_bytes:
-                raise ValueError("receipt exceeds its bound")
-            hasher.update(chunk)
-    return hasher.hexdigest()
 
 def _receipt(locator: str, expected_sha256: str, role: str, reasons: list[str]) -> dict | None:
     path = Path(locator)
@@ -177,7 +167,7 @@ def _check_seed_root(seed: P3SeedRun, reasons: list[str], evidence: list[dict]) 
     if actual_task is not None and actual_task != seed.task_sha256:
         reasons.append("seed_task_bytes_changed")
     actual_instruction = _digest_or_unreadable(
-        lambda: _hash_file(root / "instruction.md"), "seed_instruction", reasons
+        lambda: instruction_sha256(public_instruction(root, task=task)), "seed_instruction", reasons
     )
     if actual_instruction is not None and actual_instruction != seed.instruction_sha256:
         reasons.append("seed_instruction_bytes_changed")
@@ -567,7 +557,7 @@ def evaluate_p3_lineage(
         if actual_task is not None and actual_task != manifest.downstream.task_sha256:
             reasons.append("downstream_task_bytes_changed")
         actual_instruction = _digest_or_unreadable(
-            lambda: _hash_file(Path(task_root) / "instruction.md"),
+            lambda: instruction_sha256(public_instruction(Path(task_root))),
             "downstream_instruction",
             reasons,
         )

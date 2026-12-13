@@ -12,7 +12,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from mindie_bench.evaluation.edit_scope import local_edit_scope
+from mindie_bench.evaluation.edit_scope import instruction_sha256, local_edit_scope, public_instruction
 from mindie_bench.evaluation.oracle_freezer import freeze_oracle
 from mindie_bench.io import read_json, sha256_file, task_hash, tree_hash
 from mindie_bench.models import TaskSpec
@@ -103,7 +103,9 @@ def audit_tasks(roots: list[Path], tasks: list[TaskSpec], tier: str, rechecks: P
             solutions[solution].append(info.instance_id)
         if info.role == "seed":
             seeds.add(info.instance_id)
-        key = (base, sha256_file(root / "instruction.md"), tree_hash(root / "verifier"), solution)
+        instruction = public_instruction(root, task=task)
+        instruction_digest = instruction_sha256(instruction)
+        key = (base, instruction_digest, tree_hash(root / "verifier"), solution)
         cases[key].append(info.instance_id)
         blockers = []
         if info.evidence != "verified":
@@ -122,7 +124,6 @@ def audit_tasks(roots: list[Path], tasks: list[TaskSpec], tier: str, rechecks: P
             else:
                 scope = _check_local(root, task, directory, task_digest)
                 check = "passed"
-        instruction = (root / "instruction.md").read_text(encoding="utf-8")
         rows.append(
             dict(
                 instance_id=info.instance_id,
@@ -132,6 +133,7 @@ def audit_tasks(roots: list[Path], tasks: list[TaskSpec], tier: str, rechecks: P
                 domain=info.domain_category,
                 knowledge_gradient=kb.knowledge_gradient,
                 edit_scope_enforced=tier == "l2" and local_edit_scope(task) is not None,
+                instruction_sha256=instruction_digest,
                 target_filename_in_prompt=any(
                     Path(path).name in instruction for path in kb.target_files if path
                 ),

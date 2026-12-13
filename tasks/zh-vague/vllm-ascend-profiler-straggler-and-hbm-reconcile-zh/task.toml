@@ -23,3 +23,7 @@ verifier_timeout_sec = 120
 [environment.l2]
 repo_path = "/Users/maoxx241/code/vllm-ascend"
 base_commit = "d3f50c66e209229ea7fbae2f5b17f1698d211809"
+
+[edit_scope]
+files = ["vllm_ascend/profiling_config.py", "vllm_ascend/worker/worker.py"]
+prefixes = ["tests/"]

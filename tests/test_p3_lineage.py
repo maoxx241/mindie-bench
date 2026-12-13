@@ -678,3 +678,26 @@ def test_task_hash_binds_the_real_downstream_bytes(tmp_path):
     assert task_hash(task_root) != binding.manifest.downstream.task_sha256
     with pytest.raises(P3LineageRejected, match="downstream_task_bytes_changed"):
         binding.admit(profile_id="p3-profile", product_group="P3_v003_flywheel", cohort="main", protocol="matched-product/1", task_id="heldout-task", task_root=task_root, verify_artifacts=True)
+
+
+def test_p3_checks_public_instruction_bytes_for_both_roles(tmp_path, case):
+    from mindie_bench.evaluation.edit_scope import public_instruction
+
+    root = case["task"]
+    path = root / "task.toml"
+    path.write_text(path.read_text() + '\n[edit_scope]\nfiles = ["module.py"]\n')
+    _, manifest = build_lineage(
+        tmp_path / "lineage",
+        downstream_task_sha256=task_hash(root),
+        downstream_instruction_sha256=sha_bytes(public_instruction(root).encode()),
+    )
+    assert evaluate_p3_lineage(manifest, task_root=root)["status"] == "admitted"
+    # Keep the raw Markdown unchanged in both roles and only change the public constraints.
+    path.write_text(path.read_text().replace('\nfiles = ["module.py"]\n', '\nfiles = ["other.py"]\n'))
+    seed = Path(manifest.seed.seed_root_locator) / "task.toml"
+    seed.write_text(
+        seed.read_text().replace("[environment.l1]", "[environment.l2]")
+        + '\n[edit_scope]\nfiles = ["seed.py"]\n'
+    )
+    reasons = evaluate_p3_lineage(manifest, task_root=root)["reasons"]
+    assert {"downstream_instruction_bytes_changed", "seed_instruction_bytes_changed"} <= set(reasons)

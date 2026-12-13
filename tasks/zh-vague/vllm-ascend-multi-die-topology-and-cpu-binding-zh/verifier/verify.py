@@ -10,14 +10,12 @@ import importlib.util
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import types
 from pathlib import Path
 
 ROOT = Path(os.environ.get("MINDIE_BENCH_WORKSPACE", ".")).resolve()
-ALLOWED_FILES = {"vllm_ascend/cpu_binding.py", "vllm_ascend/platform.py"}
 
 SAMPLE_NPU_SMI_M = """\
 NPU ID                         Chip ID                        Chip Logic ID                  Chip Name
@@ -78,26 +76,6 @@ SAMPLE_TOPO_16_DIES = "\n".join(
 SAMPLE_LSCPU = "\n".join(
     ["CPU NODE"] + [f"{cpu} {cpu // 48}" for cpu in range(192)]
 )
-
-
-def check_diff_scope() -> None:
-    if not (ROOT / ".git").exists():
-        return
-    proc = subprocess.run(
-        ["git", "diff", "--name-only"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return
-    changed = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
-    disallowed = {
-        p for p in changed if p not in ALLOWED_FILES and not p.startswith("tests/") and not p.startswith("docs/")
-    }
-    if disallowed:
-        raise AssertionError(f"Modified files outside allowed scope {sorted(ALLOWED_FILES)}: {sorted(disallowed)}")
 
 
 def load_cpu_binding_module():
@@ -297,7 +275,6 @@ def verify_platform_helpers(decode_fn, select_fn) -> None:
 
 def main() -> None:
     try:
-        check_diff_scope()
         cb_mod = load_cpu_binding_module()
         decode_fn, select_fn = load_platform_helpers()
         verify_cpu_binding(cb_mod)

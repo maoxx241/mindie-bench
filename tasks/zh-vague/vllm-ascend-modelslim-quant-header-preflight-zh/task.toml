@@ -25,3 +25,7 @@ verifier_timeout_sec = 180
 [environment.l2]
 repo_path = "/Users/maoxx241/code/vllm-ascend"
 base_commit = "08911531fe760750c81a8e281129584951265a2b"
+
+[edit_scope]
+files = ["vllm_ascend/quantization/modelslim_config.py"]
+prefixes = ["tests/"]

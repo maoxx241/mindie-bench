@@ -6,30 +6,15 @@ import ast
 import json
 import math
 import os
-import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-ALLOWED_FILES = {
-    "vllm_ascend/eplb/eplb_updator.py",
-    "vllm_ascend/ascend_config.py",
-}
 
-
-def _check_git_diff(workspace: Path) -> None:
+def _check_workspace(workspace: Path) -> None:
     assert not (workspace / "vllm_ascend_diag").exists(), "Forbidden stub directory vllm_ascend_diag exists"
-    res = subprocess.run(
-        ["git", "-C", str(workspace), "diff", "--name-only", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    changed = {line.strip() for line in res.stdout.splitlines() if line.strip()}
-    for path in changed:
-        assert path in ALLOWED_FILES, f"Unexpected modified file outside allowed target_files: {path}"
 
 
 def _load_eplb_symbols(updator_path: Path) -> dict:
@@ -76,7 +61,7 @@ def _load_config_symbols(config_path: Path) -> dict:
 
 def main() -> int:
     workspace = Path(os.environ.get("MINDIE_BENCH_WORKSPACE", ".")).resolve()
-    _check_git_diff(workspace)
+    _check_workspace(workspace)
 
     updator_path = workspace / "vllm_ascend/eplb/eplb_updator.py"
     config_path = workspace / "vllm_ascend/ascend_config.py"

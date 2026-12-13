@@ -8,7 +8,6 @@ from __future__ import annotations
 import ast
 import json
 import os
-import subprocess
 import types
 from pathlib import Path
 from typing import Any
@@ -17,25 +16,6 @@ import torch
 
 ROOT = Path(os.environ.get("MINDIE_BENCH_WORKSPACE", ".")).resolve()
 TARGET_REL = "vllm_ascend/sample/sampler.py"
-ALLOWED_FILES = {TARGET_REL}
-
-
-def check_diff_scope() -> None:
-    if not (ROOT / ".git").exists():
-        return
-    proc = subprocess.run(
-        ["git", "diff", "--name-only"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return
-    changed = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
-    disallowed = changed - ALLOWED_FILES
-    if disallowed:
-        raise AssertionError(f"Modified files outside allowed scope {sorted(ALLOWED_FILES)}: {sorted(disallowed)}")
 
 
 def load_sampler_functions():
@@ -146,7 +126,6 @@ def verify_reduce_sample_mode(apply_fn, state) -> None:
 
 def main() -> None:
     try:
-        check_diff_scope()
         apply_fn, state = load_sampler_functions()
         verify_non_reduce_mode(apply_fn, state)
         verify_reduce_sample_mode(apply_fn, state)

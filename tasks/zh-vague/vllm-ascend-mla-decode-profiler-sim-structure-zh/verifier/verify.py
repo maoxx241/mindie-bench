@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import json
 import os
-import subprocess
 import sys
 from copy import copy, deepcopy
 from pathlib import Path
@@ -13,12 +12,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
-
-ALLOWED_FILES = {
-    "vllm_ascend/ops/mla.py",
-    "vllm_ascend/worker/model_runner_v1.py",
-    "vllm_ascend/attention/mla_v1.py",
-}
 
 
 class TrackedTensor:
@@ -78,19 +71,8 @@ class TrackedTensor:
         return TrackedTensor(self._t.view(*shape), self._stats)
 
 
-def _check_git_diff(workspace: Path) -> None:
+def _check_workspace(workspace: Path) -> None:
     assert not (workspace / "vllm_ascend_diag").exists(), "Forbidden stub directory vllm_ascend_diag exists"
-    res = subprocess.run(
-        ["git", "-C", str(workspace), "diff", "--name-only", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    changed = {line.strip() for line in res.stdout.splitlines() if line.strip()}
-    for path in changed:
-        assert path in ALLOWED_FILES or path.startswith("tests/"), (
-            f"Unexpected modified file outside allowed target_files: {path}"
-        )
 
 
 def _load_mla_functions(mla_path: Path, forward_ctx: Any, custom_op_hook: Any) -> dict:
@@ -162,7 +144,7 @@ def _load_runner_metadata_method(runner_path: Path):
 
 def main() -> int:
     workspace = Path(os.environ.get("MINDIE_BENCH_WORKSPACE", ".")).resolve()
-    _check_git_diff(workspace)
+    _check_workspace(workspace)
 
     mla_path = workspace / "vllm_ascend/ops/mla.py"
     runner_path = workspace / "vllm_ascend/worker/model_runner_v1.py"

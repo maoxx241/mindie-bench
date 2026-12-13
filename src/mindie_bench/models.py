@@ -201,18 +201,51 @@ class PerformanceContract(StrictModel):
         return self
 
 
+class EditScope(StrictModel):
+    """Public, repository-relative restrictions on the L2 candidate patch."""
+
+    files: tuple[str, ...] = ()
+    prefixes: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def valid_paths(self):
+        if not self.files and not self.prefixes:
+            raise ValueError("edit_scope requires at least one file or directory")
+        seen: set[str] = set()
+        for paths, directory in ((self.files, False), (self.prefixes, True)):
+            for value in paths:
+                path = value.removesuffix("/")
+                if (
+                    value.endswith("/") != directory
+                    or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", path)
+                    or {".", "..", ".git"}.intersection(path.casefold().split("/"))
+                    or path in seen
+                ):
+                    raise ValueError(f"invalid or duplicate edit_scope path: {value!r}")
+                seen.add(path)
+        return self
+
+    def rejected(self, changed: list[str]) -> list[str]:
+        return [
+            path for path in changed if path not in self.files and not path.startswith(self.prefixes)
+        ]
+
+
 class TaskSpec(StrictModel):
     schema_version: Literal["1.0"]
     task: TaskInfo
     mindie_knowledge: KnowledgeSpec
     budget: Budget = Field(default_factory=Budget)
     environment: dict[Literal["l1", "l2", "l3"], SourceEnvironment]
+    edit_scope: EditScope | None = None
     oracle: OracleContract = Field(default_factory=OracleContract)
     performance: PerformanceContract | None = None
     inference: InferenceContract | None = None
 
     @model_validator(mode="after")
-    def performance_admission(self):
+    def task_admission(self):
+        if self.edit_scope is not None and set(self.environment) != {"l2"}:
+            raise ValueError("edit_scope requires an L2-only task")
         labels = [self.task.domain_category, str(self.task.source.get("task_type", ""))]
         if any("performance" in label.casefold() for label in labels) and self.performance is None:
             raise ValueError("performance task requires an explicit performance contract")

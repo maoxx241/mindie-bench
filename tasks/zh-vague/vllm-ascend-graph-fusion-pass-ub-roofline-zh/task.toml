@@ -23,3 +23,6 @@ verifier_timeout_sec = 120
 [environment.l2]
 repo_path = "/Users/maoxx241/code/vllm-ascend"
 base_commit = "bcc6bd4d0e7db67e489b2beeae0488975147f919"
+
+[edit_scope]
+files = ["vllm_ascend/compilation/graph_fusion_pass_manager.py"]

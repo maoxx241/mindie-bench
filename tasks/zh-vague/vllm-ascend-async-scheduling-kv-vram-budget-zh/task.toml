@@ -23,3 +23,6 @@ verifier_timeout_sec = 120
 [environment.l2]
 repo_path = "/Users/maoxx241/code/vllm-ascend"
 base_commit = "0031f376146ff4534df9fa385109392f4b053bc1"
+
+[edit_scope]
+files = ["vllm_ascend/core/kv_cache_interface.py", "vllm_ascend/worker/model_runner_v1.py"]

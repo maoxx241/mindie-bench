@@ -25,3 +25,7 @@ verifier_timeout_sec = 180
 [environment.l2]
 repo_path = "/Users/maoxx241/code/vllm-ascend"
 base_commit = "b35a1ea196d16421383d2041a4d695a4731d7143"
+
+[edit_scope]
+files = ["vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py"]
+prefixes = ["tests/"]

@@ -22,3 +22,6 @@ verifier_timeout_sec = 180
 [environment.l2]
 repo_path = "/Users/maoxx241/code/vllm-ascend"
 base_commit = "9d771b63803f68ed50a9b8a23b34c988986ba236"
+
+[edit_scope]
+files = ["vllm_ascend/attention/sfa_v1.py"]

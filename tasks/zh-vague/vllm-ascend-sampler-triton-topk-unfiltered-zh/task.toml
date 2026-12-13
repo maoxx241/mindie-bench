@@ -25,3 +25,6 @@ verifier_timeout_sec = 180
 [environment.l2]
 repo_path = "/Users/maoxx241/code/vllm-ascend"
 base_commit = "4f3479d170c20c742b9d8b5bff5c1935bd3f86b7"
+
+[edit_scope]
+files = ["vllm_ascend/sample/sampler.py"]

@@ -27,3 +27,6 @@ verifier_timeout_sec = 180
 [environment.l2]
 repo_path = "/Users/maoxx241/code/vllm-ascend"
 base_commit = "9936a1df5c94f3b0df5630fc3b7c1139110162a7"
+
+[edit_scope]
+files = ["vllm_ascend/ops/triton/kda/kda.py"]
