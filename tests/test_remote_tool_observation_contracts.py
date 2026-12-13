@@ -62,7 +62,7 @@ def test_native_command_aliases_are_execution():
         ("remote_write_stdin", {"session_id": "job", "chars": ""}, "observation"),
         ("remote_write_stdin", {"session_id": "job", "chars": "x"}, "control"),
         ("remote_manage_task", {"TaskId": "job", "Action": "status"}, "observation"),
-        ("remote_manage_task", {"TaskId": "job", "Action": "list"}, "other"),
+        ("remote_manage_task", {"TaskId": "job", "Action": "list"}, "observation"),
         ("remote_manage_task", {"TaskId": "job", "Action": "kill"}, "control"),
         ("remote_manage_task", {"TaskId": "job", "Action": "send_input"}, "control"),
     ],
@@ -87,7 +87,7 @@ def _pending_edit(name):
         else _call("submitted", "remote_run_command", CommandLine=command)
     )
     call.result_observation = ToolResultObservation(
-        source="codex_mcp",
+        source="dsh_tool_result" if name == "remote_job" else "claude_tool_result",
         result_schema=REMOTE_SCHEMA,
         classification="pending",
         operation_kind="execution",
@@ -102,7 +102,7 @@ def _pending_edit(name):
 def _terminal(name, arguments, operation):
     call = _call("confirmed", name, turn=2, **arguments)
     call.result_observation = ToolResultObservation(
-        source="codex_mcp",
+        source="dsh_tool_result" if name == "remote_job" else "claude_tool_result",
         result_schema=REMOTE_SCHEMA,
         classification="business_success",
         operation_kind=operation,
@@ -121,10 +121,10 @@ def _terminal(name, arguments, operation):
     [
         ("remote_job", {"job_id": "job-1", "action": "status"}, "observation", True),
         ("remote_job", {"job_id": "job-1", "action": "output"}, "observation", False),
-        ("remote_job", {"job_id": "job-1", "action": "list"}, "other", False),
+        ("remote_job", {"job_id": "job-1", "action": "list"}, "observation", False),
         ("remote_job", {"job_id": "other", "action": "status"}, "observation", False),
         ("remote_manage_task", {"TaskId": "job-1", "Action": "status"}, "observation", True),
-        ("remote_manage_task", {"TaskId": "job-1", "Action": "list"}, "other", False),
+        ("remote_manage_task", {"TaskId": "job-1", "Action": "list"}, "observation", False),
         ("remote_manage_task", {"TaskId": "job-1", "Action": "kill"}, "control", False),
         ("remote_manage_task", {"TaskId": "job-1", "Action": "send_input"}, "control", False),
         ("remote_manage_task", {"TaskId": "other", "Action": "status"}, "observation", False),
@@ -186,7 +186,7 @@ def test_numeric_codex_poll_kill_exclusion_empty_mcp_and_file_read():
         id="c2",
         name="remote_write_stdin",
         component="remote-dev",
-        arguments={"session_id": 42.0, "chars": ""},
+        arguments={"session_id": 42, "action": "status"},
         turn=2,
         started_sec=1.0,
         ended_sec=2.0,
@@ -204,6 +204,9 @@ def test_numeric_codex_poll_kill_exclusion_empty_mcp_and_file_read():
     )
     obs, _ = target_access_observations(Trajectory(calls=[edit, poll]), ["mod.py"])
     assert obs[0]["call_outcome"] == "success"
+    poll.arguments["session_id"] = 42.0
+    unbound, _ = target_access_observations(Trajectory(calls=[edit, poll]), ["mod.py"])
+    assert unbound[0]["call_outcome"] == "unknown"
 
     # 3. Control call (Action="kill") or different target_id cannot establish first_recorded_success_call_index
     test_cmd = ToolCall(
