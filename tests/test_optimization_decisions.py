@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 OPTIMIZATION = Path(__file__).resolve().parents[1] / "benchmarks/engineering/optimization"
-TASKS = ("pd-frontier",)
+TASKS = ("pd-frontier", "holdout")
 
 
 @pytest.mark.tier0
@@ -77,3 +77,54 @@ def test_pd_p95_is_pooled_nearest_rank():
     judge = runpy.run_path(str(OPTIMIZATION / "pd-frontier/judge.py"))
     assert judge["_expected"](judge["_tail"](19))["selected"] is None
     assert judge["_expected"](judge["_tail"](20))["selected"] == "tail"
+
+
+@pytest.mark.tier0
+def test_abba_uses_cycles_and_an_exact_noise_dead_band():
+    judge = runpy.run_path(str(OPTIMIZATION / "holdout/judge.py"))
+    expected = judge["_expected"]
+    assert expected(judge["_steady"](4))["decision"] == "keep"
+    case = judge["_steady"](5)
+    report = expected(case)
+    assert report["decision"] == "adopt"
+    assert report["metrics"] == {
+        "threshold": [51, 50], "pooled": [6, 5], "wins": 5, "losses": 0, "ties": 0,
+        "p_up": [1, 32], "p_down": [1, 1], "mixed": [1, 1], "single": [1, 1],
+        "ttft": [1, 1], "tpot": [1, 1],
+    }
+    report["metrics"]["p_up"][0] = True
+    assert not judge["verify"](case, report)
+    case["aa_us"] = [[100, 120]]
+    tie = expected(case)
+    assert tie["decision"] == "keep"
+    assert tie["metrics"]["ties"] == 5
+    assert tie["metrics"]["p_up"] == tie["metrics"]["p_down"] == [1, 1]
+
+
+@pytest.mark.tier0
+def test_abba_signs_do_not_mask_the_pooled_loss_and_guard_regressions():
+    judge = runpy.run_path(str(OPTIMIZATION / "holdout/judge.py"))
+    expected = judge["_expected"]
+    example = expected(judge["_masked"]())
+    assert example["metrics"]["p_up"] == [9, 256]
+    assert example["metrics"]["pooled"] == [48, 185]
+    assert example["decision"] == "keep"
+    assert expected(judge["_edges"](2, 80, 109))["decision"] == "reject"
+    assert expected(judge["_edges"](2, 94, 96))["decision"] == "adopt"
+    assert expected(judge["_edges"](4, 110, 111))["decision"] == "reject"
+
+
+@pytest.mark.tier0
+def test_abba_never_silently_retries_business_failures_or_drops_incomplete_pairs():
+    judge = runpy.run_path(str(OPTIMIZATION / "holdout/judge.py"))
+    expected = judge["_expected"]
+    cases = judge["_corrupt"]
+    assert expected(cases("mixed")) == dict(
+        decision="blocked", metrics=None, invalid=[[0, 0], [1, 0]], failed=[[2, 1]], retried=[[2, 1]]
+    )
+    assert expected(cases("failed")) == dict(
+        decision="reject", metrics=None, failed=[[1, 0], [3, 0]], retried=[[3, 0]], invalid=[]
+    )
+    assert expected(cases("recovered"))["invalid"] == [[1, 0]]
+    recovered = expected(cases("retry"))
+    assert recovered["decision"] == "adopt" and recovered["retried"] == [[1, 0], [2, 0]]
