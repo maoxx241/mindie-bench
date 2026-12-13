@@ -218,6 +218,7 @@ if __name__ == "__main__":
             raise RuntimeError("quota control")
         if valid_plan({"pack": [True] * 6, "restore": [3, 5]}, request(simple, 0)):
             raise RuntimeError("integer control")
-        print("EP2 negative controls OK")
+        # The sealed probe hashes the exact stdout bytes on every host.
+        sys.stdout.buffer.write(b"EP2 negative controls OK\n")
         raise SystemExit(0)
     raise SystemExit(main())

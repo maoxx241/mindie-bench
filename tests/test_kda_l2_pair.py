@@ -47,11 +47,11 @@ def test_controller_projects_one_api_without_sibling_or_answer(tmp_path, role, p
         assert local_edit_scope(spec).rejected(["other.py"]) == ["other.py"]
         assert not (workspace / ".git").exists()
         assert [p.relative_to(workspace).as_posix() for p in workspace.rglob("*") if p.is_file()] == [target]
-        source = (workspace / target).read_text()
+        source = (workspace / target).read_text(encoding="utf-8")
         assert hashlib.sha256(source.encode()).hexdigest() == spec.task.source["baseline_sha256"]
         assert spec.task.source["origin_function"] in source
         assert other.task.source["origin_function"] not in source
-        prompt = (root / "instruction.md").read_text()
+        prompt = (root / "instruction.md").read_text(encoding="utf-8")
         for hint in ("# BUG", "FIXME", "TODO", "gold_patch", "verifier", "对应修复"):
             assert hint not in source + prompt
         assert "kda.py" not in prompt and "vllm_ascend/" not in prompt

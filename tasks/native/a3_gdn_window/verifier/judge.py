@@ -266,6 +266,7 @@ if __name__ == "__main__":
         reference = expected(control)
         if reference != [[[0, 9, [2]]]] or valid([[[0, 9, [True]]]], reference):
             raise RuntimeError("invalid packed state control")
-        print("GDN controls OK")
+        # The sealed probe hashes the exact stdout bytes on every host.
+        sys.stdout.buffer.write(b"GDN controls OK\n")
         raise SystemExit(0)
     raise SystemExit(main())

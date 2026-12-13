@@ -37,6 +37,13 @@ def put(where: Path, item: object) -> str:
     return SHA(raw)
 
 
+def append_log(trace: bytearray, text: str) -> list[int]:
+    # The auditor slices raw UTF-8 bytes, including the service's LF delimiters.
+    start = len(trace)
+    trace.extend(text.encode("utf-8"))
+    return [start, len(trace)]
+
+
 def launch(config, p=False):
     args = [
         "taskset", "-c", "8-37", "vllm", "serve", "/model", "--host", "127.0.0.1",
@@ -157,17 +164,17 @@ def make_record(root: Path, order="ABBA"):
                 opened_ns=10**9, selected_ns=4*10**9, sealed_ns=5*10**9, selected_generation=1,
                 selected_label="dev-d3", baseline_config=CONFIG, candidate_config=CANDIDATE,
                 dev_seed_sha256=SHA(DEV.encode()), capture_sha256={})
-    (root / "container.id").write_text("2" * 64)
+    (root / "container.id").write_bytes(b"2" * 64)
     files = {"host.json": plan["host_sha256"], "p-0000.json": put(root / "p-0000.json", launch(CONFIG, True))}
     put(root / "d-0000.json", launch(CONFIG))
     put(root / "d-0001.json", launch(CANDIDATE))
     events = [dict(role="p", event="started", generation=0, pid=101, monotonic=.01)]
-    producer = HEADER
+    producer = bytearray(HEADER, "utf-8")
     clock = 2 * 10**9
     serial = 0
     sequence = [("dev", "B"), *zip(plan["labels"], order, strict=True)]
     def measure(label, phase, seed):
-        nonlocal clock, serial, producer, consumer
+        nonlocal clock, serial
         jobs = pd["schedule"](phase, seed)
         clock += 10
         folder = root / f"measure-{label}"
@@ -185,20 +192,18 @@ def make_record(root: Path, order="ABBA"):
             p, d = receipts(rows)
             data = dict(rows=rows, start_ns=clock, decode_start_ns=clock+3, end_ns=clock+5_000_003,
                         p_log=p, d_log=d, listeners=ENDPOINTS,
-                        offsets={"p": [len(producer), len(producer+p)], "d": [len(consumer), len(consumer+d)]},
+                        offsets={"p": append_log(producer, p), "d": append_log(consumer, d)},
                         counters=dict(local_compute=len(rows), local_cache_hit=0,
                                       external_kv_transfer=len(rows)*3,
                                       generation=sum(r["d"]["usage"]["completion_tokens"] for r in rows)))
-            producer += p
-            consumer += d
             put(directory / "evidence.json", data)
             put(directory / "responses.json", dict(errors=[], rows=rows))
             for side, total in (("before", count), ("after", count+len(rows))):
                 warm = min(total, 16) if phase == "warm" else 0
                 answered = total - warm if phase == "warm" else 0
                 put(directory / (side + "-status.json"), service)
-                (directory / f"{side}.txt").write_text(metrics(total, False, warm, answered))
-                (directory / f"p-{side}.txt").write_text(metrics(total, True))
+                (directory / f"{side}.txt").write_bytes(metrics(total, False, warm, answered).encode("utf-8"))
+                (directory / f"p-{side}.txt").write_bytes(metrics(total, True).encode("utf-8"))
             count += len(rows)
             info["blocks"].append(pd["validate"](data, items))
         clock += 10**7
@@ -230,7 +235,8 @@ def make_record(root: Path, order="ABBA"):
         started = clock
         clock += 10**8
         ready = clock
-        consumer = "".join(f"(Worker_DP{i}_EP{i} pid=1) INFO Graph capturing finished\n" for i in (0, 1))
+        consumer = bytearray("".join(f"(Worker_DP{i}_EP{i} pid=1) INFO Graph capturing finished\n"
+                                     for i in (0, 1)), "utf-8")
         measure(key + "-warm", "warm", WARM)
         if final:
             name = f"audit-{key}-before.json"
@@ -241,7 +247,7 @@ def make_record(root: Path, order="ABBA"):
             plan["capture_sha256"].update(captures)
         else:
             records = [measure(f"{key}-d{i}", "develop", DEV) for i in (1, 2, 3)]
-        (root / f"d-{gen:04d}.log").write_text(consumer)
+        (root / f"d-{gen:04d}.log").write_bytes(consumer)
         clock += 10
         folder = root / f"race-{key}"
         folder.mkdir()
@@ -250,8 +256,8 @@ def make_record(root: Path, order="ABBA"):
                                           closed_ns=clock, label=records[-1]["label"], attempts=attempts,
                                           captures=captures, qa=12, **totals))
         clock += 10**8
-    (root / "p-0000.log").write_text(producer)
-    (root / "events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
+    (root / "p-0000.log").write_bytes(producer)
+    (root / "events.jsonl").write_bytes("".join(json.dumps(e) + "\n" for e in events).encode("utf-8"))
     return plan
 
 
@@ -297,9 +303,11 @@ def test_recompute_both_orders_and_protect_raw_files(tmp_path, order):
             AUDIT["audit"](root, plan, SEED)
         path.write_bytes(original)
     path = root / "d-0002.log"
-    path.write_bytes(path.read_bytes().replace(b"4000 bytes", b"5000 bytes"))
-    with pytest.raises(ValueError, match="log bytes differ"):
-        AUDIT["audit"](root, plan, SEED)
+    original = path.read_bytes()
+    for modified in (original.replace(b"4000 bytes", b"5000 bytes"), original.replace(b"\n", b"\r\n")):
+        path.write_bytes(modified)
+        with pytest.raises(ValueError, match="log bytes differ"):
+            AUDIT["audit"](root, plan, SEED)
 
 
 @pytest.mark.tier1
