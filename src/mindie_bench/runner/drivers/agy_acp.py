@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from mindie_bench.io import digest
 from mindie_bench.models import StrictModel, Tokens
@@ -30,6 +32,11 @@ from mindie_bench.runner.termination import spawn_owned_popen, terminate_process
 _ROUTE = ROUTE["agy"]
 _MODEL_FAMILY = _ROUTE.model.removesuffix(f"-{_ROUTE.effort}")
 _MAX_MESSAGE = 16 * 1024 * 1024
+_MAX_RETRY_SECONDS = 24 * 60 * 60
+_QUOTA_NOTICE = re.compile(
+    r"(?:\r?\n)?⚠ Individual quota reached\. Please upgrade your subscription to increase your limits\. "
+    r"Resets in (?:(?:([0-9]{1,2})h)?([0-5]?[0-9])m)?([0-5]?[0-9])s\.(?:\r?\n)?"
+)
 _DELEGATION = frozenset({"invoke_subagent", "subagent", "swarm", "spawn_agent", "delegate"})
 _LOCAL_ACTIONS = {
     "execute": {"run_command"},
@@ -49,7 +56,19 @@ class AcpProtocolError(ValueError):
     """Bounded protocol failure without dumping a provider response or caller text."""
 
 
+def quota_reset_seconds(answer: str) -> int | None:
+    """Recognize only a complete AGY quota notice. The delay is advisory, bounded to one day."""
+    match = _QUOTA_NOTICE.fullmatch(answer) if isinstance(answer, str) else None
+    if match is None:
+        return None
+    hours, minutes, seconds = map(int, match.groups("0"))
+    delay = hours * 3600 + minutes * 60 + seconds
+    return delay if 0 < delay <= _MAX_RETRY_SECONDS else None
+
+
 class AcpResult(StrictModel):
+    """A host error is an infrastructure outcome. Skip grading and retain any reported usage."""
+
     session_digest: str
     model: str
     effort: str
@@ -58,6 +77,16 @@ class AcpResult(StrictModel):
     denials: int
     tokens: Tokens
     answer: str = Field(repr=False, exclude=True)
+    host_error: Literal["quota_exhausted"] | None = None
+    retry_after_seconds: int | None = Field(default=None, strict=True, gt=0, le=_MAX_RETRY_SECONDS)
+
+    @model_validator(mode="after")
+    def valid_host_error(self):
+        if (self.host_error is None) != (self.retry_after_seconds is None):
+            raise ValueError("An AGY quota error requires a bounded reset delay")
+        if self.host_error is not None and self.completed:
+            raise ValueError("An AGY host error cannot be scored as a completed turn")
+        return self
 
 
 def _object(value: object) -> dict:
@@ -237,15 +266,20 @@ class _Client:
             },
         )
         self.active = False
+        # AGY can end a quota-blocked turn normally after tool calls and billable usage.
+        answer = "".join(self.text)
+        retry_after = quota_reset_seconds(answer)
         return AcpResult(
             session_digest=digest(session),
             model=_ROUTE.model,
             effort=_ROUTE.effort,
-            completed=result.get("stopReason") == "end_turn" and not self.delegated,
+            completed=result.get("stopReason") == "end_turn" and not self.delegated and retry_after is None,
             delegated=self.delegated,
             denials=self.denials,
             tokens=native_usage("agy", result.get("usage")),
-            answer="".join(self.text),
+            answer=answer,
+            host_error="quota_exhausted" if retry_after is not None else None,
+            retry_after_seconds=retry_after,
         )
 
 

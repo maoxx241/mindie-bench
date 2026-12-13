@@ -44,6 +44,7 @@ class Calls:
     explain_calls: int
     explain_successful: int
     inline_bodies: int
+    prerequisite_only: int
     spills: int
     metadata_only: int
 
@@ -62,10 +63,37 @@ class Cell:
     tools: Calls | None = None
     initial_verdict: str | None = None
     warnings: tuple[str, ...] = ()
+    quota_retry_seconds: int | None = None
+
+    @property
+    def comparison_status(self) -> str:
+        # Preserve the verifier's judgment of the files. A provider interruption
+        # *before submission* means that the scheduled model turn did not finish.
+        return TerminalStatus.INFRA if self.quota_retry_seconds is not None else self.status
 
 
 def _count(value: object) -> bool:
     return type(value) is int and value >= 0
+
+
+def _quota_interruption(folder: Path, record: dict) -> int | None:
+    """Read only the terminal ACP response, never logs, tool output or model rationale."""
+    if record["host"] != "agy":
+        return None
+    native = record.get("native")
+    if isinstance(native, dict) and native.get("host_error") == "quota_exhausted":
+        delay = native.get("retry_after_seconds")
+        if _count(delay) and 0 < delay <= 86400:
+            return delay
+    if not (folder / "agy.json").is_file():
+        return None
+    from mindie_bench.runner.drivers.agy_acp import quota_reset_seconds
+
+    result = read_json(folder / "agy.json")
+    answer = result.get("answer")
+    if result.get("stop_reason") == "end_turn" and isinstance(answer, str):
+        return quota_reset_seconds(answer)
+    return None
 
 
 def _usage(folder: Path, record: dict) -> Usage | None:
@@ -93,7 +121,7 @@ def tool_counts(host: str, group: str, events: list[dict]) -> Calls:
     pending: dict[tuple, str] = {}
     completed: set[str] = set()
     total = successful = knowledge = kb_ok = 0
-    explains = explain_ok = inline = spills = metadata = 0
+    explains = explain_ok = inline = prerequisite = spills = metadata = 0
     for event in events:
         kind = event["kind"]
         if kind not in ("call", "receipt"):
@@ -123,9 +151,14 @@ def tool_counts(host: str, group: str, events: list[dict]) -> Calls:
                 if event.get("spill") is True:
                     spills += 1
                 elif event.get("spill") is False:
-                    inline += int(event.get("has_body") is True)
-                    metadata += int(event.get("has_body") is False)
-    return Calls(total, successful, knowledge, kb_ok, explains, explain_ok, inline, spills, metadata)
+                    if event.get("has_body") is True:
+                        inline += 1
+                    elif event.get("has_body") is False:
+                        if event.get("requires_body") is True:
+                            prerequisite += 1
+                        else:
+                            metadata += 1
+    return Calls(total, successful, knowledge, kb_ok, explains, explain_ok, inline, prerequisite, spills, metadata)
 
 
 def _auxiliary(folder: Path, rec: dict) -> tuple[Usage | None, Calls | None, tuple[str, ...]]:
@@ -216,11 +249,17 @@ def read_cell(root: Path, plan: dict, rep: int, host: str, tid: str, group: str,
                         dict(binding, oracle=stamp["sha256"], oracle_sha256=stamp["oracle_sha256"]),
                         {"proof": new}, None)
     usage, tools, warnings = _auxiliary(folder, rec)
+    try:
+        retry = _quota_interruption(folder, rec)
+    except (OSError, ValueError, AttributeError, TypeError):
+        retry = None
+        warnings += ("invalid_acp_receipt",)
     seconds = rec.get("seconds")
     if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
         seconds = None
         warnings += ("invalid_time",)
-    return Cell(*where, status, started, "wall_deadline" in rec["reasons"], seconds, usage, tools, original, warnings)
+    return Cell(*where, status, started, "wall_deadline" in rec["reasons"], seconds, usage, tools, original,
+                warnings, retry)
 
 
 def _ratio(n: int, d: int) -> float | None:
@@ -234,8 +273,9 @@ def _time(cells: list[Cell]) -> dict:
 
 
 def summarize(cells: list[Cell]) -> dict:
-    counts = Counter(c.status for c in cells)
-    valid = [c for c in cells if c.status in VALID]
+    counts = Counter(c.comparison_status for c in cells)
+    interrupted = Counter(c.status for c in cells if c.quota_retry_seconds is not None)
+    valid = [c for c in cells if c.comparison_status in VALID]
     successes = [c for c in valid if c.status == TerminalStatus.PASS]
     n = len(successes)
     started = sum(c.started for c in cells)
@@ -251,15 +291,18 @@ def summarize(cells: list[Cell]) -> dict:
     explains = sum(r.explain_calls for r in tools)
     explain_ok = sum(r.explain_successful for r in tools)
     bodies = sum(r.inline_bodies for r in tools)
+    prerequisite = sum(r.prerequisite_only for r in tools)
     spills = sum(r.spills for r in tools)
     metadata = sum(r.metadata_only for r in tools)
-    missing = explain_ok - bodies - spills - metadata
-    delivery = dict(calls=explains, successful=explain_ok, inline=bodies, spills=spills, metadata_only=metadata,
+    missing = explain_ok - bodies - prerequisite - spills - metadata
+    delivery = dict(calls=explains, successful=explain_ok, inline=bodies, prerequisite_only=prerequisite,
+                    spills=spills, metadata_only=metadata,
                     missing=missing, inline_rate=_ratio(bodies, explains) if not missing else None)
     tasks = {c.tid for c in cells}
-    missed = {c.tid for c in cells if c.status != TerminalStatus.PASS}
+    missed = {c.tid for c in cells if c.comparison_status != TerminalStatus.PASS}
     return dict(planned=len(cells), distinct_tasks=len(tasks), all_repetitions_passed=len(tasks - missed),
                 started=started, valid=len(valid), **{s.value: counts[s] for s in TerminalStatus},
+                provider_quota=sum(interrupted.values()), interrupted_statuses=dict(interrupted),
                 blocked=counts["blocked"], timeouts=sum(c.timeout for c in cells), success_rate=_ratio(n, len(valid)),
                 valid_seconds=_time(valid), success_seconds=_time(successes), usage=costs,
                 tools=dict(observed=len(tools), missing=started - len(tools), sessions=sum(r.total > 0 for r in tools),
@@ -272,7 +315,7 @@ def _paired(cells: list[Cell], group: str) -> dict:
     ref = {(c.repetition, c.tid): c for c in cells if c.group == Group.G0}
     pairs = [(ref[c.repetition, c.tid], c) for c in cells
              if c.group == group and (c.repetition, c.tid) in ref]
-    valid = [(a, b) for a, b in pairs if a.status in VALID and b.status in VALID]
+    valid = [(a, b) for a, b in pairs if a.comparison_status in VALID and b.comparison_status in VALID]
     wins = sum(a.status != b.status and b.status == TerminalStatus.PASS for a, b in valid)
     losses = sum(a.status != b.status and a.status == TerminalStatus.PASS for a, b in valid)
     both = [(a, b) for a, b in valid if a.status == b.status == TerminalStatus.PASS]

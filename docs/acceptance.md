@@ -21,6 +21,19 @@ The total of 135 sessions is a capacity plan. A plan is private, unexecuted inpu
 
 ## Metrics
 
+An ACP `end_turn` can carry a provider quota notice before the model finishes.
+Use the complete bounded host notice or the driver's structured error. A mention
+in an answer, a missing token count or a tool error cannot establish interruption.
+Preserve any external verdict on the files in `cells[].status`. Exclude interrupted
+turns from both sides of paired comparisons, count them once under `infra_failed`
+and break them out under `provider_quota` and `interrupted_statuses`. Charge
+observed tokens and calls. After capacity returns, freeze a separate run.
+
+Count a `kb_explain` page with only complete `requires` bodies in
+`prerequisite_only`. Count target delivery once when a non-spilled reply contains
+the requested body, even when it also contains prerequisites. Neither count
+establishes a successful task.
+
 | Column | Definition |
 | --- | --- |
 | Task successes | Externally verified passes divided by planned first attempts. Include failed and missing cells in plan coverage. |

@@ -80,6 +80,41 @@ def test_matched_denominators_and_telemetry_do_not_override_outcomes(tmp_path):
     assert b["usage"]["lower_bound"] and b["usage"]["tokens_per_success"] is None
 
 
+def test_pre_submission_quota_preserves_file_verdict_costs_and_pair_denominators(tmp_path):
+    warning = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h32m35s."
+    matrix(tmp_path, ["finish", "partial", "empty"])
+    for name, status in zip(("finish", "partial", "empty"), (SUCCESS, SUCCESS, FAIL), strict=True):
+        record(tmp_path, name, "G0", FAIL)
+        work = record(tmp_path, name, "G2", status, calls=events())
+        text = f"Received {warning}" if name == "finish" else f"\n{warning}\n"
+        write_json(work / "agy.json", dict(answer=text, stop_reason="end_turn"))
+    result = acceptance([tmp_path])
+    treatment = result["rows"][1]
+    assert treatment["planned"] == 3 and treatment["started"] == 3 and treatment["valid"] == 1
+    assert treatment["completed_pass"] == treatment["paired"]["wins"] == treatment["paired"]["valid"] == 1
+    assert treatment["infra_failed"] == treatment["provider_quota"] == 2
+    assert treatment["interrupted_statuses"] == {SUCCESS: 1, FAIL: 1}
+    assert treatment["usage"]["input_including_cache"] == 300 and treatment["tools"]["successful"] == 3
+    assert treatment["all_repetitions_passed"] == 1
+    cell = next(c for c in result["cells"] if c["group"] == "G2" and c["tid"] == "partial")
+    assert cell["status"] == SUCCESS and cell["quota_retry_seconds"] == 5555
+    assert read_json(tmp_path / "agy-partial-G2/verdict.json")["terminal_status"] == SUCCESS
+
+
+def test_quota_after_activity_keeps_metering_and_requires_a_bound_host_notice(tmp_path):
+    matrix(tmp_path, ["limit"])
+    work = record(tmp_path, "limit", "G2", "infra_failed", time=130)
+    raw = read_json(work / "result.json")
+    raw["native"].update(host_error="quota_exhausted", retry_after_seconds=75)
+    (work / "result.json").write_text(json.dumps(raw), encoding="utf-8")
+    row = acceptance([tmp_path])["rows"][1]
+    assert row["provider_quota"] == row["infra_failed"] == 1 and row["valid"] == 0
+    assert row["usage"]["input_including_cache"] == 100
+    raw["native"]["retry_after_seconds"] = True
+    (work / "result.json").write_text(json.dumps(raw), encoding="utf-8")
+    assert acceptance([tmp_path])["rows"][1]["provider_quota"] == 0
+
+
 def test_tool_counts_require_a_unique_completed_correlated_receipt():
     good = events()
     all_events = [
@@ -124,13 +159,26 @@ def test_explanation_transport_success_is_distinct_from_receiving_a_body(tmp_pat
     d = record(tmp_path, "a", "G2", SUCCESS, calls=calls)
     tools = acceptance([tmp_path])["rows"][1]["tools"]
     assert tools["successful"] == 4 and tools["calls"] == 6
-    assert tools["explain"] == dict(calls=5, successful=3, inline=1, spills=1, metadata_only=1,
+    assert tools["explain"] == dict(calls=5, successful=3, inline=1, prerequisite_only=0, spills=1, metadata_only=1,
                                     missing=0, inline_rate=0.2)
     write_json(d / "tools.json", calls + explain(7))
     result = acceptance([tmp_path])["rows"][1]
     assert result["completed_pass"] == 1
     assert result["tools"]["explain"]["missing"] == 1
     assert result["tools"]["explain"]["inline_rate"] is None
+
+
+def test_prerequisite_pages_are_useful_but_cannot_claim_target_delivery(tmp_path):
+    matrix(tmp_path, ["a"])
+    calls = []
+    for i, (target, spill) in enumerate([(False, False), (True, False), (False, True)]):
+        calls.extend(events(i, tool="kb_explain", schema="mindie-kb-explain-result/3",
+                            has_body=target, requires_body=True, spill=spill))
+    record(tmp_path, "a", "G2", FAIL, calls=calls)
+    row = acceptance([tmp_path])["rows"][1]
+    assert row["completed_fail"] == 1
+    assert row["tools"]["explain"] == dict(calls=3, successful=3, inline=1, prerequisite_only=1, spills=1,
+                                           metadata_only=0, missing=0, inline_rate=1 / 3)
 
 
 def test_incomplete_auxiliary_data_preserves_verified_result(tmp_path):
