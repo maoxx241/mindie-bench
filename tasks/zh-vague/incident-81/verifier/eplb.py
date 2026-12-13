@@ -35,7 +35,16 @@ def isolated_class(path, name, *, module_name=None, **dependencies):
         elif isinstance(node, ast.ImportFrom):
             if node.module == PLANNER or (node.module and node.module.partition(".")[0] in sys.stdlib_module_names):
                 body.append(node)
-        elif isinstance(node, ast.ClassDef) and node.name == name:
+        elif isinstance(node, ast.ClassDef):
+            # The planner can delegate lifecycle or transport to other classes
+            # in its module. Only substitute the injected device policy.
+            if node.name == name or (module_name and node.name not in dependencies):
+                body.append(node)
+        elif module_name and isinstance(node, (ast.Assign, ast.AnnAssign)):
+            try:
+                ast.literal_eval(node.value)
+            except (ValueError, TypeError):
+                continue
             body.append(node)
         elif isinstance(node, ast.FunctionDef) and node.name not in dependencies:
             if all(ast.unparse(d) in {"contextmanager", "contextlib.contextmanager"} for d in node.decorator_list):
