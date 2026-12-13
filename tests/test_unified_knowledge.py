@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 from test_knowledge_broker import CATALOG, request, setup_profile, start_front, stop_front
 
 from mindie_bench.evaluation.broker_knowledge import summarize_broker_knowledge
@@ -25,6 +26,17 @@ from mindie_bench.runner.mcp_probe import _probe_unified, probe_servers, support
 from mindie_bench.runner.orchestrator import runtime_paths
 from mindie_bench.runner.profile_builder import bind_mcp_transport
 from mindie_bench.scorer.metrics import trajectory_metrics
+
+
+def _unit_ref(root: Path, path: Path) -> str:
+    """Use the admitted file header independently of the search engine's reply."""
+    start, header, _ = path.read_text(encoding="utf-8").split("---\n", 2)
+    metadata = yaml.safe_load(header)
+    assert not start and metadata["schema"] == "mindie-graded-unit/1"
+    assert metadata["id"] == path.stem
+    revision = metadata["revision"]
+    assert type(revision) is int and revision > 0
+    return f"mindie://{path.relative_to(root / 'nodes').with_suffix('').as_posix()}@{revision}"
 
 
 def _assert_private_spill(profile, call, reply, pin, prerequisites):
@@ -146,14 +158,14 @@ def test_unified_agent_private_knowledge(case, corpus, host):
             [loaded] = json.loads(result["content"][0]["text"])["units"]
             assert loaded["body"].strip() == unit.read_text().split("\n---\n", 1)[1].strip()
             assert call(7, "kb_explain", refs=[])["result"]["isError"] is True
-            pin = f"mindie://operators/attention/fia-mla/{large.stem}@2"
+            pin = _unit_ref(source, large)
+            loaded_pin = pin.rsplit("/", 1)[1]
             reply = call(8, "kb_explain", refs=[pin], intent="reference")
             preview = unified_preview("kb_explain", reply["result"])
             assert preview and preview["units"] == [{"ref": pin, "unit_id": large.stem}]
             assert preview["ready_to_apply"] is False and "kb_explain" in preview["continuation_hint"]
             assert preview["requires"] == [
-                {"ref": f"mindie://operators/_common/{dep.stem}@{rev}", "unit_id": dep.stem}
-                for dep, rev in zip(dependencies, (3, 1), strict=True)
+                {"ref": _unit_ref(source, dep), "unit_id": dep.stem} for dep in dependencies
             ]
             assert json.loads(reply["result"]["content"][0]["text"]) == preview
             assert delivered_explain_refs(reply["result"]) == (None, False)
@@ -177,7 +189,7 @@ def test_unified_agent_private_knowledge(case, corpus, host):
             [target] = payload["units"]
             assert target["ref"] == pin and target["body"] == saved["units"][0]["body"]
             assert target["body"].strip() == large.read_text().split("\n---\n", 1)[1].strip()
-            assert delivered_explain_refs(recovered) == ([f"{large.stem}@2"], True)
+            assert delivered_explain_refs(recovered) == ([loaded_pin], True)
         finally:
             stop_front(front)
     summary = summarize_broker_knowledge(journal, preflight_finished_monotonic_sec=boundary)
@@ -191,12 +203,12 @@ def test_unified_agent_private_knowledge(case, corpus, host):
     assert bounded["delivery"] == "preview" and bounded["loaded_refs"] == []
     assert not bounded["refs_complete"] and bounded["response_sha256"] != bounded["delivered_sha256"]
     assert prerequisites["loaded_refs"] == [ref.rsplit("/", 1)[1] for ref in refs]
-    assert final["loaded_refs"] == bounded["requested_refs"] == [f"{large.stem}@2"]
+    assert final["loaded_refs"] == bounded["requested_refs"] == [loaded_pin]
     for complete in (prerequisites, final):
         assert complete["delivery"] == "complete" and complete["refs_complete"]
         assert complete["response_sha256"] == complete["delivered_sha256"]
     adoption = observe_strategy_adoption(candidate_ids=[large.stem], broker_knowledge=summary)
-    assert adoption["loaded_strategy_refs"] == [f"{large.stem}@2"]
+    assert adoption["loaded_strategy_refs"] == [loaded_pin]
     assert not adoption["loading_observation_complete"] and adoption["applied_strategy_refs"] is None
     read = summary["calls"][2]
     assert read["requested_refs"] == read["loaded_refs"] == [card["ref"].rsplit("/", 1)[1]]

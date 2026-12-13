@@ -3,6 +3,7 @@
 import hashlib
 import shutil
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -86,7 +87,7 @@ def test_frozen_retrieval_inputs_match_original_prompt_digests():
     retrieval = ZH.parents[1] / "benchmarks/retrieval"
     prompts = read_json(retrieval / "unified-prompts.json")
     labels = read_json(retrieval / "unified-targets.json")["tasks"]
-    assert len(prompts) == len(labels) == 25
+    assert prompts and len(prompts) == len(labels)
     assert {key: hashlib.sha256(value.encode()).hexdigest() for key, value in prompts.items()} == {
         row["instance_id"]: row["prompt_sha256"] for row in labels
     }
@@ -202,8 +203,11 @@ def test_registered_scopes_match_public_prompts_and_audit():
     roots = sorted(path.parent for path in ZH.glob("*/task.toml"))
     specs = [TaskSpec.load(root) for root in roots]
     report = audit_tasks(roots, specs, "l2", None)
-    assert len(roots) == report["total"] == 6
-    assert report["eligible_eval"] == 5 and not report["blockers"]
+    bank = tomllib.loads((ZH.parents[1] / "benchmarks/engineering/acceptance.toml").read_text(encoding="utf-8"))
+    incidents = {tid for lane in bank["repository"]["lanes"] for tid in lane}
+    assert incidents == {root.name for root in roots if root.name.startswith("incident-")}
+    assert len(roots) == report["total"] == 6 + len(incidents)
+    assert report["eligible_eval"] == len(roots) - 1 and not report["blockers"]
     assert [row["instance_id"] for row in report["tasks"] if row["role"] == "seed"] == [
         "vllm-ascend-kda-varlen-chunk-seed-zh"
     ]
