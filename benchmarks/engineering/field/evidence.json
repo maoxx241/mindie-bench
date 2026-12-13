@@ -1,0 +1,70 @@
+{
+  "schema": "field-evidence/1",
+  "source": "MindIE-Agent/corpora",
+  "corpus_tree": "b47e5862cb116f00d89701446f0cb5bce72cc7be",
+  "scope": "CPU validation of host-side contracts. No hardware throughput or model quality claims.",
+  "tasks": {
+    "service-17": [
+      {
+        "ref": "mindie://operators/ascendc/apis/datamove-and-sync/unit-ascendc-datacopy-datacopypad-tpipe-tque-and-flag-sync-api-contract@1",
+        "sha256": "c61bc1c8fe8f73f8186e5c31a526e8216ca43b70fcb1abec09ba298f5044f28a",
+        "lines": [78, 82],
+        "anchor": "automatically rounded up",
+        "check": "Compare both GM and UB byte intervals. DataCopy uses datablocks. DataCopyPad uses byte gaps in GM and datablock gaps after rounding the UB footprint."
+      },
+      {
+        "ref": "mindie://operators/ascendc/optimizations/mte-memory-alignment/unit-ascendc-datacopypad-elimination-ub-bank-conflict-and-l2-tiling-sop@1",
+        "sha256": "a93a8d961dd4347c21d4e3734800bb85213e5bb1a5f7ec9fd38bca8f4802b647",
+        "lines": [118, 122],
+        "anchor": "DataCopyPad",
+        "check": "Reject tail stores which overwrite a GM neighbour, even if an aligned transfer would be faster."
+      }
+    ],
+    "service-28": [
+      {
+        "ref": "mindie://infer-core/recipes-design/kvcache-mtp-and-packed-tnd/unit-kv-cache-manager-mtp-speculative-and-packed-sequence-tnd-design@3",
+        "sha256": "d4388ff407e49d2314b5935cac3ab2a4009f73e769f2eb0d2b6fb6e8caf6f0ae",
+        "lines": [76, 79],
+        "anchor": "per-request",
+        "check": "Interpret the query and key layouts independently. The paged KV exception applies even with TND queries."
+      },
+      {
+        "ref": "mindie://operators/attention/fia-mla/unit-ascend-fused-infer-attention-and-flash-mla-c8-sop@2",
+        "sha256": "46c0d67c0baf951730c584576e7dd01157d32c67a4f1dd3bd3d0737288c1e3b8",
+        "lines": [92, 127],
+        "anchor": "host Python list",
+        "check": "Validate GQA head divisibility, full table index range and the graph adapter's KV length carrier. The exercise uses a dynamic GE graph input and an operator profile with supported block sizes."
+      },
+      {
+        "ref": "mindie://operators/transformer-fused/attention-mla-indexer/unit-ops-transformer-aclnn-fia-v3-and-mla-prolog-contracts@2",
+        "sha256": "4dfd1ad41b14bcaffba66cd506d60514db71b2233e6e9a959f4ce55d7654514b",
+        "lines": [60, 64],
+        "anchor": "Right-Down",
+        "check": "Compare the causal key prefix for every query. Either alignment works when all current segments start at zero."
+      }
+    ],
+    "service-41": [
+      {
+        "ref": "mindie://infer-observability/hardware/topology/unit-observed-dual-die-phy-id-topology@1",
+        "sha256": "b187fe1fe36eeb50aad45a71cdccf6a7c9349e57c8f4a94870f57e065385ef40",
+        "lines": [38, 38],
+        "anchor": "within-board Chip ID",
+        "check": "Use the actual Bus-Id mapping. No arithmetic identity between board and die identifiers is portable to a different machine."
+      },
+      {
+        "ref": "mindie://agent-engineering/engineering/benchmarking/unit-cann-bench-hap-scoring-batch-compile-and-taskunit-retry-sop@1",
+        "sha256": "fd82b0377bc8b21764148d8cca60948563edbb4d7b4634b415109d275d572766",
+        "lines": [59, 61],
+        "anchor": "visible_tokens[task.device_id]",
+        "check": "Translate parent logical index to the actual runtime token for an isolated child. The child sees one device."
+      },
+      {
+        "ref": "mindie://agent-engineering/engineering/npu-coordination/unit-multi-agent-npu-lease-and-container-isolation-axioms@1",
+        "sha256": "8dc65c954df76c6e4390aeca72ad699cbdee346606b83ee243bd508f0becfd54",
+        "lines": [68, 104],
+        "anchor": "exclusive timing lease",
+        "check": "Require a current joint inventory and reserve both sibling dies for independent timing work. Compare against all feasible assignments under the public migration objective."
+      }
+    ]
+  }
+}
