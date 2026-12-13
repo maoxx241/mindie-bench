@@ -1,0 +1,19 @@
+{
+  "source": "固定输入的原生注意力回放，CPU，关闭采样，先写入再读取，每组独立启动",
+  "runtime": {"attention": "SFA", "preprocess": "native", "prefill_context_parallel_size": 2, "decode_context_parallel_size": 2, "prefix_caching": false},
+  "input": {
+    "decode": "同批其他请求，每个请求只生成一个 token",
+    "prefill_per_rank": "同一个新请求分别在两端处理的 token 数，样本中两端按序接收前半段和后半段",
+    "value": "新请求的第 t 个 token 的第 0 列为 t，t 从 1 开始，缩放因子为 1",
+    "query": "该请求末位为全零查询，读取完整上下文，取输出第 0 列",
+    "reference": "单独执行该新请求时的均值"
+  },
+  "runs": [
+    {"format": "C8", "decode": 0, "prefill_per_rank": [3, 3], "reference": 3.5, "observed": 3.5},
+    {"format": "C8", "decode": 2, "prefill_per_rank": [3, 3], "reference": 3.5, "observed": 2.0},
+    {"format": "C8", "decode": 0, "prefill_per_rank": [4, 4], "reference": 4.5, "observed": 4.5},
+    {"format": "C8", "decode": 1, "prefill_per_rank": [4, 4], "reference": 4.5, "observed": 3.875},
+    {"format": "TQ4", "decode": 0, "prefill_per_rank": [4, 4], "reference": 4.5, "observed": 4.5},
+    {"format": "TQ4", "decode": 1, "prefill_per_rank": [4, 4], "reference": 4.5, "observed": 3.875}
+  ]
+}

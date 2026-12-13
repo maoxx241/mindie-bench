@@ -1,0 +1,27 @@
+schema_version = "1.0"
+[task]
+instance_id = "incident-74"
+domain_category = "operator_correctness"
+difficulty = "hard"
+evidence = "verified"
+[task.source]
+repository = "vllm-project/vllm-ascend"
+fix_commit = "9fa778e3578af37be320416d58f9c14906a08fdd"
+issue = "20079"
+validation_scope = "CPU SFA replay of PCP+DCP mixed batches through native preprocessing, gather and packed cache stores"
+[mindie_knowledge]
+corpus_id = "ascend"
+knowledge_gradient = "compositional"
+same_origin_task_hashes = []
+target_files = ["vllm_ascend/attention/context_parallel/sfa_cp.py"]
+[budget]
+max_turns = 120
+max_npu_runs = 12
+timeout_sec = 2700
+verifier_timeout_sec = 180
+[edit_scope]
+prefixes = ["vllm_ascend/"]
+
+[environment.l2]
+repo_path = "../../../repositories/vllm-ascend"
+base_commit = "9ccd283e5b6968b0e889cd816efe9a9f442fe33a"

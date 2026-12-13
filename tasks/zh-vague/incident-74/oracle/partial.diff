@@ -1,0 +1,19 @@
+diff --git a/vllm_ascend/attention/context_parallel/sfa_cp.py b/vllm_ascend/attention/context_parallel/sfa_cp.py
+--- a/vllm_ascend/attention/context_parallel/sfa_cp.py
++++ b/vllm_ascend/attention/context_parallel/sfa_cp.py
+@@ -1701,9 +1701,12 @@
+         assert isinstance(attn_metadata, AscendSFADCPMetadata)
+         assert attn_metadata.dcp_context is not None
+         slots = attn_metadata.dcp_context.slot_mapping
+-        # PCP gathers prefill KV rows; retain their full DCP mapping.
+-        if isinstance(self, AscendSFAPCPImpl) and self._has_prefill(attn_metadata):
+-            return slots
++        if isinstance(self, AscendSFAPCPImpl) and attn_metadata.num_prefills > 0:
++            width = attn_metadata.num_input_tokens
++            prefix = attn_metadata.num_decode_tokens
++            ranks = get_pcp_group().world_size
++            pieces = slots[:ranks * width].reshape(ranks, width)
++            return torch.cat([pieces[0], *[part[prefix:] for part in pieces[1:]]])
+         return slots[: attn_metadata.num_input_tokens]
+
+     def _store_parallel_kv(
