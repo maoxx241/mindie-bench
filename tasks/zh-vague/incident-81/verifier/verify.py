@@ -72,19 +72,19 @@ def collect(handles):
                 handle.proc.join(2)
 
 
-def launch_default(config, rank, *, daemon=True):
+def start_worker(target, *, rank, daemon=True, **kwargs):
     ctx = context()
     reader, writer = ctx.Pipe(duplex=False)
     watch, stop = ctx.Pipe(duplex=False)
     proc = ctx.Process(
-        target=worker_main,
+        target=target,
         daemon=daemon,
-        kwargs=dict(vllm_config=config, rank=rank, ready_pipe=writer, death_pipe=watch),
+        kwargs=dict(kwargs, rank=rank, ready_pipe=writer, death_pipe=watch),
     )
     proc.start()
     writer.close()
     watch.close()
-    return collect([Handle(proc, rank, reader, stop)])
+    return Handle(proc, rank, reader, stop)
 
 
 class StandardExecutor:
@@ -95,7 +95,35 @@ class StandardExecutor:
         self._init_executor()
 
     def _init_executor(self):
-        self.workers = launch_default(self.vllm_config, self.parallel_config.node_rank_within_dp)
+        # serve caches the executor class, not its worker factory. At 8cc9aa5a
+        # both lookups below occur in multiproc_executor at execution time.
+        self._get_parallel_sizes()
+        executor = sys.modules[EXEC]
+        rank = self.local_world_size * self.parallel_config.node_rank_within_dp
+        worker = executor.WorkerProc.make_worker_process(
+            vllm_config=self.vllm_config,
+            local_rank=0,
+            rank=rank,
+            distributed_init_method="file:///unused",
+            input_shm_handle=None,
+            shared_worker_lock=context().Lock(),
+            is_driver_worker=self._is_driver_worker(rank),
+            inherited_fds=[],
+        )
+        self.workers = executor.WorkerProc.wait_for_ready([worker])
+        self._post_init_executor()
+
+    def _get_parallel_sizes(self):
+        cfg = self.parallel_config
+        self.world_size = cfg.world_size
+        self.local_world_size = cfg.local_world_size
+        return cfg.tensor_parallel_size, cfg.pipeline_parallel_size, cfg.prefill_context_parallel_size
+
+    def _is_driver_worker(self, rank):
+        return rank % self.parallel_config.tensor_parallel_size == 0
+
+    def _post_init_executor(self):
+        pass
 
     def _get_output_rank(self):
         return 0
@@ -108,11 +136,6 @@ class StandardExecutor:
             if process.is_alive():
                 process.terminate()
                 process.join(2)
-
-
-class Worker:
-    worker_main = staticmethod(worker_main)
-    wait_for_ready = staticmethod(collect)
 
 
 def module(name, **exports):
@@ -131,6 +154,19 @@ def setup():
     for key in tuple(sys.modules):
         if key.partition(".")[0] in {"vllm", "vllm_ascend"}:
             del sys.modules[key]
+
+    # In-place patches to either class must not leak into another launch.
+    class MultiprocExecutor(StandardExecutor):
+        pass
+
+    class WorkerProc:
+        worker_main = staticmethod(worker_main)
+        wait_for_ready = staticmethod(collect)
+
+        @staticmethod
+        def make_worker_process(**kwargs):
+            return start_worker(sys.modules[EXEC].WorkerProc.worker_main, **kwargs)
+
     module("vllm.entrypoints.cli")
     module("vllm.envs")
     module("vllm.config", VllmConfig=NS)
@@ -146,9 +182,9 @@ def setup():
     module(
         EXEC,
         FutureWrapper=object,
-        MultiprocExecutor=StandardExecutor,
+        MultiprocExecutor=MultiprocExecutor,
         UnreadyWorkerProcHandle=Handle,
-        WorkerProc=Worker,
+        WorkerProc=WorkerProc,
         set_multiprocessing_worker_envs=lambda: None,
     )
     module(
@@ -232,9 +268,10 @@ def verify():
 def main():
     if sys.argv[1:] == ["--control"]:
         config = NS(active=True)
-        (bad,) = launch_default(config, 1)
+        (bad,) = collect([start_worker(worker_main, rank=1, vllm_config=config)])
         assert bad[0] is True and isinstance(bad[1], str) and bad[1]
-        assert launch_default(config, 1, daemon=False) == [(False, {"rank": 1, "expert_map": [1, 2]})]
+        good = start_worker(worker_main, rank=1, vllm_config=config, daemon=False)
+        assert collect([good]) == [(False, {"rank": 1, "expert_map": [1, 2]})]
         print("worker-runtime-ok")
         return 0
     fields = dict(validation_scope="cpu_behavior", performance_status="unmeasured")

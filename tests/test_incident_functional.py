@@ -1,0 +1,160 @@
+"""Exercise historical incident judges with and without the optional source mirror."""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from mindie_bench.evaluation.edit_scope import public_instruction
+from mindie_bench.evaluation.oracle_freezer import check_probe, freeze_oracle
+from mindie_bench.models import ExperimentConfig, Group, TaskSpec
+from mindie_bench.runner.host_platform import subprocess_window_kwargs
+from mindie_bench.runner.profile_builder import build_profile
+from mindie_bench.runner.trial_preflight import runtime_paths
+from mindie_bench.runner.verifier import local_verifier
+from mindie_bench.runner.worktree_slot import WorktreeSlot
+
+ROOT = Path(__file__).resolve().parents[1]
+BUDGETS = {"incident-81": 1800}
+# SHA-256s of production files at each upstream fix. Only the historical gold
+# patch must reproduce these bytes. Candidate verdicts always use behavior.
+UPSTREAM = {
+    "incident-81": {
+        "patch_multiproc_executor.py": "f68332c28260ad2d4e12294e61db48eba8f20f72058e7cbbb405fb404c500605",
+    },
+}
+PATCHES = ("gold_patch", "equivalent", "partial", "wrong")
+INPLACE = ("method", "factory")
+
+
+@pytest.mark.parametrize("task_id", BUDGETS)
+def test_incident_privacy_and_pins(task_id):
+    root = ROOT / "tasks/zh-vague" / task_id
+    task = TaskSpec.load(root)  # Includes the sealed soundness receipt.
+    assert task.task.evidence == "verified" and task.task.instance_id == task_id
+    assert task.budget.timeout_sec == BUDGETS[task_id]
+    assert set(task.environment) == {"l2"}
+    env = tomllib.loads((root / "task.toml").read_text(encoding="utf-8"))["environment"]["l2"]
+    assert env["repo_path"] == "../../../repositories/vllm-ascend"
+    assert env["base_commit"] != task.task.source["fix_commit"]
+    targets = task.mindie_knowledge.target_files
+    assert {Path(path).name for path in targets} == UPSTREAM[task_id].keys()
+    assert task.edit_scope.prefixes == ("vllm_ascend/",)
+    assert not task.edit_scope.rejected(targets)
+    assert task.edit_scope.rejected(["observations.json"]) == ["observations.json"]
+    assert [file.name for file in (root / "environment").iterdir()] == ["observations.json"]
+    observations = (root / "environment/observations.json").read_text(encoding="utf-8")
+    assert len(json.loads(observations)["runs"]) >= 3
+    symptom = (root / "instruction.md").read_text(encoding="utf-8").splitlines()
+    assert len(symptom) == 1 and symptom[0].endswith("。")
+    public = public_instruction(root, task=task) + observations
+    for private in (*targets, task.task.source["fix_commit"], task.task.source["issue"], "gold_patch"):
+        assert private not in public
+    manifest = dict(freeze_oracle(root, task.oracle).files)
+    assert {"task.toml", "verifier/test.sh", "verifier/verify.py"} <= manifest.keys()
+    controls = PATCHES + (INPLACE if task_id == "incident-81" else ())
+    assert len({manifest[f"oracle/{name}.diff"] for name in controls}) == len(controls)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the worker control uses Linux fork")
+@pytest.mark.parametrize("task_id", BUDGETS)
+def test_incident_control_without_checkout(task_id, tmp_path):
+    root = ROOT / "tasks/zh-vague" / task_id
+    (probe,) = TaskSpec.load(root).oracle.probes
+    observed = subprocess.run(
+        [arg.replace("{oracle}", str(root)) for arg in probe.command],
+        env={**os.environ, "MINDIE_BENCH_PYTHON": sys.executable},
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=30,
+    )
+    assert check_probe(probe.name, observed.returncode, observed.stdout, probe)["status"] == "intact"
+
+
+@pytest.mark.parametrize("task_id", BUDGETS)
+def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
+    root = ROOT / "tasks/zh-vague" / task_id
+    task = TaskSpec.load(root)
+    source = task.environment["l2"]
+    if not os.environ.get("MINDIE_BENCH_CPU_PYTHON") or not Path(source.repo_path).is_dir():
+        pytest.skip("optional pinned vllm-ascend mirror and CPU runtime are unavailable")
+    slot = WorktreeSlot(source, tmp_path / "workspace", root)
+    pin = subprocess.run(
+        [slot.git_exe, "-C", source.repo_path, "cat-file", "-e", source.base_commit + "^{commit}"],
+        capture_output=True,
+        timeout=30,
+        **subprocess_window_kwargs(),
+    )
+    if pin.returncode:
+        pytest.skip("this historical parent is absent from the local mirror")
+    config = ExperimentConfig.load(ROOT / "configs/example.toml")
+    profile = build_profile(tmp_path, task, Group.G0, config)
+    oracle = freeze_oracle(root, task.oracle)
+    try:
+        workspace = slot.prepare()
+        assert not (workspace / ".git").exists()
+        assert (workspace / "observations.json").read_bytes() == (
+            root / "environment/observations.json"
+        ).read_bytes()
+        targets = task.mindie_knowledge.target_files
+        originals = {workspace / name: (workspace / name).read_bytes() for name in targets}
+        arms = ["original", *PATCHES]
+        if task_id == "incident-81":
+            arms.extend((*INPLACE, "bad_method", "bad_factory"))
+        for arm in arms:
+            for path, data in originals.items():
+                path.write_bytes(data)
+            if arm != "original":
+                patch = arm.removeprefix("bad_")
+                subprocess.run(
+                    [slot.git_exe, "apply", "--no-index", str(root / "oracle" / f"{patch}.diff")],
+                    cwd=workspace,
+                    env={**profile.env, "GIT_CEILING_DIRECTORIES": str(workspace.parent)},
+                    timeout=30,
+                    check=True,
+                    **subprocess_window_kwargs(),
+                )
+            if arm.startswith("bad_"):
+                # Same dispatch, but still creates daemonic children.
+                target = workspace / targets[0]
+                code = target.read_bytes()
+                assert code.count(b"daemon=False,") == 1
+                target.write_bytes(code.replace(b"daemon=False,", b"daemon=True,"))
+            if arm == "gold_patch":
+                assert {
+                    p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in originals
+                } == UPSTREAM[task_id]
+            trial = tmp_path / arm
+            trial.mkdir()
+            result, record = local_verifier(
+                root,
+                workspace,
+                profile,
+                trial,
+                task.budget.verifier_timeout_sec,
+                runtime_paths(config, profile),
+                slot=slot,
+                oracle_manifest=oracle,
+                oracle_contract=task.oracle,
+            )
+            scope = record["edit_scope"]
+            assert not scope["rejected"] and set(scope["changed"]) <= set(targets)
+            assert bool(scope["changed"]) is (arm != "original")
+            assert result.oracle_status == "intact" and not result.timed_out, (arm, result)
+            assert (
+                result.validation_scope == "cpu_behavior" and result.performance_status == "unmeasured"
+            )
+            expected = arm in {"gold_patch", "equivalent", *INPLACE}
+            assert result.reward == float(expected) and result.correctness_verified is expected, (
+                arm,
+                result,
+            )
+            if not expected:
+                assert result.error_type and result.failure_reason, (arm, result)
+    finally:
+        slot.cleanup()
