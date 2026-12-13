@@ -1,0 +1,27 @@
+diff --git a/window.py b/window.py
+index d66e3cb..3b4c869 100644
+--- a/window.py
++++ b/window.py
+@@ -8,7 +8,6 @@ def schedule(batch):
+     previous = batch["previous"]
+     offsets = batch["query_offsets"]
+     lengths = [end - start for start, end in zip(offsets, offsets[1:])]
+-    slots = [block for row in batch["block_table"] for block in row]
+     result = []
+     for start in range(0, max(lengths), 8):
+         wave = []
+@@ -16,10 +15,11 @@ def schedule(batch):
+             if start >= length:
+                 continue
+             request = batch["request_ids"][row]
+-            accepted = min(batch["accepted"][row], length)
++            slots = batch["block_table"][row]
++            accepted = batch["accepted"][row]
+             token = offsets[row] + start
+-            state = slots[token - 1] if start else previous[request][accepted - 1]
+-            dest = slots[token : token + min(8, length - start)]
++            state = slots[0] if start else previous[request][accepted - 1]
++            dest = slots[start : min(start + 8, length)]
+             wave.append([token, state, dest])
+         result.append(wave)
+     return result
