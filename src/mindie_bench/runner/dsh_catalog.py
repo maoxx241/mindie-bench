@@ -17,6 +17,15 @@ from pathlib import Path
 
 from mindie_bench.runner.termination import spawn_owned_popen, terminate_process_group
 
+# A queued goal can start another turn while the headless client flushes the
+# first. Isolated evaluations own their single turn and their stop condition.
+DSH_GOAL_PLUGINS = ("tool-goal", "goal-round-driver")
+
+
+def single_turn_patch() -> str:
+    """Disable goal creation and wakeups in YAML profiles, retaining ordinary planning."""
+    return "".join(f"- id: {name}\n  disabled: true\n" for name in DSH_GOAL_PLUGINS)
+
 
 def _catalog_identity(payload: dict) -> dict:
     tools = sorted(

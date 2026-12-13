@@ -83,6 +83,7 @@ def test_dsh_profile_patch_contains_model_mcp_and_skills(tmp_path):
     assert model["reasoningEfforts"] == DSH_REASONING_EFFORTS
     assert rows["agent-default-model"]["config"]["provider"] == "bench"
     assert rows["agent-default-model"]["config"]["reasoningEffort"] == "low"
+    assert {name for name, row in rows.items() if row.get("disabled")} == {"tool-goal", "goal-round-driver"}
     assert rows["tools"] == {
         "id": "tools",
         "name": "@deepseek-ai/dsh-tools",
@@ -105,6 +106,7 @@ def test_dsh_profile_adds_skill_row_and_defaults_to_max_effort(tmp_path):
     assert "dsh-skill-filesystem" in patch
     assert "customSkillDirs" in patch
     assert rows["agent-default-model"]["config"]["reasoningEffort"] == "max"
+    assert {name for name, row in rows.items() if row.get("disabled")} == {"tool-goal", "goal-round-driver"}
     model = rows["llm-pi-ai"]["config"]["providers"]["bench"]["models"][0]
     assert model["reasoningEfforts"]["off"] is None
     assert model["reasoningEfforts"]["max"] == "max"

@@ -31,6 +31,7 @@ from pathlib import Path
 
 from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS
 from mindie_bench.host_acceptance.source import CATALOGS
+from mindie_bench.runner.dsh_catalog import DSH_GOAL_PLUGINS
 from mindie_bench.runner.handoff_pilot import ROUTES
 from mindie_bench.runner.sandbox import native_command
 from mindie_bench.runner.termination import spawn_owned_popen, terminate_process_group
@@ -51,6 +52,7 @@ READ_ONLY_TOOLS = frozenset(
     }
 )
 _DSH_DISABLED = (
+    *DSH_GOAL_PLUGINS,
     "tool-subagent",
     "tool-subagent-fork",
     "tool-subagent-control",

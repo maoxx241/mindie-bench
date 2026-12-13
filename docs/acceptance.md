@@ -28,6 +28,12 @@ backend model. Reject conflicting policies, mixed effective configuration
 digests or a completed trial with an unexpected model or effort. Preserve
 failed admissions and report how many host echoes were available per arm.
 
+For one-turn DSH evaluations every arm disables both goal creation and the
+automatic goal driver. Ordinary planning remains available. Record the applied
+policy and the resolved configuration. If another turn starts, the previous
+turn's final text and a clean process exit cannot close it. Keep incomplete
+sessions visible and freeze a separate paired run after a policy change.
+
 An ACP `end_turn` can carry a provider quota notice before the model finishes.
 Use the complete bounded host notice or the driver's structured error. A mention
 in an answer, a missing token count or a tool error cannot establish interruption.

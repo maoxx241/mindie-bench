@@ -40,6 +40,8 @@ def test_routes_override_host_defaults_without_editing_profiles(tmp_path):
             config = Path(argv[argv.index("--patch") + 1]).read_text()
             assert f"model: {route.model}" in config
             assert f"reasoningEffort: {route.effort}" in config
+            for plugin in ("tool-goal", "goal-round-driver"):
+                assert f"- id: {plugin}\n  disabled: true\n" in config
         else:
             assert argv[argv.index("--model") + 1] == route.model
             assert route.effort in " ".join(argv)
@@ -136,6 +138,24 @@ def test_native_completion_requires_identity_and_terminal_event(tmp_path, host, 
     assert native.completed and native.session != "parent" and native.output_tokens == 8
     assert not read(events[:-1]).completed
     assert not read(events[1:]).completed
+
+
+def test_dsh_duplicate_final_after_new_turn_does_not_complete_the_trial(tmp_path):
+    path = tmp_path / "events.jsonl"
+    events = [
+        {"type": "session", "sessionId": "parent"},
+        {"type": "status", "phase": "turn_start", "turn": 1},
+        {"type": "text", "text": "first answer"},
+        {"type": "status", "phase": "step_end", "turn": 1, "step": 1,
+         "usage": {"inputTokens": 5, "outputTokens": 2}},
+        {"type": "status", "phase": "turn_end", "turn": 1, "reason": {"kind": "completed"}},
+        {"type": "status", "phase": "turn_start", "turn": 2},
+        {"type": "final", "text": "first answer"},
+    ]
+    path.write_text("".join(json.dumps(x) + "\n" for x in events), encoding="utf-8")
+    result = observe("dsh", path)
+    assert not result.completed
+    assert result.output_tokens == 2
 
 
 def test_dsh_keeps_only_the_observed_usage_when_a_step_has_no_receipt(tmp_path):
