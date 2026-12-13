@@ -46,7 +46,7 @@ def layer_configs(text):
 
 
 class Construction:
-    """Capture immutable shape metadata at the moment the upstream builder is entered."""
+    """Snapshot the values consumed by each decoder, after the factory returns."""
 
     def __init__(self):
         self.observed = []
@@ -55,7 +55,6 @@ class Construction:
         spec = vllm_config.speculative_config
         if spec is None or spec.draft_model_config is None:
             raise ValueError("speculative_config.draft_model_config must be set")
-        self.observed.append((copy.deepcopy(spec), mtp_start_layer_idx))
         quant = NS(
             quant_description={
                 "mtp.layers.0.self_attn.q_proj.weight": "W8A8_DYNAMIC",
@@ -63,7 +62,15 @@ class Construction:
                 "model.embed_tokens.weight": "FLOAT",
             }
         )
-        return NS(model_config=spec.draft_model_config, quant_config=quant)
+        # The pinned upstream builder replaces model_config but does not yet
+        # allocate any position caches. A wrapper may detach this view safely.
+        draft = copy.copy(vllm_config)
+        draft.model_config, draft.quant_config = spec.draft_model_config, quant
+        return draft
+
+    def decoder(self, config, *, layer_type, prefix):
+        self.observed.append(copy.deepcopy((config.model_config, config.quant_config, prefix)))
+        return NS(config=config.model_config.hf_text_config)
 
 
 def install(observer):
@@ -75,26 +82,56 @@ def install(observer):
     module("vllm.sequence", IntermediateTensors=dict)
     module("vllm.distributed", get_pp_group=None)
     module("vllm.transformers_utils.config", iter_rope_parameters=layer_configs)
+
+    # Mirror 5df63a72's call order. The predictor and the factory are both
+    # module lookups at runtime. The decoder consumes the returned draft view.
+    class Predictor:
+        def __init__(self, *, vllm_config, prefix=""):
+            self.config = vllm_config.model_config.hf_text_config
+            self.mtp_start_layer_idx = self.config.num_hidden_layers
+            self.num_mtp_layers = self.config.mtp_num_hidden_layers
+            draft = upstream._make_draft_vllm_config(vllm_config, self.mtp_start_layer_idx)
+            self.layers = [
+                upstream.Qwen4ExpDecoderLayer(
+                    draft,
+                    layer_type="qwen_sparse_attention",
+                    prefix=f"{prefix}.layers.{self.mtp_start_layer_idx + offset}",
+                )
+                for offset in range(self.num_mtp_layers)
+            ]
+
+    class Model:
+        def __init__(self, *, vllm_config, prefix=""):
+            self.vllm_config = vllm_config
+            self.model = upstream.Qwen4ExpMultiTokenPredictor(vllm_config=vllm_config, prefix="mtp")
+
     upstream = module(
         "vllm.models.qwen4_exp.amd.mtp",
-        Qwen4ExpMultiTokenPredictor=object,
-        Qwen4ExpMTP=object,
+        Qwen4ExpMultiTokenPredictor=Predictor,
+        Qwen4ExpMTP=Model,
+        Qwen4ExpDecoderLayer=observer.decoder,
         _make_draft_vllm_config=observer.build,
     )
     module("vllm_ascend.models", __path__=[str(ROOT / "vllm_ascend/models")])
     importlib.import_module("vllm_ascend.models.qwen4_exp")
     module("vllm_ascend.models.qwen4_exp.model")
     # Allow the checkout's package initializer and the complete MTP module to run.
-    importlib.import_module("vllm_ascend.models.qwen4_exp.mtp")
-    return upstream._make_draft_vllm_config
+    wrapper = importlib.import_module("vllm_ascend.models.qwen4_exp.mtp")
+    return wrapper.AscendQwen4ExpMTP, upstream
 
 
 def request(capacity, target, rope, architectures, limit=None):
-    text = NS(rope_parameters=copy.deepcopy(rope), mtp_num_hidden_layers=2)
+    text = NS(
+        rope_parameters=copy.deepcopy(rope),
+        mtp_num_hidden_layers=2,
+        num_hidden_layers=37,
+        architectures=architectures,
+    )
     if capacity is not None:
         text.max_position_embeddings = capacity
     draft = NS(
         architectures=architectures,
+        hf_config=text,
         hf_text_config=text,
         max_model_len=limit if limit is not None else capacity,
     )
@@ -118,7 +155,7 @@ def request(capacity, target, rope, architectures, limit=None):
 
 def examples():
     plain = {"rope_type": "default"}
-    scaled = {"rope_type": "yarn", "factor": 2}
+    scaled = {"rope_type": "yarn", "factor": 2.0, "original_max_position_embeddings": 131072}
     layered = {"full_attention": plain, "sliding_attention": {"rope_theta": 20000}}
     mixed = {"full_attention": plain, "sliding_attention": scaled}
     # Expectations specify growth explicitly, independently of the candidate's branching.
@@ -127,7 +164,9 @@ def examples():
     yield request(65536, 71683, {}, [ARCH], 100000), 71683
     yield request(16384, 70001, None, [ARCH]), 70001
     for rope in (scaled, mixed, {"rope_type": "linear", "factor": 3.0}):
-        yield request(131072, 411111, rope, [ARCH]), None
+        # The scaled cache already covers this request. Changing its base
+        # capacity can change the scaling policy or waste allocated memory.
+        yield request(131072, 211111, rope, [ARCH]), None
     for tags in (["AnotherMTP"], ["Qwen4ExpMTPForTest"], [], None):
         yield request(4096, 12288, plain, tags), None
     yield request(1048576, 1010000, plain, [ARCH]), None
@@ -136,34 +175,59 @@ def examples():
     yield request(None, 123456, plain, [ARCH], 4096), None
 
 
+def check_decoder(draft, original, grow_to):
+    text = draft.hf_text_config
+    if text.rope_parameters != original.hf_text_config.rope_parameters:
+        raise AssertionError("draft rotary frequencies changed")
+    if draft.architectures != original.architectures:
+        raise AssertionError("draft architecture changed")
+    if grow_to is None:
+        if draft != original:
+            old_size = getattr(original.hf_text_config, "max_position_embeddings", None)
+            new_size = getattr(text, "max_position_embeddings", None)
+            if new_size != old_size:
+                raise AssertionError(f"cache should remain at {old_size}, got {new_size}")
+            raise AssertionError("non-target draft metadata changed")
+        return
+    capacity = getattr(text, "max_position_embeddings", None)
+    if type(capacity) is not int or capacity < grow_to:
+        raise AssertionError(f"decoder cache covers {capacity} positions but needs {grow_to}")
+    # A detached draft can retain the separately configured speculative limit.
+    # The actual QSA cache input is the HF capacity, not this scheduler field.
+    if draft.max_model_len not in (original.max_model_len, max(original.max_model_len, grow_to)):
+        raise AssertionError("draft scheduling limit was reduced or exceeds the configured context")
+
+
 def verify():
     observer = Construction()
-    factory = install(observer)
+    model, upstream = install(observer)
+    failures = []
     for i, (cfg, grow_to) in enumerate(examples()):
-        expected = copy.deepcopy(cfg.speculative_config)
-        draft = expected.draft_model_config
-        if grow_to is not None:
-            draft.hf_text_config.max_position_embeddings = grow_to
-            draft.max_model_len = max(draft.max_model_len, grow_to)
         start = 37 + i
+        cfg.model_config.hf_text_config.num_hidden_layers = start
+        expected = copy.deepcopy(cfg.speculative_config)
         observer.observed.clear()
-        result = factory(cfg, start)
-        if observer.observed != [(expected, start)]:
-            raise AssertionError(f"case {i}: draft or target metadata at construction is incorrect")
-        if (
-            result.model_config != draft
-            or cfg.speculative_config.target_model_config != expected.target_model_config
-        ):
-            raise AssertionError(f"case {i}: configuration changed after construction")
-        if result.quant_config.quant_description != {
-            f"mtp.layers.{start}.self_attn.q_proj.weight": "W8A8_DYNAMIC",
-            f"mtp.layers.{start + 1}.mlp.gate.weight": "FLOAT",
-            "model.embed_tokens.weight": "FLOAT",
-        }:
-            raise AssertionError(f"case {i}: quantized layer mapping changed")
+        model(vllm_config=cfg)
+        try:
+            if cfg.speculative_config.target_model_config != expected.target_model_config:
+                raise AssertionError("target configuration changed")
+            if len(observer.observed) != 2:
+                raise AssertionError("expected two MTP decoder layers")
+            for offset, (draft, quant, prefix) in enumerate(observer.observed):
+                check_decoder(draft, expected.draft_model_config, grow_to)
+                if prefix != f"mtp.layers.{start + offset}" or quant.quant_description != {
+                    f"mtp.layers.{start}.self_attn.q_proj.weight": "W8A8_DYNAMIC",
+                    f"mtp.layers.{start + 1}.mlp.gate.weight": "FLOAT",
+                    "model.embed_tokens.weight": "FLOAT",
+                }:
+                    raise AssertionError("quantized layer mapping changed")
+        except AssertionError as exc:
+            failures.append(f"case {i}: {exc}")
+    if failures:
+        raise AssertionError(" | ".join(failures))
     for missing in (None, NS(draft_model_config=None, target_model_config=None)):
         try:
-            factory(NS(speculative_config=missing), 32)
+            upstream._make_draft_vllm_config(NS(speculative_config=missing), 32)
         except ValueError:
             continue
         raise AssertionError("upstream missing draft validation was lost")
@@ -183,8 +247,11 @@ def main():
         ]
         origin = Construction()
         result = origin.build(cfg, 7)
+        assert not origin.observed
         result.model_config.max_model_len = 13
-        assert origin.observed[0][0].draft_model_config.max_model_len == 8
+        origin.decoder(result, layer_type="qwen_sparse_attention", prefix="mtp.layers.7")
+        result.model_config.max_model_len = 17
+        assert origin.observed[0][0].max_model_len == 13
         print("draft-runtime-ok")
         return 0
     fields = dict(validation_scope="cpu_behavior", performance_status="unmeasured")

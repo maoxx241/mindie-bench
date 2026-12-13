@@ -14,7 +14,7 @@ fix_commit = "da205aa801ca916cce358835355b08a0cac828a8"
 vllm_protocol_commit = "5df63a7203cdb9328d824a27b682e77c7b9928be"
 groups = ["G0", "G1", "G2"]
 fixture = "Whole parent checkout with reconstructed long-context observations. The draft constructor uses the two-argument vLLM v0.32.0 boundary."
-validation_scope = "CPU model configuration, draft cache capacity at upstream construction, rotary invariance and ModelSlim remapping. No graph, weight or accelerator execution."
+validation_scope = "CPU model configuration, draft capacity when each decoder consumes the configuration, rotary invariance and ModelSlim remapping. No graph, weight or accelerator execution."
 
 [mindie_knowledge]
 corpus_id = "ascend"

@@ -39,6 +39,7 @@ UPSTREAM = {
 PATCHES = ("gold_patch", "equivalent", "partial", "wrong")
 INPLACE = ("method", "factory")
 RUNNER = ("runner", "runner_partial")
+EXTRA_CONTROLS = {"incident-81": INPLACE + RUNNER, "incident-82": ("returned", "late")}
 
 
 @pytest.mark.parametrize("task_id", BUDGETS)
@@ -66,7 +67,7 @@ def test_incident_privacy_and_pins(task_id):
         assert private not in public
     manifest = dict(freeze_oracle(root, task.oracle).files)
     assert {"task.toml", "verifier/test.sh", "verifier/verify.py"} <= manifest.keys()
-    controls = PATCHES + (INPLACE + RUNNER if task_id == "incident-81" else ())
+    controls = PATCHES + EXTRA_CONTROLS.get(task_id, ())
     assert len({manifest[f"oracle/{name}.diff"] for name in controls}) == len(controls)
 
 
@@ -112,10 +113,10 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
         ).read_bytes()
         targets = task.mindie_knowledge.target_files
         edited = set(targets)
-        arms = ["original", *PATCHES]
+        arms = ["original", *PATCHES, *EXTRA_CONTROLS.get(task_id, ())]
         if task_id == "incident-81":
             edited.add("vllm_ascend/worker/model_runner_v1.py")
-            arms.extend((*INPLACE, "bad_method", "bad_factory", *RUNNER))
+            arms.extend(("bad_method", "bad_factory"))
         originals = {workspace / name: (workspace / name).read_bytes() for name in edited}
         for arm in arms:
             for path, data in originals.items():
@@ -161,7 +162,7 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
             assert (
                 result.validation_scope == "cpu_behavior" and result.performance_status == "unmeasured"
             )
-            expected = arm in {"gold_patch", "equivalent", "runner", *INPLACE}
+            expected = arm in {"gold_patch", "equivalent", "runner", "returned", *INPLACE}
             assert result.reward == float(expected) and result.correctness_verified is expected, (
                 arm,
                 result,
@@ -170,5 +171,7 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 assert result.error_type and result.failure_reason, (arm, result)
             if arm == "runner_partial":
                 assert "record=true" in result.failure_reason, result
+            if arm == "late":
+                assert "decoder cache covers" in result.failure_reason, result
     finally:
         slot.cleanup()
