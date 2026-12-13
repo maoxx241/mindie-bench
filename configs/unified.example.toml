@@ -9,7 +9,7 @@ agent_root = "/opt/MindIE-Agent"
 name = "codex"
 executable = "/opt/bin/codex"
 expected_version = "REPLACE_WITH_EXACT_CLI_VERSION"
-model = "gpt-6.3"
+model = "gpt-6.3-astra"
 reasoning_effort = "xhigh"
 provider_url = "https://api.openai.com/v1"
 api_key_env = "MINDIE_BENCH_OPENAI_KEY"
@@ -20,7 +20,7 @@ remote-dev = "0000000000000000000000000000000000000000"
 knowledge = "0000000000000000000000000000000000000000"
 
 # The table name must match the task's corpus_id.
-[corpora.unified]
+[corpora.ascend]
 path = "/opt/MindIE-Agent/corpora"
 commit = "0000000000000000000000000000000000000000"
 

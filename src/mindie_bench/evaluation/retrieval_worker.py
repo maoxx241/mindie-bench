@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import re
+import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import TypedDict
@@ -15,9 +16,6 @@ from mindie_agent.knowledge.api import KbExplainRequest, KbQueryRequest
 from mindie_agent.knowledge.query_engine import KnowledgeEngine, create_read_engine
 from mindie_agent.knowledge.snapshot import build_snapshot
 
-HERE = Path(__file__).resolve().parent
-LABELS = HERE / "unified-targets.json"
-PROMPTS = HERE / "unified-prompts.json"
 ENGINE = Path(query_engine.__file__).resolve()
 CORPUS = ENGINE.parents[2] / "corpora"
 VARIANTS = {
@@ -40,6 +38,8 @@ class Recovery(TypedDict):
     top5: list[str]
     explained: bool
     ready: list[str]
+    query_sec: float
+    explain_sec: list[float]
 
 
 def digest(raw: bytes) -> str:
@@ -90,12 +90,17 @@ def measure(
     query_terms = terms(query)
     overlap = {uid: len(query_terms & tokens) for uid, tokens in words.items()}
     naive = sorted((uid for uid in overlap if overlap[uid]), key=lambda uid: (-overlap[uid], uid))
+    started = time.perf_counter()
     cards = engine.kb_query(KbQueryRequest(query=query, navigation_only=True)).cards
+    query_sec = time.perf_counter() - started
+    explain_sec = []
     ids = [card.unit_id for card in cards]
     ready = []
     explained = False
     for card in cards[:5]:
+        started = time.perf_counter()
         response = engine.kb_explain(KbExplainRequest(refs=(card.ref,)))
+        explain_sec.append(time.perf_counter() - started)
         for unit in response.units:
             if unit.ref != card.ref:
                 continue
@@ -114,6 +119,8 @@ def measure(
         top5=ids[:5],
         explained=explained,
         ready=ready,
+        query_sec=query_sec,
+        explain_sec=explain_sec,
     )
 
 
@@ -169,10 +176,8 @@ def code_controls(engine: KnowledgeEngine, docs: dict[str, str]) -> list[dict[st
     return rows
 
 
-def probe() -> dict[str, object]:
-    manifest = json.loads(LABELS.read_bytes())
+def probe(manifest: dict, prompts: dict[str, str]) -> dict[str, object]:
     labels = manifest["tasks"]
-    prompts = json.loads(PROMPTS.read_bytes())
     scopes = Counter(label["scope"] for label in labels)
     if (
         scopes != {"direct": 5, "adjacent": 9, "unlabelled": 11}
@@ -183,7 +188,8 @@ def probe() -> dict[str, object]:
     snapshot = build_snapshot(feeds_root=CORPUS)
     if snapshot.snapshot_digest != manifest["snapshot"]:
         raise ValueError(f"Corpus drifted from labelled snapshot: {snapshot.snapshot_digest}")
-    engine = create_read_engine(snapshot=snapshot)
+    # Query variants are independent trials. Session-level dedup would leak earlier answers.
+    engine = create_read_engine(snapshot=snapshot, enable_session_dedup=False)
     refs = {u.unit_id: u.ref for u in snapshot.units}
     paths = sorted((CORPUS / "nodes").rglob("unit-*.md"))
     docs = {p.stem: p.read_text(encoding="utf-8") for p in paths}
@@ -229,7 +235,6 @@ def probe() -> dict[str, object]:
         snapshot=snapshot.snapshot_digest,
         documents=len(docs),
         scopes=scopes,
-        labels_sha256=digest(LABELS.read_bytes()),
         query_engine_sha256=digest(ENGINE.read_bytes()),
         unlabelled=unlabelled,
         variants=VARIANTS,
@@ -241,9 +246,8 @@ def probe() -> dict[str, object]:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    report = probe()
-    args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(report["metrics"], ensure_ascii=False, indent=2))
+    if CORPUS.parent != Path(sys.argv[1]) or ENGINE != CORPUS.parent / "mindie_agent/knowledge/query_engine.py":
+        raise ValueError("MindIE-Agent resolved outside the selected checkout")
+    request = json.load(sys.stdin)
+    report = probe(request["manifest"], request["prompts"])
+    print(json.dumps(report, allow_nan=False))

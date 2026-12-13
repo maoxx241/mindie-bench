@@ -58,13 +58,11 @@ def parser():
     audit.add_argument("--output", type=Path, required=True)
     retrieval = commands.add_parser(
         "component-retrieval",
-        help="execute frozen source-bound queries in the selected first-party component runtime",
+        help="compare frozen queries on the unified Agent and lexical retrieval",
     )
-    retrieval.add_argument("--corpus", type=Path, required=True)
-    retrieval.add_argument("--labels", type=Path, required=True)
+    retrieval.add_argument("--agent-root", type=Path, required=True)
+    retrieval.add_argument("--suite", type=Path, required=True)
     retrieval.add_argument("--output", type=Path, required=True)
-    retrieval.add_argument("--repetitions", type=int, default=3)
-    retrieval.add_argument("--k", type=int, default=3)
     soundness = commands.add_parser("soundness", help="prove base FAIL and gold PASS without a model")
     soundness.add_argument("--task", type=Path, required=True)
     soundness.add_argument("--config", type=Path, required=True)
@@ -109,7 +107,7 @@ def parser():
     frozen.add_argument("--input", type=Path, required=True)
     frozen.add_argument("--output", type=Path, required=True)
     mine = commands.add_parser(
-        "mine", help="discover candidates or compile a hashed source-bound executable L2 recipe"
+        "mine", help="mine current unified corpus nodes or compile a CPU recipe"
     )
     mine.add_argument("--corpus", type=Path, required=True)
     mine.add_argument("--output", type=Path, required=True)
@@ -120,7 +118,7 @@ def parser():
     )
     export.add_argument("--input", type=Path, required=True)
     export.add_argument("--output", type=Path, required=True)
-    export.add_argument("--knowledge-python", type=Path, required=True)
+    export.add_argument("--agent-root", type=Path, required=True)
     export.add_argument("--gitleaks", type=Path, required=True)
     export.add_argument("--tasks-root", "--tasks", dest="tasks_root", type=Path, default=None)
     export.add_argument("--upload-repo", dest="upload_repo", type=str, default=None)
@@ -146,6 +144,8 @@ def parser():
     replay.add_argument("--case", required=True)
     replay.add_argument("--decision", type=Path)
     replay.add_argument("--prompt-only", action="store_true")
+    replay.add_argument("--before-corpus", type=Path)
+    replay.add_argument("--after-corpus", type=Path)
     replay.add_argument("--output", type=Path, required=True)
     qual_gate = commands.add_parser(
         "qualification-gate",
@@ -156,7 +156,7 @@ def parser():
     qual_gate.add_argument("--output", type=Path, required=True)
     strategy_pilot = commands.add_parser(
         "strategy-selection-pilot",
-        help="judge Section 4.7 B/C strategy-selector decisions; no continuation is executed",
+        help="judge offline strategy decisions against current corpus nodes",
     )
     strategy_pilot.add_argument("--corpus", type=Path, action="append", required=True)
     strategy_pilot.add_argument("--repetitions", type=int, default=2)
@@ -225,7 +225,10 @@ def main(argv=None):
                 print(json.dumps(result, indent=2, ensure_ascii=False))
                 return 0
             result = run_host_mechanism_replay(
-                args.case, decision_payload=read_json(args.decision)
+                args.case,
+                decision_payload=read_json(args.decision),
+                before_corpus=args.before_corpus,
+                after_corpus=args.after_corpus,
             )
             write_json(args.output, result)
             print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -305,13 +308,7 @@ def main(argv=None):
         elif args.command == "component-retrieval":
             from mindie_bench.evaluation.retrieval import evaluate_retrieval
 
-            result = evaluate_retrieval(
-                args.corpus,
-                args.labels,
-                args.output,
-                repetitions=args.repetitions,
-                k=args.k,
-            )
+            result = evaluate_retrieval(args.agent_root, args.suite, args.output)
         elif args.command in {"run", "matrix", "validate", "coverage", "task-audit"}:
             task_args = args.tasks if isinstance(args.tasks, list) else [args.tasks]
             paths = []
@@ -421,7 +418,7 @@ def main(argv=None):
             result = export_hf(
                 args.input,
                 args.output,
-                knowledge_python=args.knowledge_python,
+                agent_root=args.agent_root,
                 gitleaks=args.gitleaks,
                 tasks_root=args.tasks_root,
                 upload_repo=args.upload_repo,

@@ -1,119 +1,64 @@
-# Frozen positive-target retrieval questions
+# Retrieval on current engineering prompts
 
-This is a small, manually authored **L0 component-retrieval** set over real
-published knowledge material. It contains 12 engineering questions from 12
-different `source_package` values in `tasks/candidates/`: six `paraphrase`
-questions and six `symbol` questions.
+This offline component diagnostic uses 25 frozen engineering prompts in
+[`unified-prompts.json`](unified-prompts.json). The exact inputs were stripped of surrounding
+whitespace before hashing. [`unified-targets.json`](unified-targets.json) binds each input to
+its SHA-256 digest. Retiring or revising a source-repair task leaves this diagnostic unchanged.
+It is independent of the active repair bank.
+Keep its labels and output on the controller. Never add them to the agent, a candidate workspace,
+a prompt or the knowledge corpus.
 
-It is **not** the original twelve-task L3 flagship, twelve independently
-verified defects, a routing evaluation or an engineering-completion benchmark.
-Historical material can contain proposals, failures and uncertain acceptance;
-its presence in this set does not certify its engineering claims or endorse
-historical VAWS entry points as current MindIE Agent instructions.
+## Reproduce
 
-The source corpus is fixed at:
+Use Python 3.11+ with the MindIE-Agent runtime dependencies installed. In the bench checkout,
+point `AGENT` at a MindIE-Agent source tree containing `corpora/`. The labelled corpus comes from
+`e7f67720`. Repeat with a second checkout to compare engine changes against the same documents.
 
-```text
-cec3249ccd75e7a73cf2f2f776117e0ec385795b
+```sh
+uv run mindie-bench component-retrieval --agent-root "$AGENT" \
+    --suite benchmarks/retrieval --output reports/knowledge
 ```
 
-The initial frozen `labels.jsonl` SHA-256 is:
+The controller starts a clean Python process with a temporary user profile. It reads the corpus next to the imported engine. The report is stored at `reports/knowledge/report.json`. A changed knowledge snapshot, task prompt,
+target document, candidate set or label count stops the run. Compare the snapshot and label hashes
+between reports. Each report records the exact query-engine file hash so local patches are visible.
+The JSON contains per-query rankings, checks and summaries. The exit status indicates a successful
+measurement even when a target is missed or a diagnostic check fails.
 
-```text
-2343242780393a89e5b37f9b1b419da091764c535a281d770b018a9663c772c0
-```
+## Denominators and interpretation
 
-## Label construction and scope
+The author read supporting passages before measuring ranks and selected one known unit per covered
+prompt. The rationale and file digests live in `unified-targets.json`. Five prompts have direct
+support for the central mechanism. Nine have adjacent material such as a related interface or
+diagnostic workflow. These two groups are exclusive. Another eleven lack a verified target and stay
+in `unlabelled`. They provide no evidence for either positive or negative retrieval.
 
-The author read each package's navigation and the supporting passages in one
-actual body block before writing its question. Each question has exactly one
-known supporting target block; the navigation alone was not sufficient evidence.
-For example, the updater question follows the actual body's
-`prepared_source(root)`/dirty-checkout/identity-pending passage rather than
-assuming that every topic in the navigation summary appears in that block.
+Each labelled prompt is evaluated with these three information sources.
 
-All 24 cited source files were read and compared byte for byte with the fixed
-Git blobs. The body SHA-256 values also matched their navigation declarations.
-The questions are manually paraphrased engineering requests or contextualized
-symbol questions, rather than package titles, block IDs or hashes as queries.
-Their language is Chinese with original code/configuration symbols retained.
-The six/six split describes this set, not a representative language distribution.
+- `none` supplies zero units by construction. It only sets a floor for retrieval.
+- `naive` counts distinct overlapping ASCII terms (`[a-z0-9_]+` after case folding) and consecutive
+  Chinese character pairs in the complete Markdown files, including front matter. It drops zeroes
+  and breaks ties by ascending unit ID.
+- `knowledge` calls `kb_query` in navigation mode with default budget and no supplied conditions.
+  Only the returned primary cards count. Each of the first five is passed to `kb_explain` separately.
+  A target counts toward `explained` when the returned revision's body matches the source body
+  after trimming surrounding whitespace. `any_ready` counts prompts with at least one top-five
+  explanation flagged as applicable.
 
-The selected passages support the following questions:
+Hit counts at 1, 3 and 5 use all labelled prompts in the group, including misses. MRR@5 averages
+the reciprocal of the target rank, scoring ranks beyond five and missing targets as zero. The
+labels are incomplete by design. A different first result may also be useful. The probe cannot
+determine whether an agent adopted a suggestion, completed a task, or improved NPU throughput.
 
-| Sample | Kind | Body support read before labelling |
-| --- | --- | --- |
-| `retrieval-positive-001` | paraphrase | Synchronization recovery had carry-over into the trailing control; reset/miss/reset and re-armed cases are needed for attribution. |
-| `retrieval-positive-002` | symbol | `cu_seqlens[-1] == q.shape[1]` rejects real tokens inside a larger graph capacity, leaving `empty_like` output and active state unwritten. |
-| `retrieval-positive-003` | paraphrase | The first nonfinite point is layer-10 KDA; raw beta versus backend-owned sigmoid differs across the migration. |
-| `retrieval-positive-004` | symbol | The reduced DP2/TP2 GQA case changes heads and head dimension to match physical MLA/draft KV pages. |
-| `retrieval-positive-005` | paraphrase | Optional stream, host buffer and rejected-token counts need local resource binding/grouped initialization assertions for type narrowing. |
-| `retrieval-positive-006` | symbol | `prepared_source(root)` protects business/dirty/diverged checkouts, and `github_identity_required` remains a pending update boundary. |
-| `retrieval-positive-007` | paraphrase | Target MLA, recurrent state and draft FullAttention share the prefix-hit boundary; missing draft groups lower the hit and tail replay rebuilds draft KV. |
-| `retrieval-positive-008` | symbol | Session, reusable Environment and Run + Lease have separate lifetimes; cached monitoring is not allocation authority. |
-| `retrieval-positive-009` | paraphrase | Verify the actual custom plugin entry/loading path and use an independent FP32 paged-KV reference instead of continuous-output self-comparison. |
-| `retrieval-positive-010` | symbol | The broad `QuantType.NONE or SituActivationConfig` fallback affects unrelated nonquantized MoE; restrict the SiTU adaptation scope. |
-| `retrieval-positive-011` | paraphrase | A missing upstream label permission leaves selected hardware tests untriggered, despite completed static code checks. |
-| `retrieval-positive-012` | symbol | NPU `max().item()` adds a per-forward D2H synchronization; the existing CPU maximum can be reused, without proving all latency differences have that cause. |
+## Stress checks
 
-Every row declares:
-
-```json
-{
-  "sample_id": "retrieval-positive-001",
-  "query": "An engineering question supported by the selected body",
-  "relevant_task_ids": ["SOURCE_PACKAGE_ID"],
-  "relevant_block_ids": ["SOURCE_PACKAGE_ID:BLOCK_ID"],
-  "query_kind": "paraphrase",
-  "source_commit": "cec3249ccd75e7a73cf2f2f776117e0ec385795b",
-  "source_files_sha256": {
-    "tasks/SOURCE_PACKAGE_ID/index.md": "SHA256_OF_NAVIGATION_BYTES",
-    "tasks/SOURCE_PACKAGE_ID/blocks/BLOCK_ID.md": "SHA256_OF_BODY_BYTES"
-  },
-  "label_scope": "positive_only_target_recovery"
-}
-```
-
-`query_kind` is `paraphrase` or `symbol`. Paths are relative to the corpus,
-not to this benchmark repository. A block identity includes its source package
-to avoid conflating equal block IDs across packages.
-
-The relevance labels are deliberately **non-exhaustive**. Other corpus blocks
-may also answer a question; unlabelled blocks are unjudged, not negatives.
-Report known-positive target hit fractions and target reciprocal rank with the
-actual sample count and kind split. Do not present these as global semantic
-Recall, comprehensive relevance ranking, no-hit abstention, trigger recall,
-task-solving improvement or NPU acceptance. A successful target retrieval also
-does not prove that the agent understood or applied that historical advice.
-
-## Freeze and execution contract
-
-Labels were frozen before any component query or ranking run in this task.
-No model, SSH or NPU operation was used to create the set. No labels were
-selected or changed after inspecting retrieval scores.
-
-The component runner should query the complete fixed corpus, rather than an
-index containing only these 12 target packages, and record its actual package
-count. Keep the first raw result for every sample, including misses and
-errors. Preserve the labels hash, corpus commit, exact engine revision and
-configuration, result refs/order, timings and source-hash verification with the
-result. A source mismatch is an error, not an empty result or a reason to
-silently substitute a different corpus.
-
-Do not tune this frozen revision after seeing results. A later correction
-requires a new labelled revision and an explanation while preserving the old
-first result; a corrected dataset does not retroactively improve the first run.
-This small author-judged positive set is diagnostic; a broader quality claim
-needs independent relevance review, more queries, ambiguity adjudication,
-negative/no-hit conditions and a separate held-out evaluation.
-
-## Design-principles review
-
-Reviewed against the current nine parent principles, revision
-`240248b18996904490cca1e1ecceb8d9ecd83e03`: this finite zero-model set lowers
-measurement cost (1); it measures the closed retrieval-target problem (2);
-uses one JSONL contract with source identity (3); adds no runner or lifecycle
-state (4); does not prescribe agent troubleshooting steps (5); treats historical
-advice as fallible (6); neither forces foreground retrieval nor activates it in
-routine work (7); reuses existing real corpus/package formats (8); and preserves
-missing targets, failures, hash mismatches and first-run results visibly (9).
+- `original` uses the stripped instruction verbatim. The two `dev_*` suffixes reproduce a failure
+  involving six-digit parameters. The two `check_*` suffixes exercise different lengths. Compare each
+  variant against the original on the same prompts. Never count them as independent tasks.
+- The K3, ACLGraph and MTP applicability triplets each test matching conditions, missing conditions
+  and exactly one conflicting condition. The target should remain searchable in the first two,
+  become applicable only in the first, and be excluded in the last. Each check also explains a
+  pinned reference directly, so a pass can coexist with a low navigation rank.
+- Five CANN error codes are queried with and without a context length. `top_contains_code` and
+  `without_code` measure literal code presence per query. A repeated candidate counts once per
+  query. Presence alone does not establish the right diagnosis.
