@@ -45,6 +45,7 @@ class Channel:
         self.closers.append(threading.get_ident())
 
     destroy = close
+    term = close
 
     def setsockopt(self, *args):
         pass
@@ -120,7 +121,7 @@ class Base:
 
 
 def install(wire):
-    # Bind the external vLLM interfaces used by the three real Python modules.
+    # Bind external interfaces while keeping scheduler and helper code under test.
     logger = logging.getLogger("control")
     logger.disabled = True
     module("vllm.logger", logger=logger)
@@ -165,8 +166,13 @@ def install(wire):
         get_ascend_config=lambda: NS(kvpp_config=NS(size=1)),
     )
     module("vllm_ascend.core.kv_cache_interface", is_circular_kv_cache_spec=lambda _: False)
+    module("vllm_ascend.distributed.kv_transfer.utils.utils", RegisterRegions=NS, tensor_storage_key=id)
+    module("vllm_ascend.utils", get_kv_cache_tensor_layers=lambda _: ())
     module("torch", Tensor=object)
-    module("zmq", Context=wire.acquire, Again=queue.Empty, ROUTER=1, REQ=2, SNDTIMEO=3, RCVTIMEO=4)
+    module(
+        "zmq", Context=wire.acquire, Socket=Channel, Again=queue.Empty, ZMQError=OSError,
+        ROUTER=1, REQ=2, SNDTIMEO=3, RCVTIMEO=4,
+    )
     # Pass decoded tuples across the queue. The wire format is outside this test.
     module(
         "msgspec.msgpack",
@@ -185,7 +191,12 @@ def install(wire):
         MooncakeTransferMetadata=NS,
         MooncakeTransferMetadataGroups=NS,
     )
-    module(MOON + ".utils", ensure_zmq_recv=wire.receive, ensure_zmq_send=wire.send, zmq_ctx=wire.listen)
+    # A repair may share lifecycle logic across modules. Replace only the
+    # transport operations after importing the submitted implementation.
+    transport = importlib.import_module(MOON + ".utils")
+    transport.ensure_zmq_recv = wire.receive
+    transport.ensure_zmq_send = wire.send
+    transport.zmq_ctx = wire.listen
     module(MOON + ".stats", MooncakeKVConnectorStats=NS, MooncakePromMetrics=NS)
     return importlib.import_module(MOON + ".connector").MooncakeConnector
 

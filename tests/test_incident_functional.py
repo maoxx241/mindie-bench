@@ -118,13 +118,16 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
             edited.add("vllm_ascend/worker/model_runner_v1.py")
             arms.extend(("bad_method", "bad_factory"))
         if task_id == "incident-83":
-            arms.append("bounded_retry")
+            edited.add(Path(targets[0]).with_name("utils.py").as_posix())
+            arms.extend(("bounded_retry", "shared_protocol", "broken_protocol"))
         originals = {workspace / name: (workspace / name).read_bytes() for name in edited}
         for arm in arms:
             for path, data in originals.items():
                 path.write_bytes(data)
             if arm != "original":
-                patch = "gold_patch" if arm == "bounded_retry" else arm.removeprefix("bad_")
+                patch = "gold_patch" if arm in {"bounded_retry", "shared_protocol", "broken_protocol"} else (
+                    arm.removeprefix("bad_")
+                )
                 subprocess.run(
                     [slot.git_exe, "apply", "--no-index", str(root / "oracle" / f"{patch}.diff")],
                     cwd=workspace,
@@ -148,6 +151,18 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 assert code.count(send) == 1
                 retry = f"                    try:\n    {send}\n                    except RuntimeError:\n    {send}"
                 target.write_text(code.replace(send, retry), encoding="utf-8")
+            if arm in {"shared_protocol", "broken_protocol"}:
+                # The helper is part of the submission, including in a refactor
+                # that moves a shared protocol constant out of the scheduler.
+                target = next(p for p in originals if p.name == "pull_scheduler.py")
+                helper = target.with_name("utils.py")
+                code = target.read_bytes()
+                declaration = b'GET_META_MSG = b"get_meta_msg"'
+                assert code.count(declaration) == 1
+                target.write_bytes(code.replace(declaration, b"from .utils import GET_META_MSG"))
+                if arm == "broken_protocol":
+                    declaration = b'GET_META_MSG = b"unexpected"'
+                helper.write_bytes(originals[helper] + b"\n" + declaration + b"\n")
             if arm == "gold_patch":
                 assert {
                     Path(name).name: hashlib.sha256((workspace / name).read_bytes()).hexdigest()
@@ -179,6 +194,7 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 "runner",
                 "returned",
                 "bounded_retry",
+                "shared_protocol",
                 *INPLACE,
             }
             assert result.reward == float(expected) and result.correctness_verified is expected, (
