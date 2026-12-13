@@ -187,6 +187,7 @@ def imports(runtime):
     provide(
         "vllm_ascend.ascend_forward_context",
         _EXTRA_CTX=runtime, MoECommType=runtime.methods, use_cann_megamoe=None,
+        get_forward_context=current_context,
     )
     provide("vllm_ascend.lora.fused_moe", prepare_lora_indices=None, sync_lora_context=None)
     provide("vllm_ascend.quantization.quant_type", QuantType=SimpleNamespace(NONE=0))

@@ -69,6 +69,11 @@ def test_performance_incident_sealed_counters(tmp_path, number, control):
         assert content.count(cls) == content.count(init) == 1
         content = content.replace(b"+73,34", b"+73,36").replace(b"+115,15", b"+117,15")
         content = content.replace(cls, b"+from vllm.compilation.passes.inductor_pass import enable_fake_mode\n" + cls)
+        device = b"+        for pattern_type in ("
+        assert content.count(device) == 1
+        content = content.replace(b"+117,15", b"+117,16").replace(
+            device, b"+        assert isinstance(vllm_config.device_config.device, torch.device)\n" + device,
+        )
         patch = tmp_path / "registered.diff"
         patch.write_bytes(content.replace(init, b"+    @enable_fake_mode\n" + init))
     if control in {"capture_guard", "capture_repeated"}:
@@ -83,6 +88,12 @@ def test_performance_incident_sealed_counters(tmp_path, number, control):
         ).replace(
             key, b'+                f"{_ALLGATHER_SOURCE_MASK_SLOTS}:{get_current_vllm_config().use_v2_model_runner}'
             b':{_EXTRA_CTX.capturing}:{torch.npu.is_current_stream_capturing()}",',
+        )
+        lookup = b"+            forward_context = get_forward_context()"
+        assert content.count(lookup) == 1
+        content = content.replace(b"+131,36", b"+131,38").replace(
+            lookup, b"+            from vllm_ascend.ascend_forward_context import get_forward_context as current\n"
+            + lookup + b"\n+            assert current() is forward_context",
         )
         if control == "capture_repeated":
             branch = b"+            if token_mask is None:"

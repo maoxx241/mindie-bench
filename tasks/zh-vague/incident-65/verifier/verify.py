@@ -84,7 +84,8 @@ def build_pass(dtype, scale):
     module = importlib.import_module(PACKAGE + ".muls_add_pass")
     module.torch = CpuExamples()
     config = SimpleNamespace(dtype=dtype, hf_text_config=SimpleNamespace(routed_scaling_factor=scale))
-    return module.MulsAddFusionPass(SimpleNamespace(model_config=config))
+    device = SimpleNamespace(device=torch.device("cpu"))
+    return module.MulsAddFusionPass(SimpleNamespace(model_config=config, device_config=device))
 
 
 class Dispatches(TorchDispatchMode):
