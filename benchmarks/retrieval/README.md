@@ -1,64 +1,77 @@
-# Retrieval on current engineering prompts
+# Offline retrieval on engineering symptoms
 
-This offline component diagnostic uses 25 frozen engineering prompts in
-[`unified-prompts.json`](unified-prompts.json). The exact inputs were stripped of surrounding
-whitespace before hashing. [`unified-targets.json`](unified-targets.json) binds each input to
-its SHA-256 digest. Retiring or revising a source-repair task leaves this diagnostic unchanged.
-It is independent of the active repair bank.
-Keep its labels and output on the controller. Never add them to the agent, a candidate workspace,
-a prompt or the knowledge corpus.
+This component check asks how often the unified knowledge engine surfaces a reviewed passage.
+It runs on the controller. Keep the queries, labels, results and condition probes out of
+candidate workspaces, tool prompts, the agent and its corpus. Task completion, model token
+usage and hardware throughput are measured by the separate end-to-end trials.
 
-## Reproduce
+## Run
 
-Use Python 3.11+ with the MindIE-Agent runtime dependencies installed. In the bench checkout,
-point `AGENT` at a MindIE-Agent source tree containing `corpora/`. The labelled corpus comes from
-`e7f67720`. Repeat with a second checkout to compare engine changes against the same documents.
+Use Python 3.11 or later and install the runtime dependencies of the selected agent. From
+the bench checkout, point `AGENT` at a clean MindIE-Agent Git checkout with its `corpora` tree.
 
 ```sh
 uv run mindie-bench component-retrieval --agent-root "$AGENT" \
     --suite benchmarks/retrieval --output reports/knowledge
 ```
 
-The controller starts a clean Python process with a temporary user profile. It reads the corpus next to the imported engine. The report is stored at `reports/knowledge/report.json`. A changed knowledge snapshot, task prompt,
-target document, candidate set or label count stops the run. Compare the snapshot and label hashes
-between reports. Each report records the exact query-engine file hash so local patches are visible.
-The JSON contains per-query rankings, checks and summaries. The exit status indicates a successful
-measurement even when a target is missed or a diagnostic check fails.
+Choose an unused output directory. The isolated worker uses a temporary profile and disables
+session deduplication. The controller writes `report.json` only after validating the complete
+run. A miss is a measurement. Check the counts and condition results even on a zero exit code.
 
-## Denominators and interpretation
+## Frozen inputs
 
-The author read supporting passages before measuring ranks and selected one known unit per covered
-prompt. The rationale and file digests live in `unified-targets.json`. Five prompts have direct
-support for the central mechanism. Nine have adjacent material such as a related interface or
-diagnostic workflow. These two groups are exclusive. Another eleven lack a verified target and stay
-in `unlabelled`. They provide no evidence for either positive or negative retrieval.
+[The engineering bank](../engineering/acceptance.toml) supplies the scored functional,
+performance and accuracy task IDs from the repository, replay and hardware groups. The
+controller checks [the original prompts](unified-prompts.json) against the public instructions,
+stripping only surrounding whitespace. [The manifest](unified-targets.json) binds each task
+to its prompt hash, hashes of public source files, a manually written observation, the hash of
+the resulting query, a relevance judgement and any supporting passages.
 
-Each labelled prompt is evaluated with these three information sources.
+The labelled corpus comes from MindIE-Agent `d16eb139e081f1e911c920c4244cd1400dd2b7d2`.
+The runner verifies the entire corpus tree hash, the SDK snapshot digest, the candidate
+inventory and each cited document's SHA-256 and literal Markdown body excerpt. The measured
+agent commit and package, query engine, worker, label and input hashes are recorded separately.
+A different clean engine may be compared using exactly the same labelled corpus. On drift,
+review the changed public evidence and passages against the new source revision, freeze a
+new manifest before fetching rankings and retain the old results with their original hashes.
 
-- `none` supplies zero units by construction. It only sets a floor for retrieval.
-- `naive` counts distinct overlapping ASCII terms (`[a-z0-9_]+` after case folding) and consecutive
-  Chinese character pairs in the complete Markdown files, including front matter. It drops zeroes
-  and breaks ties by ascending unit ID.
-- `knowledge` calls `kb_query` in navigation mode with default budget and no supplied conditions.
-  Only the returned primary cards count. Each of the first five is passed to `kb_explain` separately.
-  A target counts toward `explained` when the returned revision's body matches the source body
-  after trimming surrounding whitespace. `any_ready` counts prompts with at least one top-five
-  explanation flagged as applicable.
+## Queries and judgements
 
-Hit counts at 1, 3 and 5 use all labelled prompts in the group, including misses. MRR@5 averages
-the reciprocal of the target rank, scoring ranks beyond five and missing targets as zero. The
-labels are incomplete by design. A different first result may also be useful. The probe cannot
-determine whether an agent adopted a suggestion, completed a task, or improved NPU throughput.
+- `original` issues each distinct literal symptom once. When several tasks share a symptom,
+  the row lists all instance IDs and carries `ambiguous` with no assigned target. For example,
+  the same short accuracy complaint occurs in several independent failures.
+- `with_observations` issues the symptom, a newline and the corresponding manual summary.
+  The summary uses only public observations, replay service and traffic files, or the hardware
+  environment. It illustrates the value of information that an agent could gather itself.
+- `direct` identifies passages that independently support a concrete check or a decision
+  central to the task. `adjacent` covers related mechanisms with a documented gap. An
+  `unlabelled` case lacks a verified passage. Ambiguous and unlabelled queries contribute
+  to workload, latency and token estimates only.
 
-## Stress checks
+These are incomplete relevance judgements. Several passages can support a single case.
+Review the stored rationale and excerpts when interpreting a miss. The worker sends just the
+query text to navigation with default budget and no conditions. No relevance labels are passed
+to that call.
 
-- `original` uses the stripped instruction verbatim. The two `dev_*` suffixes reproduce a failure
-  involving six-digit parameters. The two `check_*` suffixes exercise different lengths. Compare each
-  variant against the original on the same prompts. Never count them as independent tasks.
-- The K3, ACLGraph and MTP applicability triplets each test matching conditions, missing conditions
-  and exactly one conflicting condition. The target should remain searchable in the first two,
-  become applicable only in the first, and be excluded in the last. Each check also explains a
-  pinned reference directly, so a pass can coexist with a low navigation rank.
-- Five CANN error codes are queried with and without a context length. `top_contains_code` and
-  `without_code` measure literal code presence per query. A repeated candidate counts once per
-  query. Presence alone does not establish the right diagnosis.
+## Reading the measurements
+
+- Each arm reports separate `direct` and `adjacent` counts. `knowledge` uses the first five
+  primary navigation cards. `naive` ranks the same Markdown inventory, including headers,
+  by distinct overlapping case-folded ASCII words and adjacent Chinese character pairs,
+  dropping zeroes and breaking ties by unit ID.
+- `hit1`, `hit3` and `hit5` count queries with any reviewed target at the cutoff. The first
+  such rank counts once per query. `mrr5` includes misses as zero and is null for an empty
+  group. Compare the two arms with `paired_at5`, which includes only unambiguous labelled
+  cases present in both. The full arms have different denominators.
+- Each returned top-five card is explained separately. `explained` requires an exact match
+  of a target's revision and trimmed body. `ready` additionally requires the SDK to authorize
+  application with matching conditions. An unrelated card cannot satisfy either measure.
+  `body_delivery` separately counts exact bodies across all attempted explanations,
+  including unrelated cards. A budget exclusion stays in the denominator. The per-card
+  `minimum_tokens` records the SDK minimum for diagnosis. Usage fields sum estimated
+  response tokens for component calls. The cost of explaining all five cards
+  reflects this probe's work. Latency percentiles exclude setup and the separate controls.
+- After ranking, `applicability` probes pinned references with complete conditions, missing
+  conditions and one conflicting condition. Expect a ready body, a reference-only body and
+  a blocked explanation respectively. These calls never earn retrieval credit.
