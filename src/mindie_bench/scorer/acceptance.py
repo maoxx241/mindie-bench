@@ -101,7 +101,8 @@ def _usage(folder: Path, record: dict) -> Usage | None:
     inputs, outputs = native.get("reported_input_tokens"), native.get("output_tokens")
     cached = native.get("reported_cache_read_tokens")
     if _count(inputs) and _count(outputs):
-        return Usage(inputs, outputs, cached if _count(cached) and cached <= inputs else None, True)
+        complete = native.get("usage_incomplete", False) is False
+        return Usage(inputs, outputs, cached if _count(cached) and cached <= inputs else None, complete)
     if record["host"] != "agy" or not (folder / "agy.json").is_file():
         return None
     # ACP publishes cumulative updates. Summing them would multiply token cost.

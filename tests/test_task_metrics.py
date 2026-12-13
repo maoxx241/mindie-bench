@@ -101,6 +101,20 @@ def test_pre_submission_quota_preserves_file_verdict_costs_and_pair_denominators
     assert read_json(tmp_path / "agy-partial-G2/verdict.json")["terminal_status"] == SUCCESS
 
 
+def test_partial_native_step_cost_is_a_lower_bound_even_with_numeric_counters(tmp_path):
+    matrix(tmp_path, ["meter"])
+    record(tmp_path, "meter", "G0", SUCCESS)
+    work = record(tmp_path, "meter", "G2", SUCCESS)
+    rec = read_json(work / "result.json")
+    rec["native"]["usage_incomplete"] = True
+    (work / "result.json").write_text(json.dumps(rec), encoding="utf-8")
+    row = acceptance([tmp_path])["rows"][1]
+    assert row["usage"]["input_including_cache"] == 100 and row["usage"]["output"] == 20
+    assert row["usage"]["lower_bound"] and row["usage"]["complete"] == 0
+    assert row["usage"]["tokens_per_success"] is None
+    assert row["paired"]["both_passed"] == 1 and row["paired"]["both_passed_tokens"]["observed"] == 0
+
+
 def test_quota_after_activity_keeps_metering_and_requires_a_bound_host_notice(tmp_path):
     matrix(tmp_path, ["limit"])
     work = record(tmp_path, "limit", "G2", "infra_failed", time=130)
