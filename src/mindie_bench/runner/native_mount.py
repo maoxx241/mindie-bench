@@ -204,11 +204,14 @@ def dsh_cmd(
     mount: NativeMount | None = None,
     *,
     shell: DshShell | None = None,
+    model: str = ROUTE["dsh"].model,
 ) -> list[str]:
     """Call with cwd=work and workspace-write permissions inside the outer sandbox."""
     base, work = base.resolve(strict=True), work.resolve(strict=True)
     if base.is_relative_to(work):
         raise ValueError("DSH policy must be outside the agent workspace")
+    if not model or any(c.isspace() for c in model):
+        raise ValueError("DSH requires an explicit deployment name")
     route = ROUTE["dsh"]
     rows = [
         {
@@ -216,7 +219,7 @@ def dsh_cmd(
             "name": "@deepseek-ai/dsh-agent-default-model",
             "config": {
                 "provider": "deepseek-official",
-                "model": route.model,
+                "model": model,
                 "reasoningEffort": route.effort,
             },
         },

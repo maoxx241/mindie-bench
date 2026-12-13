@@ -117,6 +117,23 @@ def test_native_mounts_differ_only_by_registration(tmp_path, mount):
     assert not list(work.iterdir())
 
 
+@pytest.mark.parametrize("model", ["deepseek-flash", "deepseek-v4-pro"])
+def test_dsh_deployment_is_fixed_in_both_arms(tmp_path, mount, model):
+    work = tmp_path / "workspace"
+    work.mkdir()
+    for name, endpoint in (("bare", None), ("agent", mount)):
+        base = tmp_path / name
+        base.mkdir()
+        cmd = dsh_cmd("question", base, work, endpoint, model=model)
+        config = json.loads(Path(cmd[cmd.index("--patch") + 1]).read_text())
+        assert config[0]["config"] == {
+            "provider": "deepseek-official", "model": model, "reasoningEffort": "max",
+        }
+    with pytest.raises(ValueError, match="deployment"):
+        dsh_cmd("question", tmp_path, work, model=" ")
+    assert not (tmp_path / "native-dsh.patch.yml").exists()
+
+
 def test_no_unsafe_mounts_or_policy_overrides(tmp_path, mount):
     with pytest.raises(ValueError):
         NativeMount(mount.socket_path, READ_ONLY_TOOLS | {"remote_bash"})
