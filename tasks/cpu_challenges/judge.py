@@ -188,8 +188,8 @@ def sandboxed(name: str, source: bytes, requests: list[dict], *, solve: bool = F
 
 
 ORACLES = {
-    "ep2": "63ca456d70eb209c1ef3546c8e6df78f0a368af1725abc41533d1a7ed2064c85",
-    "gdn": "ef114acd209abe77781bde9b22c64aa5907176870c545bc90cdb5e26445ac9fa",
+    "ep2": "72351b36d0f7f37d9ef09c5b5d819cc785a52da5849a6435485de060f021276b",
+    "gdn": "9adf41062498293e74f0d6c2da8f0a20c38375537aa8c8a2528e28490c6853f2",
 }
 
 
