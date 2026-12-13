@@ -1,0 +1,39 @@
+{
+  "schema": "field-evidence/1",
+  "source": "vllm-project/vllm-ascend",
+  "revision": "d201b447391d10277bcf8427acd88d3019cb5b4e",
+  "scope": "Synthetic CPU layer-output probes. The model dimensions, page sizes and request lengths are reduced. Each call uses the same frozen Q and page contents with its own length snapshot. Shared full prefix pages alias read-only storage. No operator admission, NPU behavior, graph execution, end-to-end text accuracy or throughput is inferred.",
+  "tasks": {
+    "service-39": [
+      {
+        "path": "tests/e2e/pull_request/one_card/test_flash_attn_precision.py",
+        "sha256": "2cfef3ba7a40c10ec7bd4df2ccdc293d1e57a0d435da238929a42765bd30d60c",
+        "lines": [19, 40],
+        "anchor": "def golden(",
+        "check": "The dense FP32 reference gathers physical pages and repeats KV heads. Each query position is relative to the end of its request. The test at lines 94-111 repeats the layer with different rejected counts."
+      },
+      {
+        "path": "vllm_ascend/attention/fa_v1.py",
+        "sha256": "a0ec1437dd7b67df89c3641f2dbe56426c411d7594cd11b37233ea3e3cbb7615",
+        "lines": [102, 157],
+        "anchor": "softmax_scale=self.scale",
+        "check": "The device-length draft backend uses per-step boundaries, active KV extents, both paged layouts, the model scale and the original output width. Our 3-to-4 storage ratio models the 192-to-256 padding at lines 55-63."
+      },
+      {
+        "path": "vllm_ascend/attention/attention_v1.py",
+        "sha256": "1b17e6ec39612d3f6b7d121377ce22c83ce0f458a57883cf4f96b40e0b0c68f6",
+        "lines": [200, 220],
+        "anchor": "query_start_loc_gpu",
+        "check": "Each packed query boundary is distinct from a per-request KV length. Block tables index physical pages. The mixed-size probes exercise the packed ranges also used by the split execution at lines 1114-1181."
+      },
+      {
+        "path": "tests/e2e/pull_request/one_card/attention_utils.py",
+        "sha256": "de2be6fdd6e1c510a28b96264bfac69d098b355a952c976481e9ffbd5d98da68",
+        "lines": [298, 327],
+        "anchor": "block_table[i, :num_blocks_for_seq]",
+        "check": "The reference must follow the permuted table. Neither page zero nor physical order identifies logical position."
+      }
+    ]
+  },
+  "reproduction": "With a trusted CPU torch environment, run python3 -IB check_serial.py --reference PATH where PATH contains the first file in tasks.service-39 from the pinned revision. It checks all public serial outputs and a separate deterministic 1024-case calibration against that file's SHA-bound golden function. Deployment seeds remain private."
+}
