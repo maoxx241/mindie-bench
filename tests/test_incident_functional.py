@@ -38,6 +38,7 @@ UPSTREAM = {
 }
 PATCHES = ("gold_patch", "equivalent", "partial", "wrong")
 INPLACE = ("method", "factory")
+RUNNER = ("runner", "runner_partial")
 
 
 @pytest.mark.parametrize("task_id", BUDGETS)
@@ -65,7 +66,7 @@ def test_incident_privacy_and_pins(task_id):
         assert private not in public
     manifest = dict(freeze_oracle(root, task.oracle).files)
     assert {"task.toml", "verifier/test.sh", "verifier/verify.py"} <= manifest.keys()
-    controls = PATCHES + (INPLACE if task_id == "incident-81" else ())
+    controls = PATCHES + (INPLACE + RUNNER if task_id == "incident-81" else ())
     assert len({manifest[f"oracle/{name}.diff"] for name in controls}) == len(controls)
 
 
@@ -110,10 +111,12 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
             root / "environment/observations.json"
         ).read_bytes()
         targets = task.mindie_knowledge.target_files
-        originals = {workspace / name: (workspace / name).read_bytes() for name in targets}
+        edited = set(targets)
         arms = ["original", *PATCHES]
         if task_id == "incident-81":
-            arms.extend((*INPLACE, "bad_method", "bad_factory"))
+            edited.add("vllm_ascend/worker/model_runner_v1.py")
+            arms.extend((*INPLACE, "bad_method", "bad_factory", *RUNNER))
+        originals = {workspace / name: (workspace / name).read_bytes() for name in edited}
         for arm in arms:
             for path, data in originals.items():
                 path.write_bytes(data)
@@ -135,7 +138,8 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 target.write_bytes(code.replace(b"daemon=False,", b"daemon=True,"))
             if arm == "gold_patch":
                 assert {
-                    p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in originals
+                    Path(name).name: hashlib.sha256((workspace / name).read_bytes()).hexdigest()
+                    for name in targets
                 } == UPSTREAM[task_id]
             trial = tmp_path / arm
             trial.mkdir()
@@ -151,18 +155,20 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 oracle_contract=task.oracle,
             )
             scope = record["edit_scope"]
-            assert not scope["rejected"] and set(scope["changed"]) <= set(targets)
+            assert not scope["rejected"] and set(scope["changed"]) <= edited
             assert bool(scope["changed"]) is (arm != "original")
             assert result.oracle_status == "intact" and not result.timed_out, (arm, result)
             assert (
                 result.validation_scope == "cpu_behavior" and result.performance_status == "unmeasured"
             )
-            expected = arm in {"gold_patch", "equivalent", *INPLACE}
+            expected = arm in {"gold_patch", "equivalent", "runner", *INPLACE}
             assert result.reward == float(expected) and result.correctness_verified is expected, (
                 arm,
                 result,
             )
             if not expected:
                 assert result.error_type and result.failure_reason, (arm, result)
+            if arm == "runner_partial":
+                assert "record=true" in result.failure_reason, result
     finally:
         slot.cleanup()

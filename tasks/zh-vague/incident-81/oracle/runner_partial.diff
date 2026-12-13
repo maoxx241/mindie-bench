@@ -1,0 +1,15 @@
+--- a/vllm_ascend/worker/model_runner_v1.py
++++ b/vllm_ascend/worker/model_runner_v1.py
+@@ -571,6 +571,12 @@
+             self.is_eplb_warmuped = False
+             self.policy_type = eplb_config.eplb_policy_type
+             self.eplb_loader = D2DExpertWeightLoader()
++            import multiprocessing
++            import os
++
++            worker = multiprocessing.current_process()
++            if worker.daemon and os.environ.get("DYNAMIC_EPLB") in ("true", "1"):
++                worker.daemon = False
+             self.manager = Manager()
+             self.shared_dict = self.manager.dict({"expert_map": None, "moe_load": None, "expert_maps": None})
+             self.eplb_process = EplbProcess(

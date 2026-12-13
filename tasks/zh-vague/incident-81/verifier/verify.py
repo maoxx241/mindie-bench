@@ -14,6 +14,7 @@ import io
 import json
 import multiprocessing
 import os
+import runpy
 import sys
 import tempfile
 from collections import namedtuple
@@ -26,6 +27,7 @@ CLI = "vllm.entrypoints.cli.serve"
 EXEC = "vllm.v1.executor.multiproc_executor"
 PLATFORM = "vllm_ascend.patch.platform"
 Handle = namedtuple("Handle", "proc rank ready_pipe death_writer")
+exercise_runner = runpy.run_path(str(Path(__file__).with_name("eplb.py")))["exercise_runner"]
 
 
 def context():
@@ -38,15 +40,17 @@ def worker_main(*, ready_pipe, death_pipe, vllm_config, rank, **_):
     if sys.platform.startswith("linux"):
         tempfile.tempdir = "/tmp"
     try:
-        daemon = multiprocessing.current_process().daemon
-        if vllm_config.active:
+        if hasattr(vllm_config, "parallel_config"):
+            state = exercise_runner(ROOT, vllm_config, rank)
+        elif vllm_config.active:
+            # The runtime control deliberately depends on no candidate code.
             with context().Manager() as manager:
-                state = manager.dict({"rank": rank, "expert_map": [rank, rank + 1]})
-                ready_pipe.send((daemon, dict(state)))
+                state = dict(manager.dict({"rank": rank, "expert_map": [rank, rank + 1]}))
         else:
-            ready_pipe.send((daemon, {}))
-    except AssertionError as exc:
-        ready_pipe.send((daemon, str(exc)))
+            state = {}
+        ready_pipe.send((multiprocessing.current_process().daemon, state))
+    except Exception as exc:
+        ready_pipe.send((multiprocessing.current_process().daemon, f"{type(exc).__name__}: {exc}"))
     finally:
         ready_pipe.close()
         death_pipe.close()
@@ -241,17 +245,24 @@ def exercise(early, dynamic, record, rank=1):
         nnodes_within_dp=rank + 1,
         local_world_size=1,
     )
-    config = NS(parallel_config=parallel, active=enabled)
+    config = NS(
+        parallel_config=parallel,
+        active=enabled,
+        dynamic=dynamic.lower() in {"1", "true"},
+        record=record == "true",
+    )
     for executor in dict.fromkeys((serve.MultiprocExecutor, sys.modules[EXEC].MultiprocExecutor)):
         result = executor(config, monitor_workers=False)
         if not enabled:
             if result.workers != [(True, {})]:
                 raise AssertionError("ordinary worker process policy changed")
         else:
-            expected = [(False, {"rank": rank, "expert_map": [rank, rank + 1]})]
-            if result.workers != expected:
+            if len(result.workers) != 1 or result.workers[0][1] != {
+                "rank": rank,
+                "expert_map": [rank, rank + 1],
+            }:
                 raise AssertionError(
-                    f"headless worker did not start the expert manager: {result.workers}"
+                    f"headless expert update failed (dynamic={dynamic}, record={record}): {result.workers}"
                 )
 
 
