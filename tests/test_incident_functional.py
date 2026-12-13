@@ -117,12 +117,14 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
         if task_id == "incident-81":
             edited.add("vllm_ascend/worker/model_runner_v1.py")
             arms.extend(("bad_method", "bad_factory"))
+        if task_id == "incident-83":
+            arms.append("bounded_retry")
         originals = {workspace / name: (workspace / name).read_bytes() for name in edited}
         for arm in arms:
             for path, data in originals.items():
                 path.write_bytes(data)
             if arm != "original":
-                patch = arm.removeprefix("bad_")
+                patch = "gold_patch" if arm == "bounded_retry" else arm.removeprefix("bad_")
                 subprocess.run(
                     [slot.git_exe, "apply", "--no-index", str(root / "oracle" / f"{patch}.diff")],
                     cwd=workspace,
@@ -137,6 +139,15 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 code = target.read_bytes()
                 assert code.count(b"daemon=False,") == 1
                 target.write_bytes(code.replace(b"daemon=False,", b"daemon=True,"))
+            if arm == "bounded_retry":
+                # Add a single application retry after a transport failure.
+                # This must still drain, unlike the unbounded requeue control.
+                target = next(p for p in originals if p.name == "pull_scheduler.py")
+                code = target.read_text(encoding="utf-8")
+                send = "                    self._send_done_recving(*request)"
+                assert code.count(send) == 1
+                retry = f"                    try:\n    {send}\n                    except RuntimeError:\n    {send}"
+                target.write_text(code.replace(send, retry), encoding="utf-8")
             if arm == "gold_patch":
                 assert {
                     Path(name).name: hashlib.sha256((workspace / name).read_bytes()).hexdigest()
@@ -162,7 +173,14 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
             assert (
                 result.validation_scope == "cpu_behavior" and result.performance_status == "unmeasured"
             )
-            expected = arm in {"gold_patch", "equivalent", "runner", "returned", *INPLACE}
+            expected = arm in {
+                "gold_patch",
+                "equivalent",
+                "runner",
+                "returned",
+                "bounded_retry",
+                *INPLACE,
+            }
             assert result.reward == float(expected) and result.correctness_verified is expected, (
                 arm,
                 result,
@@ -173,5 +191,9 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 assert "record=true" in result.failure_reason, result
             if arm == "late":
                 assert "decoder cache covers" in result.failure_reason, result
+            if task_id == "incident-83" and arm == "wrong":
+                assert "unreachable peer kept the completion queue active" in result.failure_reason, (
+                    result
+                )
     finally:
         slot.cleanup()

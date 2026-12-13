@@ -31,6 +31,10 @@ BASE = "vllm.distributed.kv_transfer.kv_connector"
 class Ticket(str):
     """Weak-referenceable request id, with normal str equality and hashing."""
 
+    def __str__(self):
+        # Keep the weak reference attached through the normal message decoder.
+        return self
+
 
 class Channel:
     def __init__(self):
@@ -80,14 +84,13 @@ class Wire:
         assert frame[0] == b"done_recving_msg"
         socket.ticket = frame[1]
         self.sent.append(socket.ticket)
-        if len(self.sent) > 12:
-            raise SystemExit("bounded notification trace exceeded")
 
     def receive(self, socket, path):
-        # The lower-level transport has exhausted its own retry policy. A
-        # second application-level attempt would succeed and is observable.
-        if socket.ticket == "unreachable" and self.sent.count(socket.ticket) == 1:
-            raise TimeoutError("peer unavailable")
+        # Exhausted transport retries are permanent on one endpoint. Pace
+        # failed attempts so a broken requeue loop cannot consume a CPU core.
+        if socket.ticket == "unreachable":
+            time.sleep(0.02)
+            raise RuntimeError("peer unavailable after socket retries")
         return b"ACK"
 
     def check_closed(self):
@@ -250,19 +253,20 @@ def drain(connector):
 
 
 def retention():
-    connector, _ = start(True)
-    thread = connector.connector_scheduler._sending_thread
+    connector, wire = start(True)
 
     def finish(i):
         name = Ticket(f"q{i}")
         submit(connector, name)
-        thread._handle_finished_request(name)
+        assert wire.ask(b"done_recving_msg", name) == b"ACK"
         assert drain(connector) == {name}, "expected exactly one completion"
-        thread._handle_finished_request(name)
         assert not drain(connector), "completion reported twice"
         return weakref.ref(name)
 
     refs = [finish(i) for i in range(128)]
+    # Advance the control loop beyond the last decoded frame. Duplicate and
+    # stale notifications are exercised independently from normal retirement.
+    assert wire.ask(b"get_meta_msg").engine_id == "local"
     gc.collect()
     kept = sum(ref() is not None for ref in refs)
     assert kept == 0, f"{kept} completed requests remain reachable after draining"
@@ -300,7 +304,7 @@ def receive(connector, ticket, tokens=0):
         do_remote_prefill=True,
         remote_block_ids=[[0]],
         remote_engine_id="peer",
-        remote_host="source",
+        remote_host="offline" if ticket == "unreachable" else "source",
         remote_port=7050,
         remote_request_id=ticket,
     )
@@ -321,11 +325,16 @@ def delivery():
     pending = receiver.request_queue
     with pending.all_tasks_done:
         assert pending.all_tasks_done.wait_for(lambda: pending.unfinished_tasks == 0, timeout=2), (
-            "queue failed to drain"
+            "unreachable peer kept the completion queue active"
         )
-    assert wire.sent == ["unreachable", "fast", "batched"], (
-        f"unexpected notification trace {wire.sent!r}"
-    )
+    assert "unreachable" in wire.sent, "failed endpoint was skipped"
+    successful = [ticket for ticket in wire.sent if ticket != "unreachable"]
+    assert sorted(successful) == ["batched", "fast"], f"missing or duplicate deliveries: {successful!r}"
+    assert receiver.is_alive(), "completion worker stopped on a failed endpoint"
+    receive(connector, "later")
+    with pending.all_tasks_done:
+        assert pending.all_tasks_done.wait_for(lambda: pending.unfinished_tasks == 0, timeout=2)
+    assert wire.sent[-1:] == ["later"] and wire.sent.count("later") == 1, "worker stopped delivering"
     connector.shutdown()
     assert not receiver.is_alive(), "idle consumer survived shutdown"
     wire.check_closed()
