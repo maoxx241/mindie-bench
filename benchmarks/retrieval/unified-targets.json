@@ -1,7 +1,7 @@
 {
-  "corpus_revision": "ebf9f3708b91c5cacf7d52564b4ea9a75d0673ec",
-  "corpus_sha256": "0c4bb19d045f14cc6d240f6e72d6a03de13653d7118d7e8e4aa431f7b6bf232f",
-  "snapshot": "sha256:74623d18c98203e122e629c0f6bdf4fea9de0d4e92da2f3ab49cf96460a56dd6",
+  "corpus_revision": "89ebdc2d22b7c161adfc546817387e30e2d16ebf",
+  "corpus_sha256": "465e118c2fd9028596d0b744192e2f3bf16ec411f7065641118c6889da386fda",
+  "snapshot": "sha256:626a09bf319e7cc307300b453064351b335bb5748474162b32dfac0f9b84605e",
   "documents": 535,
   "tasks": [
     {
@@ -89,7 +89,7 @@
       "targets": [
         {
           "unit_id": "unit-vllm-ascend-modelopt-mxfp8-mxfp4-and-fp8-dequant-fusion-sop",
-          "source_sha256": "909b2650a30d31497b65a7e65a7e6e73695bc6a6c14c24ca2d567ebf1b80f448",
+          "source_sha256": "5a166a0109973deffb587b95465ee12a255e295989fbebd3287da2867fc03a1e",
           "evidence": "Microscaling formats (`MXFP8` `e4m3fn` and `MXFP4` `e2m1`) use block size `32` along the reduction dimension"
         }
       ]
