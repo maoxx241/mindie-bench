@@ -362,6 +362,24 @@ class HarnessConfig(StrictModel):
         return self
 
 
+class UnifiedRuntime(StrictModel):
+    """Pinned SDK used by the controller, never exposed to the foreground agent."""
+
+    python: str
+    agent_root: str
+    revision: str = Field(pattern=r"^[0-9a-f]{40}$")
+    master_port: int = Field(strict=True, ge=30000, le=45999)
+    hccl_port: int = Field(strict=True, ge=30000, le=45999)
+    heartbeat_interval_seconds: int = Field(10, ge=1, le=30)
+    heartbeat_ttl_seconds: int = Field(180, ge=120, le=3600)
+
+    @model_validator(mode="after")
+    def reserved_ports(self):
+        if self.master_port == self.hccl_port:
+            raise ValueError("master and HCCL service ports must be distinct")
+        return self
+
+
 class RemoteConfig(StrictModel):
     host: str = Field(pattern=r"^[A-Za-z0-9_.@-]+$")
     container: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")
@@ -371,7 +389,7 @@ class RemoteConfig(StrictModel):
     memory_limit_mb: int = Field(default=500, ge=0)
     probe_command: list[str] = Field(min_length=1)
     runtime_read_paths: list[str] = Field(default_factory=list)
-    component_runtime: dict[str, Any] | None = None
+    component_runtime: UnifiedRuntime | None = None
 
     @field_validator("devices")
     @classmethod

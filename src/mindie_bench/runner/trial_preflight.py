@@ -493,7 +493,7 @@ def preflight_trial_admission(
         and config.backend == "native"
         and (config.remote is None or not config.remote.component_runtime)
     ):
-        raise ValueError("L3 native evaluation requires the five-component runtime configuration")
+        raise ValueError("L3 native evaluation requires a pinned unified MindIE-Agent lease runtime")
     if tier == "l3":
         validate_remote_oracle_contract(task.oracle)
     return oracle_manifest

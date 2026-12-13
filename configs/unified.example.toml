@@ -50,3 +50,21 @@ component = "remote-dev"
 [groups.G3.mcp_servers.knowledge]
 command = "/opt/mindie-bench/.venv/bin/python"
 component = "knowledge"
+
+# For L3 only, supply a host-owned probe in the selected container that emits
+# RemoteSlot.validate_probe's device and _environment inventory as JSON.
+# Use physical chip IDs, an explicit SSH account and two available service ports.
+# The controller checks the checkout and grants one exclusive SDK lease.
+# [remote]
+# host = "bench@host"
+# container = "bench"
+# repo_path = "/work/source"
+# devices = [0]
+# probe_command = ["/opt/bench/probe"]
+#
+# [remote.component_runtime]
+# python = "/opt/mindie-bench/.venv/bin/python"
+# agent_root = "/opt/MindIE-Agent"
+# revision = "0000000000000000000000000000000000000000"
+# master_port = 30001
+# hccl_port = 31001

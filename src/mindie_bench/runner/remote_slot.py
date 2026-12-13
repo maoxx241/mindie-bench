@@ -223,6 +223,7 @@ class RemoteSlot:
 
             self.component_runtime = ComponentRuntime(
                 runtime_config,
+                self.config.host,
                 PurePosixPath(self.path).name,
                 self.config.container,
                 self.devices,

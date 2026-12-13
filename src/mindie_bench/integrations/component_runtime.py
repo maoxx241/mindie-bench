@@ -1,189 +1,161 @@
-"""Parent-side adapters for shared runtime components (`coordinator`, `npu-top`, `diagnostics`, `remote-dev`).
+"""Bind one RemoteSlot to a unified MindIE-Agent HostQueue lease.
 
-[Role]
-Bridges `RemoteSlot` lifecycle phases (`acquire`, `activate`, periodic `watch` heartbeats,
-`observe`, `finish`) to the five shared MindIE runtime components without creating a shadow
-allocation ledger.
-
-[Invariants]
-- `mindie-coordinator` is the sole device/port allocation authority; `ComponentRuntime` retains
-  its `coordination_epoch` and `fence_token`s and never replays an uncertain mutation.
-- A heartbeat confirmed not sent may continue only after the authority confirms the same active
-  owner. The failed heartbeat is recorded and is not replayed.
-- `physical_observation` joins `npu-top` and `coordinator` live `npu-smi info` parses strictly by
-  physical chip `Phy-ID` (0..15 on A3 910C dual-Die cards; 0..7 on A2 910B), never confusing card
-  index `npu_id` with `phy_id` or allowing adjacent-Die workloads to contaminate admission.
-- Process ownership inside the slot is attested by `(boot_id, start_ticks, pid_namespace)` across
-  before/after `/proc` snapshots so recycled PIDs never inherit slot ownership.
-
-[Timeouts & Locks]
-- Helper subprocess RPC (`_call` via `owner.py` pipe): `60.0s` communicate budget + `5.0s` wait.
-- Remote `npu-smi info` host observation (`run_remote_python`): `30.0s` (`20.0s` inner `npu-smi`).
-- Heartbeat monitor join: `75s` covers one in-flight 60s RPC and up to 10s cleanup;
-  cancellation is checked before each subsequent helper, including reconciliation.
-
-[Side-Effect Policy]
-- Appends structured telemetry and lease events to `artifact_dir / "component_runtime.jsonl"`
-  and emits `mindie-diagnostics` events under `diagnostics_root`.
+The physical devices and two service ports belong to one fenced generation.
+The controller never retries a mutation after an uncertain acknowledgement.
+A helper has 60 s plus 10 s for cleanup. The monitor checks cancellation
+before each subsequent helper and joins within 75 s. Only controller-owned
+journals and the selected SDK's private data directory receive local writes.
 """
 
 from __future__ import annotations
 
-import hashlib
-import importlib.metadata
-import importlib.util
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
-import tomllib
 import uuid
 from pathlib import Path
 
-PACKAGES = {
-    "coordinator": "mindie-coordinator",
-    "npu-top": "npu-top",
-    "diagnostics": "mindie-diagnostics",
-    "knowledge": "mindie-knowledge",
-    "remote-dev": "remote-dev",
-}
+HOST_OBSERVATION = Path(__file__).with_name("host_observation_worker.py").read_text(encoding="utf-8")
+CONTAINER_ID = Path(__file__).with_name("container_id_worker.py").read_text(encoding="utf-8")
 
 
 class ComponentCallError(RuntimeError):
-    """Preserve the shared transport's submission certainty across the helper pipe."""
-
     def __init__(self, details):
         super().__init__(details["message"])
-        self.details = details
         self.submission_state = details.get("submission_state")
-        self.retryable = details.get("retryable", False)
 
 
 class _MonitorStopped(Exception):
-    """The owner requested cancellation before the next helper was started."""
-
-def _remote_worker_source(filename: str) -> str:
-    """Ship the maintained worker module verbatim; never embed Python in a string."""
-    return Path(__file__).with_name(filename).read_text(encoding="utf-8")
+    """The owner requested cancellation before the next helper."""
 
 
-# Execute through remote-dev's existing transport, on the physical host. Only
-# matching process identities are returned; no environment contents leave it.
-HOST_OBSERVATION = _remote_worker_source("host_observation_worker.py")
-CONTAINER_ID = _remote_worker_source("container_id_worker.py")
+def _lease_call(client, machine, request):
+    from mindie_agent.coord.api import LeaseRequest, ProcessAnchor
 
-
-def package_metadata(name, source_paths=()):
-    modules = {
-        "mindie-bench": "mindie_bench",
-        "mindie-coordinator": "mindie_coordinator",
-        "npu-top": "npu_top",
-        "mindie-diagnostics": "mindie_diagnostics",
-        "mindie-debugger": "mindie_debugger",
-        "mindie-knowledge": "mindie_knowledge",
-        "remote-dev": "remote_dev",
-        "mindie-profiler": "mindie_profiler",
-        "mindie-sim": "mindie_sim",
-    }
-    module = importlib.util.find_spec(modules[name])
-    for source in source_paths:
-        root = Path(source).resolve()
-        if module and module.origin and Path(module.origin).resolve().is_relative_to(root):
-            from mindie_bench.runner.host_platform import subprocess_window_kwargs, which_native
-
-            project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-            if project["name"] != name:
-                raise ValueError("explicit source package identity differs from its project metadata")
-            revision = subprocess.run(
-                [which_native("git") or "git", "-C", str(root), "rev-parse", "HEAD"],
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=5,
-                **subprocess_window_kwargs(),
-            ).stdout.strip()
-            return dict(
-                name=name,
-                version=project["version"],
-                revision=revision,
-                installation="explicit_source",
-                metadata_path=str(root / "pyproject.toml"),
-                module_origin=module.origin,
-                editable=True,
+    op = request["action"]
+    if op == "submit_acquire":
+        lease = client.submit_acquire(
+            LeaseRequest(
+                host_alias=machine.alias, owner=request["owner"], mode="exclusive",
+                requested_count=len(request["devices"]), requested_devices=tuple(request["devices"]),
+                service_port_count=2, requested_ports=tuple(request["ports"]),
+                allow_external_busy=False, allow_queue=False, wait_s=0,
+                heartbeat_ttl_s=request["ttl"], container_name=request["container"],
+            ),
+            machine=machine, timeout_s=30,
+        )
+    else:
+        generation = {
+            k: request[k] for k in ("lease_id", "coordination_epoch", "fence_token")
+        }
+        if op == "observe_lease":
+            lease = client.observe_lease(machine, **generation, require_unelapsed=True)
+        elif op == "anchor":
+            lease = client.anchor(
+                machine, **generation, process_anchor=ProcessAnchor(**request["process_anchor"])
             )
-    distribution = importlib.metadata.distribution(name)
-    direct = json.loads(distribution.read_text("direct_url.json") or "{}")
-    return {
-        "name": distribution.metadata["Name"],
-        "version": distribution.version,
-        "revision": direct.get("vcs_info", {}).get("commit_id"),
-        "editable": direct.get("dir_info", {}).get("editable", False),
-        "metadata_path": str(distribution.locate_file("")),
-        "installation": "installed",
-    }
-
-
-def physical_observation(
-    parsed, authoritative, devices, owned_pids, memory_limit, *, idle, live_pids=None
-):
-    """Join the two real parsers by Phy-ID, without guessing card/chip indices."""
-    if authoritative.get("status") != "ok" or authoritative.get("busy") is None:
-        raise RuntimeError("coordinator occupancy parser could not establish process visibility")
-    physical = {}
-    for card in parsed["devices"]:
-        chips = card.get("chips")
-        if chips:
-            for chip in chips:
-                identity = chip.get("phy_id")
-                if type(identity) is not int or identity in physical:
-                    raise ValueError("npu-top physical chip mapping is missing or ambiguous")
-                processes = [row for row in card["processes"] if row.get("phy_id") == identity]
-                if any("phy_id" not in row for row in card["processes"]):
-                    raise ValueError("npu-top process has no physical chip identity")
-                physical[identity] = dict(
-                    hbm=chip["hbm"], processes=processes, aicore_percent=chip.get("aicore_percent")
-                )
+        elif op == "heartbeat":
+            lease = client.heartbeat(machine, **generation, ttl_s=request["ttl"])
+        elif op == "release":
+            lease = client.release(machine, **generation)
         else:
-            identity = card["npu_id"]
-            if identity in physical:
-                raise ValueError("npu-top physical device mapping is ambiguous")
-            physical[identity] = dict(
-                hbm=card["hbm"],
-                processes=card["processes"],
-                aicore_percent=card.get("aicore_percent"),
-            )
+            raise ValueError("unsupported lease action")
+    return {
+        "schema_version": lease.schema_version, "mode": lease.mode,
+        "host_alias": lease.host_alias, "container": lease.container,
+        "status": lease.state, "owner": lease.owner, "lease_id": lease.lease_id,
+        "coordination_epoch": lease.coordination_epoch, "fence_token": lease.fence_token,
+        "devices": list(lease.allowed_phy_ids), "ports": list(lease.service_ports),
+        "submission_state": lease.submission_state, "receipt_unconfirmed": lease.receipt_unconfirmed,
+        "resources_released": lease.resources_released,
+    }
+
+
+def _parse_devices(text):
+    from mindie_agent.coord.npu_smi_parser import parse_npu_smi
+
+    if not any(token in text.lower() for token in ("no running processes", "process id", "process name")):
+        raise RuntimeError("missing NPU process visibility")
+    return [
+        {
+            "phy_id": row.phy_id, "hbm_used_mb": row.hbm_used_mb, "hbm_total_mb": row.hbm_total_mb,
+            "vram_free_observed": row.vram_free_observed, "aicore_percent": row.aicore_util_pct,
+            "pids": [proc.pid for proc in row.processes],
+        }
+        for row in parse_npu_smi(text)
+    ]
+
+
+def _child(request):
+    action = request["action"]
+    if action not in {"coordinator", "host_observation", "container_id", "metadata"}:
+        raise ValueError("unsupported component adapter action")
+    root = Path(request["agent_root"]).resolve(strict=True)
+    sys.path.insert(0, str(root))
+    import mindie_agent
+    from mindie_agent.coord.api import MachineRecord
+    from mindie_agent.coord.host_queue_client import HostQueueClient, HostQueueError
+    from mindie_agent.core.api import Deadline
+    from mindie_agent.remote.api import TargetSpec
+    from mindie_agent.remote.ops_exec import run_remote_python_json
+
+    if Path(mindie_agent.__file__).resolve() != root / "mindie_agent" / "__init__.py":
+        raise ValueError("unexpected SDK import origin")
+    if action == "metadata":
+        return {"package": "mindie-agent", "origin": str(root)}
+    user, host = request["host"].split("@", 1)
+    if action == "coordinator":
+        machine = MachineRecord(alias=host, ssh_host=host, ssh_user=user, ssh_port=22)
+        try:
+            return _lease_call(HostQueueClient(), machine, request["request"])
+        except HostQueueError as error:
+            return {"component_error": {
+                "message": str(error), "submission_state": error.details.get("submission_state"),
+            }}
+    result = run_remote_python_json(
+        TargetSpec(host=host, user=user, port=22),
+        HOST_OBSERVATION if action == "host_observation" else CONTAINER_ID,
+        request["payload"], deadline=Deadline.from_timeout(40),
+    )
+    if action == "host_observation":
+        result["devices"] = _parse_devices(result.pop("npu_smi"))
+    return result
+
+
+def physical_observation(rows, devices, owned_pids, memory_limit, *, idle, live_pids):
+    """Validate physical die identity and reject missing, foreign or unaccounted occupancy."""
+    physical = {}
+    for row in rows:
+        phy = row["phy_id"]
+        if type(phy) is not int or phy < 0 or phy in physical:
+            raise ValueError("ambiguous physical chip mapping")
+        physical[phy] = row
     selected = {}
     for device in devices:
-        if device not in authoritative["devices"] or device not in physical:
-            raise RuntimeError(f"physical NPU {device} was not observed by both components")
+        if device not in physical:
+            raise RuntimeError(f"physical NPU {device} was not observed")
         row = physical[device]
-        used = row["hbm"].get("used_mb")
-        total = row["hbm"].get("total_mb")
-        if type(used) is not int or type(total) is not int or used < 0 or total <= 0:
+        used, total = row["hbm_used_mb"], row["hbm_total_mb"]
+        if (
+            row["vram_free_observed"] is not True or type(used) is not int
+            or type(total) is not int or total <= 0 or not 0 <= used <= total
+        ):
             raise ValueError(f"NPU {device} has missing HBM telemetry")
         aicore = row["aicore_percent"]
         if type(aicore) not in (int, float) or not 0 <= aicore <= 100:
             raise ValueError(f"NPU {device} has missing or invalid AICore telemetry")
-        pids = {process["pid"] for process in row["processes"]}
-        authority_pids = {
-            reason["pid"]
-            for reason in authoritative["busy"].get(str(device), [])
-            if reason.get("kind") == "process"
-        }
-        if pids != authority_pids:
-            raise RuntimeError(f"component process observations disagree for physical NPU {device}")
-        unowned = pids - set(owned_pids)
-        unresolved = sorted(unowned - set(live_pids)) if live_pids is not None else []
-        if unresolved:
-            raise RuntimeError(f"NPU {device} process ownership vanished during sample: {unresolved}")
-        foreign = sorted(unowned)
+        pids = set(row["pids"])
+        if any(type(pid) is not int or pid <= 0 for pid in pids):
+            raise ValueError("invalid process visibility")
+        if not pids <= set(live_pids):
+            raise RuntimeError(f"NPU {device} process ownership vanished during sample")
+        foreign = sorted(pids - set(owned_pids))
         if (
-            foreign
-            or (idle and (pids or aicore > 0))
-            or ((idle or not owned_pids) and not pids and (used >= memory_limit or aicore > 0))
+            foreign or (idle and (pids or aicore > 0))
+            or (not pids and (used >= memory_limit or aicore > 0))
         ):
             raise RuntimeError(f"NPU {device} is occupied or unaccounted: foreign_pids={foreign}")
         selected[str(device)] = dict(
@@ -192,107 +164,26 @@ def physical_observation(
     return selected
 
 
-def _child(request):
-    source_paths = request.get("source_paths", [])
-    if any(not Path(path).is_absolute() or not Path(path).is_dir() for path in source_paths):
-        raise ValueError("component source paths must be explicit existing absolute directories")
-    sys.path[:0] = source_paths
-    action = request["action"]
-    if action == "metadata":
-        return package_metadata(request["package"], source_paths)
-    if action == "coordinator":
-        from mindie_coordinator.host_queue import HostQueue
-        from remote_dev.core.errors import error_details
-
-        try:
-            return HostQueue().request(request["endpoint"], request["request"])
-        except Exception as exc:
-            return {"component_error": {**error_details(exc), "message": str(exc)}}
-    if action in {"host_observation", "container_id"}:
-        from remote_dev.core.endpoint import resolve_endpoint
-        from remote_dev.core.ssh_transport import run_remote_python
-
-        result = run_remote_python(
-            resolve_endpoint(request["endpoint"]),
-            HOST_OBSERVATION if action == "host_observation" else CONTAINER_ID,
-            request["payload"],
-            timeout_ms=30_000,
-        )
-        if result.get("status") in {"failed", "timeout", "cancelled"}:
-            raise RuntimeError(json.dumps(result))
-        return result
-    if action == "parse_observation":
-        from npu_top.npu_smi import parse_npu_smi_info
-
-        return parse_npu_smi_info(request["text"])
-    if action == "parse_authority":
-        from mindie_coordinator.host_queue import parse_npu_smi_info
-
-        return parse_npu_smi_info(request["text"])
-    if action == "diagnostic":
-        from mindie_diagnostics.logging import Recorder
-
-        recorder = Recorder("mindie-bench", root=request["root"])
-        recorder.event("INFO", request["event"], **request["attributes"])
-        result = dict(
-            record_ref=recorder.record_ref,
-            logging_failed=recorder.logging_failed,
-            dropped_records=recorder.dropped_records,
-        )
-        recorder.close()
-        if result["logging_failed"] or result["dropped_records"] or not result["record_ref"]:
-            raise RuntimeError("required diagnostics event was not recorded")
-        return result
-    raise ValueError(f"unsupported component adapter action: {action}")
-
-
 class ComponentRuntime:
-    """A slot's component handles, not a second allocation or scheduling ledger."""
-
-    def __init__(self, config, trial_id, container, devices, memory_limit, artifact_dir):
-        self.config = config
-        self.trial_id, self.container, self.devices = trial_id, container, devices
+    def __init__(self, config, host, trial_id, container, devices, memory_limit, artifact_dir):
+        self.config, self.host = config, host
+        self.trial_id, self.container, self.devices = trial_id, container, list(devices)
         self.memory_limit, self.artifact_dir = memory_limit, artifact_dir
         self.marker = uuid.uuid4().hex
         self.trace_id = uuid.uuid4().hex
-        self.epoch = None
-        self.leases = {}
-        self.ports = {}
+        self.ports = [config.master_port, config.hccl_port]
+        self.owner = f"mindie-bench.{self.trace_id}"
+        self.generation = None
         self.unknown = False
-        self.failure = None
+        self.failure = self.monitor = self.owner_identity = None
         self.stop = threading.Event()
-        self.monitor = None
-        self.owner_identity = None
-        self.rpc_lock = threading.Lock()
         self.journal_lock = threading.Lock()
-        self._validate_config()
-
-    def _validate_config(self):
-        if self.artifact_dir is None:
-            raise ValueError("component runtime requires a private trial artifact directory")
-        for component in PACKAGES:
-            path = self.config["interpreters"][component]
-            if not Path(path).is_absolute() or not Path(path).is_file():
-                raise ValueError(f"{component} interpreter must be an existing absolute path")
-        root = Path(self.config["diagnostics_root"])
-        if not root.is_absolute():
-            raise ValueError("diagnostics_root must be an absolute private path")
-        self.interval = self.config.get("heartbeat_interval_seconds", 10)
-        self.ttl = self.config.get("heartbeat_ttl_seconds", 120)
-        if not 1 <= self.interval <= 30 or self.ttl < 3 * self.interval:
-            raise ValueError("heartbeat TTL must cover at least three bounded observation intervals")
-        for name in ("master", "hccl"):
-            ports = self.config["port_ranges"][name]
-            if (
-                not isinstance(ports, list)
-                or not ports
-                or len(ports) > 4096
-                or any(type(port) is not int or not 1024 <= port < 65536 for port in ports)
-                or len(set(ports)) != len(ports)
-            ):
-                raise ValueError("port_ranges must contain distinct unprivileged TCP ports")
-        if set(self.config["port_ranges"]["master"]) & set(self.config["port_ranges"]["hccl"]):
-            raise ValueError("MASTER_PORT and HCCL port choices must be disjoint")
+        if not artifact_dir or host.count("@") != 1 or not all(host.split("@")):
+            raise ValueError("unified runtime requires private artifacts and an explicit user@host")
+        if not Path(config.python).is_absolute() or not Path(config.python).is_file():
+            raise ValueError("unified runtime requires an absolute Python executable")
+        if not Path(config.agent_root).is_absolute() or not Path(config.agent_root).is_dir():
+            raise ValueError("unified runtime requires an absolute agent_root")
 
     def _journal(self, event, **facts):
         row = dict(event=event, monotonic_sec=time.monotonic(), trace_id=self.trace_id, **facts)
@@ -302,7 +193,7 @@ class ComponentRuntime:
             ) as stream:
                 stream.write(json.dumps(row, sort_keys=True) + "\n")
 
-    def _call(self, component, action, **payload):
+    def _call(self, action, **payload):
         if threading.current_thread() is self.monitor and self.stop.is_set():
             raise _MonitorStopped()
         from mindie_bench.runner.host_platform import subprocess_window_kwargs
@@ -310,7 +201,7 @@ class ComponentRuntime:
 
         request = dict(
             action=action,
-            source_paths=self.config.get("python_paths", {}).get(component, []),
+            agent_root=self.config.agent_root, host=self.host,
             **payload,
         )
         close_owner = lambda: None  # noqa: E731
@@ -319,7 +210,7 @@ class ComponentRuntime:
         try:
             process, close_owner = spawn_owned_popen(
                 [
-                    self.config["interpreters"][component],
+                    self.config.python,
                     "-I",
                     "-B",
                     str(Path(__file__).resolve()),
@@ -329,15 +220,16 @@ class ComponentRuntime:
                 stderr=subprocess.PIPE,
                 **subprocess_window_kwargs(),
                 env={
-                    **os.environ,
-                    "REMOTE_DEV_SSH_MUX_DIR": str(self.artifact_dir / "component-ssh-mux"),
-                    "MINDIE_DIAGNOSTICS_ROOT": self.config["diagnostics_root"],
-                    "MINDIE_DIAGNOSTICS_CONTEXT": json.dumps(
-                        {
-                            "trace_id": self.trace_id,
-                            "operation_id": self.trace_id,
+                    **{
+                        key: val for key, val in os.environ.items()
+                        if key.upper() in {
+                            "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP",
+                            "SSH_AUTH_SOCK", "SYSTEMROOT", "USERPROFILE", "WINDIR", "PATHEXT",
                         }
-                    ),
+                    },
+                    "MINDIE_DATA_HOME": str(self.artifact_dir / "controller-data"),
+                    "MINDIE_CONFIG_HOME": str(self.artifact_dir / "controller-config"),
+                    "MINDIE_DIAGNOSTICS_ROOT": str(self.artifact_dir / "controller-diagnostics"),
                 },
             )
             stdout, stderr = process.communicate(json.dumps(request).encode(), timeout=60)
@@ -345,7 +237,7 @@ class ComponentRuntime:
                 raise RuntimeError("component result exceeded the evidence bound")
             if process.returncode:
                 raise RuntimeError(
-                    f"{component}/{action} exited {process.returncode}: "
+                    f"MindIE-Agent/{action} exited {process.returncode}: "
                     + stderr.decode(errors="replace")
                 )
             result = json.loads(stdout)
@@ -374,204 +266,116 @@ class ComponentRuntime:
                             ) from cleanup
 
     def _authority(self, action, **fields):
-        if threading.current_thread() is self.monitor and self.stop.is_set():
-            raise _MonitorStopped()
-        started = time.monotonic()
-        mutation = action != "status"
+        mutation = action != "observe_lease"
         if mutation and self.unknown:
-            raise RuntimeError("coordinator mutation outcome is unknown; reconcile without replay")
-        request = dict(action=action, **fields)
-        if self.epoch:
-            request["coordination_epoch"] = self.epoch
-        if self.config.get("coordinator_state_dir"):
-            request["state_dir"] = self.config["coordinator_state_dir"]
-        request["_mutation"] = mutation
+            raise RuntimeError("unconfirmed lease mutation requires read-only reconciliation")
+        if action == "submit_acquire" and self.generation is not None:
+            raise RuntimeError("an active lease is already bound to this slot")
+        request = dict(action=action, **(self.generation or {}), **fields)
         self._journal("coordinator_request", request=request)
         try:
-            response = self._call(
-                "coordinator", "coordinator", endpoint=self.config["endpoint"], request=request
-            )
+            response = self._call("coordinator", request=request)
+            # Preserve even disputed generation IDs in the private journal for read-only
+            # reconciliation. Never promote uncertain responses to mutation authority.
+            self._journal("coordinator_response", action=action, response=response)
+            generation = {
+                key: response[key] for key in ("lease_id", "coordination_epoch", "fence_token")
+            }
+            if (
+                response["schema_version"] != "mindie-lease-receipt/1" or response["mode"] != "exclusive"
+                or response["host_alias"] != self.host.split("@", 1)[1] or response["container"] != self.container
+                or response["submission_state"] != "confirmed" or response["receipt_unconfirmed"] is not False
+                or response["owner"] != self.owner
+                or any(not isinstance(value, str) or not value.strip()
+                       for value in (generation["lease_id"], generation["coordination_epoch"]))
+                or type(generation["fence_token"]) is not int
+                or generation["fence_token"] <= 0
+                or (self.generation is not None and generation != self.generation)
+            ):
+                raise RuntimeError("unconfirmed or mismatched lease generation")
+            if action == "release":
+                if response["status"] != "released" or response["resources_released"] is not True:
+                    raise RuntimeError("lease release was not confirmed")
+                self.generation = None
+            elif (
+                response["status"] != "active" or response["resources_released"] is not False
+                or response["devices"] != self.devices or response["ports"] != self.ports
+                or any(type(n) is not int for n in (*response["devices"], *response["ports"]))
+            ):
+                raise RuntimeError("lease does not cover the requested devices and service ports")
+            if action == "submit_acquire":
+                self.generation = generation
+            return response
         except _MonitorStopped:
             raise
         except Exception as exc:
-            submission = getattr(exc, "submission_state", None)
-            if mutation and submission not in {"not_sent", "acknowledged"}:
+            if mutation and getattr(exc, "submission_state", None) != "not_sent":
                 self.unknown = True
-            self._journal(
-                "coordinator_error",
-                action=action,
-                unknown=self.unknown,
-                submission_state=submission,
-                error=str(exc),
-                elapsed_sec=time.monotonic() - started,
-            )
+            self._journal("coordinator_error", action=action, unknown=self.unknown, error=str(exc))
             raise
-        self._journal(
-            "coordinator_response",
-            action=action,
-            response=response,
-            elapsed_sec=time.monotonic() - started,
-        )
-        return response
 
-    def _heartbeat(self, task):
+    def _heartbeat(self):
         try:
-            response = self._authority(
-                "heartbeat",
-                task_id=task["task_id"],
-                fence_token=task["fence_token"],
-                heartbeat_ttl_seconds=self.ttl,
-            )
-        except ComponentCallError as exc:
-            if exc.submission_state != "not_sent" or not exc.retryable:
+            self._authority("heartbeat", ttl=self.config.heartbeat_ttl_seconds)
+        except ComponentCallError as error:
+            if error.submission_state != "not_sent":
                 raise
-            snapshot = self._authority(
-                "status", task_id=task["task_id"], no_probe=True, event_limit=0
-            )
-            expected = {
-                "task_id": task["task_id"],
-                "fence_token": task["fence_token"],
-                "agent_id": "mindie-bench",
-                "session_id": self.trace_id,
-                "container_name": self.container,
-                "granted_devices": task["granted_devices"],
-                "granted_service_port": task["granted_service_port"],
-                "pid": self.owner_identity["pid"],
-                "state": "active",
-            }
-            current = snapshot.get("tasks", [])
-            if (
-                snapshot.get("status") != "ok"
-                or snapshot.get("coordination_epoch") != self.epoch
-                or len(current) != 1
-                or any(current[0].get(key) != value for key, value in expected.items())
-            ):
-                raise RuntimeError(
-                    "heartbeat was not sent and its active owner could not be confirmed"
-                ) from exc
-            self._journal(
-                "heartbeat_reconciled",
-                task_id=task["task_id"],
-                fence_token=task["fence_token"],
-                basis="not_sent; unchanged active authority owner; no mutation replay",
-            )
-            return
-        if response.get("status") != "active":
-            raise RuntimeError("coordinator no longer confirms the slot's lease")
+            self._authority("observe_lease")
+            self._journal("heartbeat_reconciled", generation=self.generation)
 
     def acquire(self):
-        for component, package in PACKAGES.items():
-            actual = self._call(component, "metadata", package=package)
-            self._journal("component_provenance", component=component, actual=actual)
-            if actual.get("editable") and actual.get("installation") != "explicit_source":
-                raise RuntimeError(f"{component} editable installation must declare its source path")
-            for key, expected in self.config.get("expected_components", {}).get(component, {}).items():
-                if key not in {"version", "revision"} or actual.get(key) != expected:
-                    raise RuntimeError(
-                        f"{component} installed {key} does not match the selected runtime"
-                    )
-        observed = self._authority("status", no_probe=True, event_limit=0)
-        if not isinstance(observed.get("coordination_epoch"), str):
-            raise RuntimeError("coordinator did not return its authority epoch")
-        self.epoch = observed["coordination_epoch"]
-        self.observe("admission", idle=True)
-        for kind in ("master", "hccl"):
-            task_id = self.trial_id + "." + kind
-            self.leases[kind] = dict(task_id=task_id)
-            response = self._authority(
-                "submit-acquire-preflight",
-                task_id=task_id,
-                agent_id="mindie-bench",
-                session_id=self.trace_id,
-                container_name=self.container,
-                **({"devices": self.devices} if kind == "master" else {"npu_count": 0}),
-                service_port=0,
-                service_ports=self.config["port_ranges"][kind],
-                start_ttl_seconds=120,
-                allow_external_busy=False,
-            )
-            task = response.get("task", {})
-            # Even a queued admission is retained for this exact task identity.
-            self.leases[kind] = task
-            if (
-                response.get("status") != "starting"
-                or task.get("granted_devices") != (self.devices if kind == "master" else [])
-                or type(task.get("fence_token")) is not int
-                or task.get("granted_service_port") not in self.config["port_ranges"][kind]
-            ):
-                raise RuntimeError("coordinator did not grant the exact requested devices and port")
-            self.ports[kind] = task["granted_service_port"]
-        self.diagnostic("slot.lease_acquired")
-        return dict(
-            MASTER_PORT=str(self.ports["master"]),
-            HCCL_IF_BASE_PORT=str(self.ports["hccl"]),
-            REMOTE_DEV_JOB_TOKEN=self.marker,
-        )
+        from mindie_bench.runner.host_platform import subprocess_window_kwargs, which_native
 
-    def diagnostic(self, event):
-        started = time.monotonic()
-        result = self._call(
-            "diagnostics",
-            "diagnostic",
-            root=self.config["diagnostics_root"],
-            event=event,
-            attributes=dict(
-                trace_id=self.trace_id,
-                operation_id=self.trace_id,
-                selected_device_count=len(self.devices),
-                unknown=self.unknown,
-            ),
+        def git(*args):
+            return subprocess.run(
+                [which_native("git") or "git", "-C", self.config.agent_root, *args],
+                timeout=15, check=True, text=True, capture_output=True, **subprocess_window_kwargs(),
+            ).stdout.strip()
+
+        if git("rev-parse", "HEAD") != self.config.revision or git("status", "--porcelain"):
+            raise ValueError("controller SDK checkout does not match its clean pinned revision")
+        actual = self._call("metadata")
+        actual["revision"] = self.config.revision
+        self._journal("component_provenance", component="mindie-agent", actual=actual)
+        self.observe("admission", idle=True)
+        self._authority(
+            "submit_acquire", owner=self.owner, devices=self.devices, ports=self.ports,
+            ttl=self.config.heartbeat_ttl_seconds, container=self.container,
         )
-        self._journal(
-            "diagnostics", event_name=event, result=result, elapsed_sec=time.monotonic() - started
-        )
+        return {
+            "MASTER_PORT": str(self.ports[0]),
+            "HCCL_IF_BASE_PORT": str(self.ports[1]),
+            "REMOTE_DEV_JOB_TOKEN": self.marker,
+        }
 
     def activate(self, receipt, on_failure):
+        guard = receipt.get("process_guard")
         if (
-            receipt.get("process_guard", {}).get("marker") != self.marker
-            or receipt.get("process_guard", {}).get("retain_until_release") is not True
-            or not isinstance(receipt.get("pid_namespace"), str)
+            self.generation is None or not isinstance(guard, dict)
+            or guard.get("marker") != self.marker or guard.get("boot_id") != receipt.get("boot_id")
+            or not receipt.get("boot_id") or guard.get("retain_until_release") is not True
+            or type(receipt.get("pid")) is not int or receipt["pid"] < 1
+            or not str(receipt.get("start_ticks")).isdigit() or not receipt.get("pid_namespace")
         ):
-            raise RuntimeError("worker process guard does not match its allocated owner")
-        identity = self._call(
-            "remote-dev",
-            "container_id",
-            endpoint=self.config["endpoint"],
-            payload=dict(container=self.container),
+            raise RuntimeError("slot owner does not match the ready worker")
+        binding = self._call("container_id", payload=dict(container=self.container, receipt=receipt))
+        pid = binding["host_pid"]
+        if type(pid) is not int or pid <= 0 or not binding.get("container_id"):
+            raise RuntimeError("missing immutable container and host owner")
+        self.owner_identity = dict(
+            pid=pid, boot_id=receipt["boot_id"], start_ticks=receipt["start_ticks"],
+            pid_namespace=receipt["pid_namespace"],
         )
-        prepared = dict(
-            container_name=self.container, container_id=identity["container_id"], receipt=receipt
-        )
-        host_pids = set()
-        for task in self.leases.values():
-            response = self._authority(
-                "activate",
-                task_id=task["task_id"],
-                fence_token=task["fence_token"],
-                process_guard=receipt["process_guard"],
-                prepared_supervisor=prepared,
-                heartbeat_ttl_seconds=self.ttl,
-            )
-            if response.get("status") != "active":
-                raise RuntimeError("coordinator failed to activate the guarded slot")
-            host_pids.add(response["task"]["pid"])
-        if len(host_pids) != 1:
-            raise RuntimeError("coordinator activation disagrees about the namespace owner")
-        self.owner_identity = {
-            "pid": host_pids.pop(),
-            "boot_id": receipt["boot_id"],
-            "start_ticks": receipt["start_ticks"],
-            "pid_namespace": receipt["pid_namespace"],
-        }
-        self.diagnostic("slot.lease_active")
+        self._authority("anchor", process_anchor={
+            "host_pid": pid, "start_ticks": int(receipt["start_ticks"]), "boot_id": receipt["boot_id"],
+        })
+        self._journal("lease_anchor", binding=binding, owner=self.owner_identity)
 
         def watch():
-            while not self.stop.wait(self.interval):
+            while not self.stop.wait(self.config.heartbeat_interval_seconds):
                 try:
-                    with self.rpc_lock:
-                        for task in self.leases.values():
-                            self._heartbeat(task)
-                        self.observe("active", idle=False)
+                    self._heartbeat()
+                    self.observe("active", idle=False)
                 except _MonitorStopped:
                     return
                 except Exception as exc:
@@ -584,100 +388,52 @@ class ComponentRuntime:
         self.monitor.start()
 
     def observe(self, phase, *, idle):
-        started = time.monotonic()
-        observed = self._call(
-            "remote-dev",
-            "host_observation",
-            endpoint=self.config["endpoint"],
-            payload=dict(owner=self.owner_identity, require_owner=not idle),
-        )
-        parsed = self._call("npu-top", "parse_observation", text=observed["npu_smi"])
-        authority = self._call("coordinator", "parse_authority", text=observed["npu_smi"])
+        start = time.monotonic()
         try:
+            if not idle and not self.owner_identity:
+                raise RuntimeError("active observation requires a bound slot owner")
+            observed = self._call(
+                "host_observation", payload=dict(owner=self.owner_identity, require_owner=not idle)
+            )
             selected = physical_observation(
-                parsed,
-                authority,
-                self.devices,
-                observed["owned_pids"],
-                self.memory_limit,
-                idle=idle,
-                live_pids=observed["live_pids"],
+                observed["devices"], self.devices, observed["owned_pids"], self.memory_limit,
+                idle=idle, live_pids=observed["live_pids"],
             )
         except Exception as exc:
-            self._journal(
-                "npu_observation_rejected",
-                phase=phase,
-                error=str(exc),
-                observed_at=observed["observed_at"],
-                observer=parsed,
-                authority=authority,
-                owned_pids=observed["owned_pids"],
-                selected_devices=self.devices,
-                elapsed_sec=time.monotonic() - started,
-            )
+            self._journal("npu_observation_rejected", phase=phase, error=str(exc))
             raise
         self._journal(
-            "npu_observation",
-            phase=phase,
-            observed_at=observed["observed_at"],
-            selected_devices=selected,
-            allocation_authority=False,
-            npu_smi_sha256=hashlib.sha256(observed["npu_smi"].encode()).hexdigest(),
-            basis="npu-top + coordinator parsers of the same live host sample",
-            ownership_basis=observed["ownership_basis"],
-            elapsed_sec=time.monotonic() - started,
+            "npu_observation", phase=phase, observed_at=observed["observed_at"],
+            selected_devices=selected, elapsed_sec=time.monotonic() - start,
         )
-        return selected
 
     def assert_healthy(self):
         if self.failure or self.unknown:
-            raise RuntimeError(
-                f"component lease/observation failed: {self.failure or 'unknown mutation'}"
-            )
+            raise RuntimeError(f"lease/observation failed: {self.failure or 'unknown mutation'}")
 
     def stop_monitor(self):
         self.stop.set()
         if self.monitor:
             self.monitor.join(timeout=75)
             if self.monitor.is_alive():
-                raise RuntimeError("component monitor did not settle; lease retained")
+                raise RuntimeError("component monitor did not settle. Lease retained")
 
     def finish(self, *, cleanup_confirmed):
         self.stop_monitor()
         if not cleanup_confirmed:
             self._journal("lease_retained", reason="remote namespace cleanup is unconfirmed")
-            raise RuntimeError("remote cleanup unconfirmed; coordinator lease retained")
-        # A lost acknowledgement is never resolved by repeating its mutation.
+            raise RuntimeError("remote cleanup unconfirmed. Coordinator lease retained")
         if self.unknown:
-            for task in self.leases.values():
-                self._authority("status", task_id=task["task_id"], no_probe=True)
-            raise RuntimeError("coordinator mutation unknown; lease requires read-only reconciliation")
-        observation_error = None
+            if self.generation:
+                self._authority("observe_lease")
+            raise RuntimeError("lease mutation outcome unknown. Reconcile without replay")
+        if not self.generation:
+            return
         try:
             self.observe("release_preflight", idle=True)
-        except Exception as exc:
-            # A contaminated measurement must stay visible, but cannot retain
-            # a drained owner's lease. Release independently verifies its guard.
-            observation_error = exc
-        for task in self.leases.values():
-            if type(task.get("fence_token")) is int:
-                result = self._authority(
-                    "release",
-                    task_id=task["task_id"],
-                    fence_token=task["fence_token"],
-                    completion_confirmed=True,
-                )
-                if result.get("status") != "released":
-                    raise RuntimeError("coordinator retained busy or uncertain resources")
-            elif task.get("state") == "queued":
-                result = self._authority("cancel", task_id=task["task_id"])
-                if result.get("status") != "cancelled":
-                    raise RuntimeError("coordinator did not cancel this unlaunched queued task")
-        self.diagnostic("slot.lease_released")
-        if observation_error is not None:
-            raise observation_error
-        if self.failure:
-            raise RuntimeError(f"slot monitoring failed before cleanup: {self.failure}")
+        finally:
+            self._authority("release")
+        self.assert_healthy()
 
 
 if __name__ == "__main__":

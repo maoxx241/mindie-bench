@@ -30,12 +30,10 @@ REMOTE_CLOSE_IO_SEC = 50.0
 COMPONENT_CALL_SEC = 70.0
 # component_runtime.stop_monitor joins for 75s (one in-flight call plus margin).
 COMPONENT_MONITOR_STOP_SEC = 75.0
-# component_runtime.finish healthy branch: observe 3, release 2, diagnostic 1.
-COMPONENT_FINISH_OBSERVE_CALLS = 3
-COMPONENT_FINISH_RELEASE_CALLS = 2
-COMPONENT_FINISH_DIAGNOSTIC_CALLS = 1
-# remote.verify observes verifier_before on remote-dev, npu-top and coordinator.
-REMOTE_VERIFIER_OBSERVE_CALLS = 3
+# A single SDK read samples the host and parses its physical device state.
+COMPONENT_FINISH_OBSERVE_CALLS = 1
+COMPONENT_FINISH_RELEASE_CALLS = 1
+REMOTE_VERIFIER_OBSERVE_CALLS = 1
 # knowledge_broker: at most 8 sessions, each 5s EOF drain + 5s reap + 0.05s exchange.
 KNOWLEDGE_SESSION_CAP = 8
 KNOWLEDGE_SESSION_CLOSE_SEC = 10.05
@@ -79,7 +77,6 @@ def product_phase_budget(
             component_monitor_stop=COMPONENT_MONITOR_STOP_SEC,
             component_finish_observe=COMPONENT_FINISH_OBSERVE_CALLS * COMPONENT_CALL_SEC,
             component_finish_release=COMPONENT_FINISH_RELEASE_CALLS * COMPONENT_CALL_SEC,
-            component_finish_diagnostic=COMPONENT_FINISH_DIAGNOSTIC_CALLS * COMPONENT_CALL_SEC,
         )
     else:
         terms["verifier_local_host_grace"] = VERIFIER_LOCAL_HOST_GRACE_SEC
