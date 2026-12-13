@@ -9,6 +9,7 @@ from mindie_bench.models import TrialReceipt
 
 
 def receipt(identity="seed", status="unknown"):
+    resolved = {"completed_pass": True, "completed_fail": False}.get(status)
     return TrialReceipt(
         trial_id=identity + "-attempt",
         instance_id=identity,
@@ -21,8 +22,8 @@ def receipt(identity="seed", status="unknown"):
         experiment_digest="experiment",
         environment_fingerprint={},
         terminal_status=status,
-        primary_metrics=dict(reward=None, resolved=None),
-        failure_reason="lost original acknowledgement",
+        primary_metrics=dict(reward=float(resolved) if resolved is not None else None, resolved=resolved),
+        failure_reason=None if resolved else "seed not accepted",
         evidence="synthetic",
     )
 
@@ -192,3 +193,37 @@ def test_stage_times_are_separate_observations(tmp_path):
         pass
     report = read_json(path)
     assert [row["elapsed_sec"] for row in report["stages"]] == [2.5, 1.0]
+
+
+@pytest.mark.parametrize("status, capture, admitted", [
+    ("completed_fail", {"status": "completed", "corpus_lint": {"status": "passed"}}, False),
+    ("completed_pass", {"status": "completed"}, False),
+    ("completed_pass", {"status": "completed", "corpus_lint": None}, False),
+    ("completed_pass", {"status": "completed", "corpus_lint": {"status": "failed"}}, False),
+    ("completed_pass", {"status": "completed", "corpus_lint": {"status": "passed"}}, True),
+])
+def test_only_passing_seeds_with_confirmed_readback_can_unblock_evaluation(status, capture, admitted):
+    from mindie_bench.evaluation.accounting import seed_admitted
+
+    seed = receipt(status=status).model_copy(update={"auxiliary_metrics": {"capture": capture}})
+    assert seed_admitted(seed) is admitted
+    manifest = plan()
+    blocked = dict(
+        manifest["cells"][1],
+        reason="seed_prerequisite_not_completed",
+        prerequisite_trial_id=seed.trial_id,
+        prerequisite_status=status,
+    )
+    if admitted:
+        with pytest.raises(ValueError, match="prerequisite was completed"):
+            account_cells(manifest, [seed], blocked_cells=[blocked])
+    else:
+        report = account_cells(manifest, [seed], blocked_cells=[blocked])
+        assert report["blocked_count"] == 1
+
+
+def test_unavailable_group_cannot_participate_in_coverage():
+    from mindie_bench.evaluation.accounting import cell_key
+
+    with pytest.raises(ValueError, match="invalid declared"):
+        cell_key(dict(plan()["cells"][0], group="G4"))

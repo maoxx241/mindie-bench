@@ -14,7 +14,16 @@ from collections import Counter
 from pathlib import Path
 
 from mindie_bench.io import read_json
-from mindie_bench.models import TrialReceipt
+from mindie_bench.models import Group, TerminalStatus, TrialReceipt
+
+
+def seed_admitted(seed: TrialReceipt) -> bool:
+    """Require the same verified seed for execution and post-run accounting."""
+    capture = seed.auxiliary_metrics.get("capture")
+    if seed.terminal_status != TerminalStatus.PASS or not isinstance(capture, dict):
+        return False
+    lint = capture.get("corpus_lint")
+    return capture.get("status") == "completed" and isinstance(lint, dict) and lint.get("status") == "passed"
 
 
 def cell_key(cell: dict) -> tuple[str, str, str, int]:
@@ -28,7 +37,7 @@ def cell_key(cell: dict) -> tuple[str, str, str, int]:
         not isinstance(identity, str)
         or not identity
         or tier not in {"l1", "l2", "l3"}
-        or group not in {"G0", "G1", "G2", "G3", "G4"}
+        or group not in set(Group)
         or type(repetition) is not int
         or repetition < 1
     ):
@@ -125,11 +134,7 @@ def account_cells(
                 for field in ("cluster", "corpus_id")
             ):
                 raise ValueError("blocked prerequisite must belong to the same declared lineage")
-            prerequisite_failed = (
-                seed.terminal_status.value not in {"completed_pass", "completed_fail"}
-                or seed.auxiliary_metrics.get("capture", {}).get("status") != "completed"
-            )
-            if not prerequisite_failed or cell.get("reason") != "seed_prerequisite_not_completed":
+            if seed_admitted(seed) or cell.get("reason") != "seed_prerequisite_not_completed":
                 raise ValueError("blocked prerequisite was completed or its reason is invalid")
             if (
                 "prerequisite_status" in cell

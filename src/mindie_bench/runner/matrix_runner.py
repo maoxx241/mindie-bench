@@ -23,6 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from mindie_bench.evaluation.accounting import seed_admitted
 from mindie_bench.evaluation.budget import has_non_budget_errors
 from mindie_bench.io import read_json, task_hash, tree_hash, write_json
 from mindie_bench.models import ExperimentConfig, Group, TaskSpec, TerminalStatus, TrialReceipt
@@ -170,12 +171,7 @@ def run_matrix(
         for index, path in enumerate(paths):
             receipt = execute_cell(path, group, repetition, corpus_override=warm)
             if specs[path].task.role == "seed":
-                if (
-                    receipt.terminal_status != TerminalStatus.PASS
-                    or receipt.auxiliary_metrics.get("capture", {}).get("status") != "completed"
-                    or receipt.auxiliary_metrics.get("capture", {}).get("corpus_lint", {}).get("status")
-                    != "passed"
-                ):
+                if not seed_admitted(receipt):
                     blocked = [
                         dict(
                             **cell,
