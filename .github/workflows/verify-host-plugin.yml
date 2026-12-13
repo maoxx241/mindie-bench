@@ -1,92 +1,63 @@
-name: reusable-verify-host-plugin
+name: verify-unified-agent-source
 
 on:
   workflow_call:
     inputs:
-      host:
-        description: Canonical host identifier (codex|cc|kimi|dsh|agy|wb|oc|omp)
-        type: string
+      bench-revision:
+        description: Reviewed 40-hex mindie-bench commit
         required: true
-
-env:
-  PYTHONUTF8: '1'
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  verify-host-plugin:
+  source-mcp:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        host: [codex, agy, dsh]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 15
     defaults:
       run:
         shell: bash
     steps:
-      - name: Validate host input
+      - name: Validate the selected controller revision
         env:
-          HOST_ID: ${{ inputs.host }}
-        run: |
-          case "$HOST_ID" in
-            codex|cc|kimi|dsh|agy|wb|oc|omp) ;;
-            *) echo "Unsupported host input: $HOST_ID" >&2; exit 1 ;;
-          esac
+          BENCH_REVISION: ${{ inputs.bench-revision }}
+        run: '[[ "$BENCH_REVISION" =~ ^[a-f0-9]{40}$ ]]'
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          path: plugin
+          ref: ${{ github.sha }}
+          path: agent
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: mindie-agent/mindie-bench
-          ref: main
-          path: release-tool
-          persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          repository: mindie-agent/mindie-agent
-          ref: main
-          path: hub
+          ref: ${{ inputs.bench-revision }}
+          path: bench
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: '3.13'
           enable-cache: true
-          cache-dependency-glob: |
-            **/uv.lock
-            **/pyproject.toml
-            **/runtime-requirements.txt
-            **/.github/workflows/release.yml
-      - if: inputs.host == 'dsh' || inputs.host == 'oc'
+          cache-dependency-glob: bench/uv.lock
+      - if: matrix.host == 'dsh'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Install host acceptance verifier
-        run: uv sync --project release-tool --locked
-      - name: Stage formal sibling wheelhouse
+      - name: Verify generated plugin and all three real MCP surfaces
         env:
-          GH_TOKEN: ${{ github.token }}
+          HOST_ID: ${{ matrix.host }}
+          BENCH_REVISION: ${{ inputs.bench-revision }}
         run: |
-          uv run --project release-tool --no-sync python \
-            release-tool/.github/scripts/assemble_candidate_wheelhouse.py \
-            --output-stage "$RUNNER_TEMP/wheelhouse-stage"
-      - name: Run 4-scenario native host plugin wire and capture acceptance
-        env:
-          HOST_ID: ${{ inputs.host }}
-          MATRIX_OS: ${{ matrix.os }}
-        run: |
-          uv run --project release-tool --no-sync mindie-bench host-accept \
-            --host "$HOST_ID" \
-            --plugin-dir "$PWD/plugin" \
-            --wheelhouse-stage "$RUNNER_TEMP/wheelhouse-stage" \
-            --install-script "$PWD/hub/install.py" \
-            --timeout 600 \
-            --output "$RUNNER_TEMP/host-accept-${MATRIX_OS}.json"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: host-accept-${{ matrix.os }}
-          if-no-files-found: ignore
-          path: ${{ runner.temp }}/host-accept-${{ matrix.os }}.json
+          test "$(git -C agent rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C bench rev-parse HEAD)" = "$BENCH_REVISION"
+          uv sync --project bench --locked
+          uv run --project bench --no-sync mindie-bench host-accept \
+            --agent-root "$GITHUB_WORKSPACE/agent" --host "$HOST_ID" --timeout 120 \
+            --output "$RUNNER_TEMP/source-mcp.json" > /dev/null
+          test -s "$RUNNER_TEMP/source-mcp.json"
+          test -z "$(git -C agent status --porcelain --untracked-files=all)"

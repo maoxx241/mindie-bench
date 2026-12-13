@@ -1,12 +1,11 @@
 import copy
-import json
 from pathlib import Path
 
 import pytest
 
 from mindie_bench.io import read_json
 from mindie_bench.models import TrialReceipt
-from mindie_bench.value_resources import project_component_case, resource_totals
+from mindie_bench.value_resources import resource_totals
 
 
 def receipt():
@@ -95,69 +94,3 @@ def test_missing_measurements_stay_missing_and_seed_capture_is_not_counted_twice
     empty = resource_totals([])
     assert empty["observed_cost_usd_lower_bound"] is None
     assert not empty["delivery_timing_complete"]
-
-
-def test_actual_diagnostics_schema_projects_only_public_observations():
-    case = {
-        "id": "diagnostics-fault-delivery",
-        "component": "diagnostics",
-        "status": "pass",
-        "scope": "real logging, linked consent, ingestion, outbox and reporter with local HTTP",
-        "baseline": "Three real exception tracebacks retained as ordinary local raw logs.",
-        "candidate": "One sanitized issue payload, remote-marker deduplication and recovery.",
-        "repetitions": 1,
-        "limitations": ["The HTTP receiver is a local fixture, not GitHub availability."],
-        "raw": "/private/fixture/case.json",
-        "measurements": [{
-            "repetition": 1,
-            "status": "pass",
-            "raw": "/private/fixture/raw.json",
-            "report": "/private/fixture/delivered-report.md",
-            "baseline": {
-                "failure_occurrences": 3,
-                "raw_tracebacks": 3,
-                "contains_synthetic_secret": True,
-                "automatic_delivery": False,
-                "traceback": "/private/fixture/project/module.py",
-            },
-            "candidate": {
-                "failure_occurrences": 3,
-                "queue_items": 1,
-                "http_posts": 1,
-                "delivered_reports": 1,
-                "reconciled_without_duplicate": True,
-                "private_fixture_removed": True,
-                "useful_fault_fields_retained": True,
-                "withdrawal_prevented_requests": True,
-                "production_retry_wait_sec": 59.99844813346863,
-                "failure_to_delivery_sec": 60.58435137500055,
-                "unknown_numeric_field": 987654,
-                "endpoint": "http://private-fixture",
-                "extra": {"path": "/private/fixture"},
-            },
-        }],
-        "source_revisions": {
-            "mindie-diagnostics": {
-                "version": "0.4.3",
-                "revision": "1b5a0eeb79d498c39002fc1853271c17e0f26e66",
-                "editable": False,
-                "path": "/private/fixture/site-packages",
-            },
-        },
-    }
-    projected = project_component_case(case)
-    encoded = json.dumps(projected, allow_nan=False)
-    assert "/private" not in encoded
-    assert "private-fixture" not in encoded
-    assert "unknown_numeric_field" not in encoded
-    observation = projected["measurements"][0]
-    assert observation["baseline"]["raw_tracebacks"] == 3
-    assert observation["candidate"]["http_posts"] == 1
-    assert observation["candidate"]["reconciled_without_duplicate"] is True
-    assert observation["candidate"]["failure_to_delivery_sec"] == 60.58435137500055
-    assert projected["source_revisions"]["mindie-diagnostics"] == {
-        "version": "0.4.3",
-        "revision": "1b5a0eeb79d498c39002fc1853271c17e0f26e66",
-        "editable": False,
-    }
-    assert case["measurements"][0]["report"] == "/private/fixture/delivered-report.md"

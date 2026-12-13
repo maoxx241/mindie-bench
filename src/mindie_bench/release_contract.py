@@ -128,6 +128,8 @@ class CaseResult(StrictModel):
 
     @model_validator(mode="after")
     def complete_pass(self):
+        if [a.repetition for a in self.attempts] != list(range(1, len(self.attempts) + 1)):
+            raise ValueError("measurement repetitions must be distinct and consecutive")
         if self.status == "pass" and (
             self.repetitions_completed != self.repetitions_planned
             or len(self.attempts) != self.repetitions_completed
@@ -177,7 +179,7 @@ class Tool(StrictModel):
 
 
 class BenchmarkReport(StrictModel):
-    schema_version: Literal["mindie-release-benchmark/1", "mindie-release-benchmark/2"]
+    schema_version: Literal["mindie-release-benchmark/2"]
     repository: str = Field(pattern=r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$")
     version: str = Field(pattern=r"^[a-zA-Z0-9_.+-]+$")
     source: Source
@@ -194,7 +196,9 @@ class BenchmarkReport(StrictModel):
 
     @model_validator(mode="after")
     def gate_matches_evidence(self):
-        if self.release_gate and self.schema_version == "mindie-release-benchmark/2":
+        if len({case.id for case in self.cases}) != len(self.cases):
+            raise ValueError("benchmark report repeats a case ID")
+        if self.release_gate:
             before, after = self.tool.source, self.tool.source_after
             if (before is None or after is None or before.dirty or after.dirty
                     or before.revision != after.revision):

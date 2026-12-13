@@ -14,11 +14,3 @@ jobs:
     uses: ./.github/workflows/publish-release.yml
     secrets:
       MINDIE_RELEASE_DEPLOY_KEY: ${{ secrets.MINDIE_RELEASE_DEPLOY_KEY }}
-    with:
-      release-notes-path: docs/releases/mindie-bench-0.4.24.md
-      setup-command: |
-        uv sync --locked --all-extras
-      test-command: |
-        bash .github/scripts/setup_linux_sandbox.sh
-        .venv/bin/ruff check .
-        .venv/bin/python -m pytest -q -m "not live_npu" -k "not actual" --basetemp=/tmp/mb-release

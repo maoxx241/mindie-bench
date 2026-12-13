@@ -6,82 +6,37 @@ on:
       version:
         type: string
         required: true
-      benchmark-ref:
-        description: Exact mindie-bench commit containing the runner
-        type: string
-        required: true
-      setup-command:
-        description: Install the candidate's exact locked runtime once
-        type: string
-        default: uv sync --locked --all-extras
-      python:
-        description: Candidate interpreter, relative to its checkout
-        type: string
-        default: .venv/bin/python
-      suite:
-        type: string
-        default: benchmarks/release.json
-      runner:
-        type: string
-        default: ubuntu-latest
-      artifact-name:
-        type: string
-        default: release-benchmarks
-    outputs:
-      artifact-name:
-        value: ${{ inputs.artifact-name }}
 
 permissions:
   contents: read
 
 jobs:
   benchmark:
-    runs-on: ${{ inputs.runner }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          path: candidate
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          repository: mindie-agent/mindie-bench
-          ref: ${{ inputs.benchmark-ref }}
-          path: benchmark-tool
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: '3.13'
           enable-cache: true
-          cache-dependency-glob: |
-            **/uv.lock
-            **/pyproject.toml
-            **/runtime-requirements.txt
-            **/.github/workflows/release.yml
-      - name: Install candidate runtime
-        working-directory: candidate
-        shell: bash
-        env:
-          SETUP_COMMAND: ${{ inputs.setup-command }}
-        run: bash -e -o pipefail -c "$SETUP_COMMAND"
-      - name: Install benchmark runner
-        run: uv sync --project benchmark-tool --locked
-      - name: Measure release candidate
-        id: benchmark
-        working-directory: candidate
-        shell: bash
+      - run: uv sync --locked --no-dev
+      - name: Measure the clean benchmark candidate
         env:
           CANDIDATE_VERSION: ${{ inputs.version }}
-          CANDIDATE_PYTHON: ${{ inputs.python }}
-          CANDIDATE_SUITE: ${{ inputs.suite }}
         run: |
-          uv run --project ../benchmark-tool --no-sync mindie-bench release-run \
-            --repo . --repository "$GITHUB_REPOSITORY" --version "$CANDIDATE_VERSION" \
-            --python "$CANDIDATE_PYTHON" --suite "$CANDIDATE_SUITE" \
-            --output "$RUNNER_TEMP/release-benchmarks"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          .venv/bin/mindie-bench release-run --repo . --repository "$GITHUB_REPOSITORY" \
+            --version "$CANDIDATE_VERSION" --python "$PWD/.venv/bin/python" \
+            --suite benchmarks/release.json --output "$RUNNER_TEMP/release-benchmarks"
       - name: Preserve public benchmark evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.artifact-name }}
+          name: release-benchmarks
           if-no-files-found: error
           path: |
             ${{ runner.temp }}/release-benchmarks/benchmark-results.json
