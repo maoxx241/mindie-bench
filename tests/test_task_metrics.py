@@ -7,6 +7,7 @@ import pytest
 from mindie_bench.cli import main
 from mindie_bench.io import read_json, write_json
 from mindie_bench.scorer.acceptance import acceptance, tool_counts
+from mindie_bench.scorer.study import study
 
 SUCCESS, FAIL = "completed_pass", "completed_fail"
 HOST = "agy"
@@ -150,3 +151,69 @@ def test_recheck_requires_every_completed_patch_and_preserves_first_cost(tmp_pat
     write_json(bundle / (d.name + ".json"), dict(new, patch_sha256="replacement"))
     with pytest.raises(ValueError, match="verdict differs"):
         acceptance([tmp_path], rechecks=[bundle])
+
+
+def frozen_study(root):
+    bank = dict(schema="mindie-bench/task-plan/1", manifest_sha256="bank", bindings={}, lanes=[],
+                scenarios={"cold": "functional", "regression": "accuracy", "live": "performance"})
+    roots = []
+    for i, task in enumerate(("cold", "regression", "regression")):
+        folder = root / str(i)
+        roots.append(folder)
+        plan = matrix(folder, [task], str(i))
+        plan.update(skills={HOST: "skill"}, exposure="native", source="rev", feed_sha256="kb", bank="bank")
+        if not i:
+            plan["bindings"][task] = dict(kind="l2", instance_id=task, base="head", timeout=30)
+        elif i == 2:
+            plan["schedule"][HOST].reverse()
+        write_json(folder / "plan.json", plan)
+        bank["bindings"].update(plan["bindings"])
+        schedule = {**plan["schedule"], "dsh": plan["schedule"][HOST]}
+        bank["lanes"].append(dict(kind="replay" if i else "repository", repetition=i or 1, schedule=schedule))
+        if not i:
+            continue
+        for group in ("G0", "G2"):
+            success = i == 1 or group == "G2"
+            d = record(folder, task, group, SUCCESS if success else FAIL, tokens=i * 100)
+            write_json(d / "result.json", dict(read_json(d / "result.json"),
+                       mount="none" if group == "G0" else "all", skill_sha256=None if group == "G0" else "skill"))
+    bank["lanes"].append(dict(kind="hardware", repetition=1, schedule={HOST: [["live", "G2"]]}))
+    return bank, roots
+
+
+def test_study_excludes_hardware_and_pairs_by_original_seed(tmp_path):
+    bank, roots = frozen_study(tmp_path)
+    spec, output = tmp_path / "plan.json", tmp_path / "report.json"
+    write_json(spec, bank)
+    args = [arg for folder in roots for arg in ("--input", str(folder))]
+    assert main(["task-metrics", "--plan", str(spec), "--host", HOST, *args, "--output", str(output)]) == 0
+    result = read_json(output)
+    g0, g2 = result["rows"]
+    assert (g2["planned"], g2["blocked"], g2["valid"], g2["completed_pass"]) == (3, 1, 2, 2)
+    assert (g2["distinct_tasks"], g2["all_repetitions_passed"], g0["all_repetitions_passed"]) == (2, 1, 0)
+    assert g2["paired"]["both_passed_tokens"] == {"observed": 1, "baseline": 120, "treatment": 120}
+    assert g2["paired"]["valid"] == 2 and g2["paired"]["net_success"] == 1
+    assert result["tasks"]["cold"][0]["blocked"] == result["populations"]["repository"][0]["planned"] == 1
+    assert result["scenarios"]["performance"] == [] and result["separate_hardware"] == [{HOST: [["live", "G2"]]}]
+
+
+def test_study_rejects_unplanned_exposure_coverage_order_and_seed_reuse(tmp_path):
+    bank, roots = frozen_study(tmp_path)
+    with pytest.raises(ValueError, match="every non-hardware"):
+        study(bank, roots[1:], host=HOST)
+    with pytest.raises(ValueError, match="host order"):
+        study(bank, roots)
+    with pytest.raises(ValueError, match="host order"):
+        study(bank, roots[::-1], host=HOST)
+    path = roots[2] / "plan.json"
+    original = read_json(path)
+    for key, value, error in (("seed_sha256", "1", "reused"), ("feed_sha256", "other", "changed product"),
+                              ("bindings", {}, "original tasks"), ("exposure", "all", "changed product")):
+        write_json(path, {**original, key: value})
+        with pytest.raises(ValueError, match=error):
+            study(bank, roots, host=HOST)
+    write_json(path, original)
+    receipt = roots[2] / f"{HOST}-regression-G0" / "result.json"
+    write_json(receipt, dict(read_json(receipt), mount="all"))
+    with pytest.raises(ValueError, match="exposure"):
+        study(bank, roots, host=HOST)

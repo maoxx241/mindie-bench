@@ -154,7 +154,10 @@ def _verify(rec: dict, binding: dict, verdict: dict, seed: str | None) -> None:
         raise ValueError("verdict differs from the frozen submission")
 
 
-def _cell(root: Path, plan: dict, rep: int, host: str, tid: str, group: str, recheck: Path | None) -> Cell:
+def read_cell(root: Path, plan: dict, rep: int, host: str, tid: str, group: str, recheck: Path | None) -> Cell:
+    if (host not in CATALOGS or tid not in plan["bindings"] or group not in tuple(Group)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", tid)):
+        raise ValueError("invalid cell in frozen schedule")
     folder = root / f"{host}-{tid}-{group}"
     where = rep, host, tid, group
     if folder.is_symlink():
@@ -178,6 +181,11 @@ def _cell(root: Path, plan: dict, rep: int, host: str, tid: str, group: str, rec
     if (rec["admission"] != binding or rec["version"][host] != plan["version"][host]
             or (budget is not None and rec["budget"] != budget)):
         raise ValueError("model, budget or source changed after admission")
+    if "skills" in plan:
+        mount = {Group.G0: "none", Group.G1: "remote", Group.G2: "all", Group.G3: "all"}[group]
+        skill = plan["skills"][host] if mount == "all" else None
+        if rec.get("mount") != mount or rec.get("skill_sha256") != skill:
+            raise ValueError("tool exposure differs from the scheduled group")
     if status in VALID:
         if status == TerminalStatus.FAIL and rec.get("reasons") == ["scope"]:
             pass
@@ -226,7 +234,10 @@ def summarize(cells: list[Cell]) -> dict:
                  tokens_per_success=_ratio(inputs + outputs, n) if complete == started else None)
     tools = [c.tools for c in cells if c.tools is not None]
     calls, ok = sum(r.total for r in tools), sum(r.successful for r in tools)
-    return dict(planned=len(cells), started=started, valid=len(valid), **{s.value: counts[s] for s in TerminalStatus},
+    tasks = {c.tid for c in cells}
+    missed = {c.tid for c in cells if c.status != TerminalStatus.PASS}
+    return dict(planned=len(cells), distinct_tasks=len(tasks), all_repetitions_passed=len(tasks - missed),
+                started=started, valid=len(valid), **{s.value: counts[s] for s in TerminalStatus},
                 blocked=counts["blocked"], timeouts=sum(c.timeout for c in cells), success_rate=_ratio(n, len(valid)),
                 valid_seconds=_time(valid), success_seconds=_time(successes), usage=costs,
                 tools=dict(observed=len(tools), missing=started - len(tools), sessions=sum(r.total > 0 for r in tools),
@@ -244,15 +255,29 @@ def _paired(cells: list[Cell], group: str) -> dict:
     losses = sum(a.status != b.status and a.status == TerminalStatus.PASS for a, b in valid)
     both = [(a, b) for a, b in valid if a.status == b.status == TerminalStatus.PASS]
     timed = [(a, b) for a, b in both if a.seconds is not None and b.seconds is not None]
+    metered = [(a.usage, b.usage) for a, b in both
+               if a.usage and b.usage and a.usage.complete and b.usage.complete]
+    tokens = dict(observed=len(metered),
+                  baseline=sum(a.inputs + a.outputs for a, _ in metered) if metered else None,
+                  treatment=sum(b.inputs + b.outputs for _, b in metered) if metered else None)
     return dict(planned=len(pairs), valid=len(valid), wins=wins, losses=losses, ties=len(valid) - wins - losses,
                 net_success=wins - losses, both_passed=len(both), baseline_seconds=_time([a for a, _ in timed]),
-                treatment_seconds=_time([b for _, b in timed]))
+                treatment_seconds=_time([b for _, b in timed]), both_passed_tokens=tokens)
 
 
-def acceptance(roots: list[Path], *, rechecks: list[Path] | None = None) -> dict:
-    """Pool only matched repetitions. A missing result still consumes a planned slot."""
-    if not roots or (rechecks and len(roots) > 1):
-        raise ValueError("provide at least one run and recheck only a single original matrix")
+def rows_for(cells: list[Cell]) -> list[dict]:
+    """Keep each native host and arm separate, including partially observed pairs."""
+    rows = []
+    for host in sorted({c.host for c in cells}):
+        runs = [c for c in cells if c.host == host and c.tid != "seed"]
+        for group in sorted({c.group for c in runs}):
+            metrics = summarize([c for c in runs if c.group == group])
+            rows.append(dict(host=host, group=group, **metrics,
+                             paired=_paired(runs, group) if group != Group.G0 else None))
+    return rows
+
+
+def replacement_oracles(rechecks: list[Path] | None) -> dict[str, Path]:
     corrections = {}
     for path in rechecks or []:
         previous = read_json(path / "binding.json")["previous"]
@@ -260,6 +285,14 @@ def acceptance(roots: list[Path], *, rechecks: list[Path] | None = None) -> dict
         if tid in corrections or previous["kind"] != "l2":
             raise ValueError("expected one replacement oracle per L2 task")
         corrections[tid] = path
+    return corrections
+
+
+def acceptance(roots: list[Path], *, rechecks: list[Path] | None = None) -> dict:
+    """Pool only matched repetitions. A missing result still consumes a planned slot."""
+    if not roots or (rechecks and len(roots) > 1):
+        raise ValueError("provide at least one run and recheck only a single original matrix")
+    corrections = replacement_oracles(rechecks)
     plans, cells = [], []
     identity = None
     for i, root in enumerate(roots, start=1):
@@ -275,18 +308,8 @@ def acceptance(roots: list[Path], *, rechecks: list[Path] | None = None) -> dict
         identity = signature
         plans.append(digest(plan))
         for host, tid, group in schedule:
-            if (host not in CATALOGS or tid not in plan["bindings"] or group not in tuple(Group)
-                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", tid)):
-                raise ValueError("invalid cell in frozen schedule")
-            cells.append(_cell(root, plan, i, host, tid, group, corrections.get(tid)))
-    rows = []
-    for host in sorted({c.host for c in cells}):
-        runs = [c for c in cells if c.host == host and c.tid != "seed"]
-        for group in sorted({c.group for c in runs}):
-            metrics = summarize([c for c in runs if c.group == group])
-            rows.append(dict(host=host, group=group, **metrics,
-                             paired=_paired(runs, group) if group != Group.G0 else None))
+            cells.append(read_cell(root, plan, i, host, tid, group, corrections.get(tid)))
     return dict(schema="mindie-bench/native-acceptance/1", plans=plans, agent=plan["agent"],
-                version=plan["version"], rows=rows, cells=[asdict(c) for c in cells],
+                version=plan["version"], rows=rows_for(cells), cells=[asdict(c) for c in cells],
                 seed_cost=[dict(host=h, **summarize([c for c in cells if c.host == h and c.tid == "seed"]))
                            for h in sorted({c.host for c in cells if c.tid == "seed"})])

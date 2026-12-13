@@ -64,9 +64,23 @@ uv run mindie-bench task-metrics --input runs/replay-1 --input runs/replay-2 \
   --output runs/replay-metrics.json
 uv run mindie-bench task-metrics --input runs/source-a --recheck runs/regrade-a \
   --output runs/source-metrics.json
+uv run mindie-bench task-metrics --plan runs/original-plan.json \
+  --input runs/source-a --input runs/source-b --input runs/source-c --input runs/source-d \
+  --input runs/replay-1 --input runs/replay-2 --output runs/native-study.json
 ```
 
-Use multiple inputs only for independent repetitions of the same matrix.
+With `--plan`, pass every native queue in the order frozen by `task-plan`.
+Keep the plan from before admission, including the original bindings if a
+judge was later corrected. Use `--host dsh` for an independently frozen
+DSH-only study. Model, effort, skills, product, KB feed and runner must match
+across those queues. A missing queue is an error. Within each queue, pending
+cells keep their original positions and each replay needs a distinct seed.
+The three scenario breakdowns, per-task results and repository/replay
+populations refer to the same cells. The hardware lane is reported separately.
+The all-repetitions count requires a pass on every scheduled attempt of that
+task. Paired token totals use only pairs that both passed with complete usage.
+
+Without `--plan`, multiple inputs denote independent repetitions of one matrix.
 A replacement L2 judge needs its previous binding in `binding.json` and a
 proof named `<host>-<instance_id>-<group>.json` for every affected original
 submission. The scorer compares source, task and patch hashes, keeps the
