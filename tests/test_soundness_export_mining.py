@@ -348,7 +348,7 @@ def _verifier_bash_env(tmp_path: Path, workspace: Path) -> tuple[str, dict[str, 
     return resolve_git_bash(env), env
 
 
-def test_hardened_g4_rsi_verifiers_reject_constant_returning_dummy_modules(tmp_path):
+def test_cpu_ablation_fixtures_reject_constant_returning_dummy_modules(tmp_path):
     import subprocess
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -406,16 +406,6 @@ STRING_ONLY_ARTIFACTS = {
     "vllm_ascend/models/deepseek_v4/model.py":
         'required_names = "use_eagle() uses_draft_model() is_last_rank _mtp_hidden_buffer"\n',
     "vllm_ascend/attention/dsa_v1.py": 'def build_for_drafting(self):\n    return "self.storage_block_size"\n',
-    "vllm_ascend/worker/model_runner_v1.py": (
-        "def execute_model(self):\n    self._dummy_run(1, skip_gdn_state_update=True)\n"
-        "def _dummy_run(self, skip_gdn_state_update=False):\n    pass\n"
-        "def _build_attention_metadata(self, skip_gdn_state_update=False):\n    pass\n"
-        'required_names = "num_actual_tokens=0 max_query_len=0 zeros_like ones_like"\n'
-    ),
-    "vllm_ascend/_310p/model_runner_310p.py": (
-        "def _dummy_run(self, skip_gdn_state_update=False):\n"
-        "    missing(skip_gdn_state_update=skip_gdn_state_update)\n"
-    ),
     "vllm_ascend/worker/block_table.py": 'required_names = "num_speculative_tokens - 1 self.max_num_reqs"\n',
     "vllm_ascend/spec_decode/llm_base_proposer.py":
         'required_names = "num_speculative_tokens - 1 2 * self.runner.max_num_reqs"\n',
@@ -426,7 +416,6 @@ STRING_ONLY_ARTIFACTS = {
     "task_id",
     [
         "dspark-mrv2-drafter-crash-zh-vague",
-        "k3-idle-dp-gdn-state-zh-vague",
         "mtp-draft-slot-mapping-capacity-zh-vague",
     ],
 )

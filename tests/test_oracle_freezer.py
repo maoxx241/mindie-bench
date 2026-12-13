@@ -20,7 +20,7 @@ from mindie_bench.evaluation.oracle_freezer import (
 )
 from mindie_bench.models import OracleContract, OracleProbe, UnknownExternalEffects
 from mindie_bench.runner.host_platform import which_native
-from mindie_bench.runner.verifier import local_verifier
+from mindie_bench.runner.verifier import _local_interpreters, local_verifier
 
 
 @pytest.fixture
@@ -281,13 +281,10 @@ def test_probe_hash_uses_actual_bytes_without_newline_normalization(judge):
 
 
 def _cpu_torch_runtime() -> tuple[Path, Path]:
-    explicit = os.environ.get("MINDIE_BENCH_CPU_PYTHON")
-    candidates = [Path(explicit)] if explicit else []
-    candidates.append(Path("/tmp/mindie-bench-cpu-l2-runtime-20261017/venv/bin/python"))
-    for interpreter in candidates:
-        if interpreter.is_file():
-            return interpreter.parent.parent, interpreter
-    pytest.skip("actual CPU torch control requires MINDIE_BENCH_CPU_PYTHON or CPU torch runtime")
+    interpreter = _local_interpreters().get("MINDIE_BENCH_CPU_PYTHON")
+    if interpreter is None:
+        pytest.skip("set MINDIE_BENCH_CPU_PYTHON to the locked torch CPU interpreter")
+    return interpreter.parent.parent, interpreter
 
 
 def test_actual_torch_comparator_monkeypatch_cannot_turn_negative_control_into_pass(judge):
@@ -345,10 +342,7 @@ def test_actual_torch_comparator_monkeypatch_cannot_turn_negative_control_into_p
 def test_actual_judge_rejects_torch_patch_that_separate_probe_does_not_observe(judge, patch_when):
     cpu_runtime, cpu_python = _cpu_torch_runtime()
     root, workspace, profile, trial = judge
-    control = (
-        Path(__file__).resolve().parents[1]
-        / "tasks/performance/fused-rmsnorm-gate/verifier/comparator_control.py"
-    )
+    control = Path(__file__).resolve().parent / "fixtures/performance/comparator_control.py"
     (root / "verifier/comparator_control.py").write_bytes(control.read_bytes())
     import_candidate = (
         "import importlib.util,os,pathlib,sys\n"

@@ -375,12 +375,6 @@ def local_verifier(
         prefix = str(shim_dir) + os.pathsep
         if not env.get("PATH", "").startswith(prefix):
             env["PATH"] = prefix + env.get("PATH", "")
-    default_cpu_rt = Path("/tmp/mindie-bench-cpu-runtime-20261022")
-    if default_cpu_rt.is_dir():
-        extra_verifier_reads.append(default_cpu_rt.resolve(strict=True))
-        default_cpu_py = default_cpu_rt / "venv" / "bin" / "python"
-        if default_cpu_py.is_file():
-            extra_verifier_reads.append(default_cpu_py.resolve(strict=True).parent.parent)
     deadline = time.monotonic() + timeout
 
     def execute(arguments: list[str], name: str):

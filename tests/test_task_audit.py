@@ -20,6 +20,8 @@ ZH = Path(__file__).resolve().parents[1] / "tasks/zh-vague"
 
 def test_interpreter_contract_preserves_venv_and_explicit_override(monkeypatch, tmp_path):
     monkeypatch.delenv("MINDIE_BENCH_PYTHON", raising=False)
+    monkeypatch.delenv("MINDIE_BENCH_CPU_PYTHON", raising=False)
+    assert _local_interpreters() == {}
     monkeypatch.setenv("MINDIE_BENCH_CPU_PYTHON", sys.executable)
     assert _local_interpreters() == {
         "MINDIE_BENCH_PYTHON": Path(sys.executable),
@@ -66,7 +68,11 @@ def test_inventory_excludes_cross_tier_candidate_duplicate(tmp_path):
     spec = candidate / "task.toml"
     content = spec.read_text().replace(source.name, candidate.name)
     content = content.replace('evidence = "verified"', 'evidence = "candidate"')
-    spec.write_text(content + "\n[environment.l3]\n" + content.split("[environment.l2]")[1])
+    # L2-only edit restrictions cannot be attached to a multi-tier task.
+    # Preserve the public text of the source so the case identity stays identical.
+    (candidate / "instruction.md").write_text(public_instruction(source), encoding="utf-8", newline="\n")
+    environment = content.split("[environment.l2]")[1]
+    spec.write_text(content.split("[edit_scope]")[0] + f"[environment.l2]{environment}\n[environment.l3]{environment}")
     roots = [source, candidate]
     report = audit_tasks(roots, [TaskSpec.load(r) for r in roots], "l2", None)
     assert report["eligible_eval"] == 1
@@ -196,8 +202,15 @@ def test_registered_scopes_match_public_prompts_and_audit():
     roots = sorted(path.parent for path in ZH.glob("*/task.toml"))
     specs = [TaskSpec.load(root) for root in roots]
     report = audit_tasks(roots, specs, "l2", None)
-    assert report["eval_filename_hints"] == report["eval_target_path_hints"] == 12
-    assert sum(row["edit_scope_enforced"] for row in report["tasks"]) == 13
+    assert len(roots) == report["total"] == 6
+    assert report["eligible_eval"] == 5 and not report["blockers"]
+    assert [row["instance_id"] for row in report["tasks"] if row["role"] == "seed"] == [
+        "vllm-ascend-kda-varlen-chunk-seed-zh"
+    ]
+    assert report["eval_same_patch_as_seed"] == 0
+    # Only the single-file KDA fixture exposes a target path in the public edit scope.
+    assert report["eval_filename_hints"] == report["eval_target_path_hints"] == 1
+    assert all(row["edit_scope_enforced"] for row in report["tasks"])
     for root, spec, row in zip(roots, specs, report["tasks"], strict=True):
         text = public_instruction(root)
         raw = (root / "instruction.md").read_bytes().decode("utf-8")
@@ -205,9 +218,7 @@ def test_registered_scopes_match_public_prompts_and_audit():
         assert public_task_row(root)["instruction"] == text
         assert row["instruction_sha256"] == hashlib.sha256(text.encode()).hexdigest()
         assert row["edit_scope_enforced"] == (scope is not None)
-        if scope is None:
-            assert text == raw
-            continue
+        assert scope is not None
         constraints = text.removeprefix(raw)
         for path in (*scope.files, *scope.prefixes):
             assert f"`{path}`" in constraints
@@ -215,8 +226,6 @@ def test_registered_scopes_match_public_prompts_and_audit():
         assert scope.rejected(["elsewhere.py", "tests_extra/a.py"]) == ["elsewhere.py", "tests_extra/a.py"]
         for prefix in ("tests/", "docs/"):
             assert bool(scope.rejected([prefix + "nested/check.py"])) == (prefix not in scope.prefixes)
-        if "mla-decode" in root.name:
-            assert "vllm_ascend/attention/mla_v1.py" in scope.files
 
 
 def test_scope_is_independent_of_task_name_and_knowledge_hints(case):
