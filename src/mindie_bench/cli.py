@@ -28,6 +28,9 @@ from mindie_bench.scorer.comparator import (
 def parser():
     root = argparse.ArgumentParser(prog="mindie-bench")
     commands = root.add_subparsers(dest="command", required=True)
+    plan = commands.add_parser("task-plan", help="freeze blind incident queues, budgets and private task bindings")
+    plan.add_argument("--repo", type=Path, default=Path("."))
+    plan.add_argument("--output", type=Path, required=True)
     metrics = commands.add_parser("task-metrics", help="audit first attempts, costs and paired native outcomes")
     metrics.add_argument("--input", type=Path, required=True, action="append", help="one frozen matrix per repetition")
     metrics.add_argument("--recheck", type=Path, action="append", help="replacement L2 oracle receipts")
@@ -209,6 +212,13 @@ def main(argv=None):
             from mindie_bench.host_acceptance.cli import dispatch_host_accept
 
             return dispatch_host_accept(args)
+        if args.command == "task-plan":
+            from mindie_bench.runner.acceptance_plan import task_plan
+
+            result = task_plan(args.repo)
+            write_json(args.output, result, exclusive=True)
+            print(json.dumps({k: result[k] for k in ("manifest_sha256", "sessions", "session_seconds")}))
+            return 0
         if args.command == "task-metrics":
             from mindie_bench.scorer.acceptance import acceptance
 

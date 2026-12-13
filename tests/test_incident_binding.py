@@ -79,3 +79,63 @@ def test_acceptance_exposes_only_the_seven_observed_symptoms():
     hardware = ROOT / "tasks/inference" / bank["hardware"]["performance"][0]
     assert (hardware / "instruction.md").read_text(encoding="utf-8").strip() == "给你四小时，把这套 Qwen4 服务的单卡输出 TPS 做到最高。"
     assert bank["hardware"]["protocol"] in (hardware / "environment.md").read_text(encoding="utf-8")
+
+
+def test_private_plan_binds_disjoint_queues_without_recounting_controls(tmp_path):
+    from collections import Counter
+
+    from mindie_bench.cli import main
+    from mindie_bench.io import read_json, sha256_file
+
+    path = tmp_path / "task-plan.json"
+    args = ["task-plan", "--repo", str(ROOT), "--output", str(path)]
+    assert main(args) == 0
+    plan = read_json(path)
+    assert main(args) == 2  # Never replace a frozen schedule in place.
+    assert read_json(path) == plan
+    assert plan["manifest_sha256"] == sha256_file(ROOT / "benchmarks/engineering/acceptance.toml")
+    assert Counter(plan["scenarios"].values()) == dict(functional=4, performance=6, accuracy=5)
+    assert not {"service-17", "service-41"}.intersection(plan["bindings"])
+    assert plan["sessions"] == 48 + 84 + 3
+    assert plan["session_seconds"] == (39 + 21 + 12) * 3600
+    assert [lane["sessions"] for lane in plan["lanes"]] == [12] * 4 + [42, 42, 3]
+    for queue in plan["lanes"][:-1]:
+        schedule = queue["schedule"]
+        assert schedule["codex"] == schedule["dsh"]
+        assert schedule["agy"][0] == schedule["codex"][1]
+        for jobs in schedule.values():
+            assert len(set(map(tuple, jobs))) == len(jobs)
+            baseline = [tid for tid, group in jobs if group == "G0"]
+            assert baseline == [tid for tid, group in jobs if group == "G2"]
+            if queue["kind"] == "replay":
+                assert [tid for tid, group in jobs if group == "G1"] == ["service-28", "service-16"]
+    assert plan["lanes"][-1]["schedule"]["codex"] == [["qwen4_pd_decode", "G2"]]
+    for tid, binding in plan["bindings"].items():
+        assert binding["instance_id"] == tid
+        if binding["kind"] == "l2":
+            case = ROOT / "tasks/zh-vague" / tid
+            assert binding["public"] == sha256_file(case / "environment/observations.json")
+            assert binding["timeout"] in (1800, 2700, 3600)
+            if plan["scenarios"][tid] == "accuracy":
+                assert (case / "instruction.md").read_text(encoding="utf-8").strip() == "这个模型输出精度不对"
+
+
+@pytest.mark.parametrize("change", ["omit", "duplicate", "mismatched", "control"])
+def test_task_plan_refuses_selection_bias(change, tmp_path):
+    from mindie_bench.runner.acceptance_plan import task_plan
+
+    manifest = Path("benchmarks/engineering/acceptance.toml")
+    path = tmp_path / manifest
+    path.parent.mkdir(parents=True)
+    text = (ROOT / manifest).read_text(encoding="utf-8")
+    if change == "omit":
+        text = text.replace('["incident-81", "incident-82"]', '["incident-82"]')
+    elif change == "duplicate":
+        text = text.replace('["incident-81", "incident-82"]', '["incident-82", "incident-82"]')
+    elif change == "mismatched":
+        text = text.replace('["G0", "G2"]', '["G0", "G1"]')
+    else:
+        text = text.replace('["service-17"]', '["service-28"]')
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="partition|baseline|calibration"):
+        task_plan(tmp_path)

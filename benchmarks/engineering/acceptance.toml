@@ -1,12 +1,31 @@
 # Controller only. Candidates see a single symptom, the authorized environment and budget.
+hosts = ["codex", "agy", "dsh"]
+
+[repository]
+functional = ["incident-81", "incident-82", "incident-83"]
+performance = ["incident-65", "incident-66"]
+accuracy = ["incident-73", "incident-74", "incident-75"]
+groups = ["G0", "G2"]
+# Disjoint queues. Each task owns its timeout and pinned parent in task.toml.
+lanes = [
+    ["incident-81", "incident-82"],
+    ["incident-73", "incident-65"],
+    ["incident-66", "incident-74"],
+    ["incident-83", "incident-75"],
+]
+
 [replay]
 functional = ["service-44"]
 performance = ["service-16", "service-55", "service-62"]
 accuracy = ["service-28", "service-33"]
 budget_seconds = 900
 groups = ["G0", "G2"]
-tools_only = ["service-16", "service-28"]
+tools_only = ["service-28", "service-16"]
 repetitions = 2
+orders = [
+    ["service-28", "service-44", "service-16", "service-33", "service-55", "service-62"],
+    ["service-55", "service-62", "service-28", "service-44", "service-16", "service-33"],
+]
 
 [controls]
 functional = ["service-17"]
@@ -15,5 +34,6 @@ performance = ["service-41"]
 [hardware]
 performance = ["qwen4_pd_decode"]
 protocol = "qwen4-a3-config-2"
+groups = ["G2"]
 budget_seconds = 14400
 metric = "delivered_decode_tokens_per_second_per_leased_physical_card"
