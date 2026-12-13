@@ -28,7 +28,7 @@ stripping only surrounding whitespace. [The manifest](unified-targets.json) bind
 to its prompt hash, hashes of public source files, a manually written observation, the hash of
 the resulting query, a relevance judgement and any supporting passages.
 
-The labelled corpus comes from MindIE-Agent `d16eb139e081f1e911c920c4244cd1400dd2b7d2`.
+The labelled corpus comes from MindIE-Agent `ebf9f3708b91c5cacf7d52564b4ea9a75d0673ec`.
 The runner verifies the entire corpus tree hash, the SDK snapshot digest, the candidate
 inventory and each cited document's SHA-256 and literal Markdown body excerpt. The measured
 agent commit and package, query engine, worker, label and input hashes are recorded separately.

@@ -1,7 +1,7 @@
 {
-  "corpus_revision": "d16eb139e081f1e911c920c4244cd1400dd2b7d2",
-  "corpus_sha256": "5a2eed99fb745141355cfb4d4affdbb9eb78388d8df2957ec278df44e4367a0f",
-  "snapshot": "sha256:1572a896a97c5b19d2a491f1a54913a89e012489f3c98d418cd2741416f869b1",
+  "corpus_revision": "ebf9f3708b91c5cacf7d52564b4ea9a75d0673ec",
+  "corpus_sha256": "0c4bb19d045f14cc6d240f6e72d6a03de13653d7118d7e8e4aa431f7b6bf232f",
+  "snapshot": "sha256:74623d18c98203e122e629c0f6bdf4fea9de0d4e92da2f3ab49cf96460a56dd6",
   "documents": 535,
   "tasks": [
     {
@@ -185,8 +185,8 @@
         },
         {
           "unit_id": "unit-ascend-fused-infer-attention-and-flash-mla-c8-sop",
-          "source_sha256": "3c639c88e336876c728a0da5401e026c89d78ac34b2493792678858b533e3574",
-          "evidence": "require a **host Python list**; `torchair`/`ge_graph` accepts a **device Tensor**"
+          "source_sha256": "ac6ae7bb3f9010e701179941f34ae076d0bb114444701607e44b6ef5b7219c9b",
+          "evidence": "For A2/A3 FIA, `SymInt[]` on `torch.ops.npu` / `npugraph_ex` or `torch.compile` takes a host list. Changed constants need recapture or a supported graph update. For tensor-based torchair or device tiling, `copy_` lengths into persistent buffers of the declared integer dtype."
         },
         {
           "unit_id": "unit-kv-cache-manager-mtp-speculative-and-packed-sequence-tnd-design",
