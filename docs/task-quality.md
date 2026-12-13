@@ -36,6 +36,8 @@ uv run mindie-bench task-audit --tasks tasks --tier l2 \
 
 用 `pytest -q tests/test_cpu_calibration_guards.py` 配合上文的 CPU 解释器验证三道题。Sampler 要核对全局词元 ID 与保留的 logits。W8A8 要求相似度和误差均为有限值。ACLGraph 在两次变长解码中必须回放同一捕获图，回退 Eager 即使输出相同也不合格。另用 `tests/test_production_multi_die_verifiers.py` 检查双 Die 设备映射、候选源码缺失和运行时能力不足等情况。缺少基础设施的格子必须单列，禁止作为业务失败进入有效分母。
 
+另有两道[本地产品回归题](../benchmarks/diagnostic_repairs/README.md)，用指定源码版本复现实验晋升和隔离检查缺陷。每题需要同时通过多个进程的行为核验。故障来源已知，单独报告，不加入留出集。
+
 独立组件对照见[检索诊断](../benchmarks/retrieval/unified.md)和[实验门禁](../benchmarks/exp_gate.md)。组件对照的成功不直接计作模型修题成功。
 
 ## 难度分层和选题
