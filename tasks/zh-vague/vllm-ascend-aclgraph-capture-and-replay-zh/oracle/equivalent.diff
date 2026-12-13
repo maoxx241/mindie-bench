@@ -1,0 +1,44 @@
+diff --git a/vllm_ascend/compilation/acl_graph.py b/vllm_ascend/compilation/acl_graph.py
+--- a/vllm_ascend/compilation/acl_graph.py
++++ b/vllm_ascend/compilation/acl_graph.py
+@@ -185,10 +185,6 @@
+                 forward_context.capturing = True
+                 try:
+                     with torch.npu.graph(aclgraph, pool=self.graph_pool):
+-                        for arg in (*args, *kwargs.values()):
+-                            if isinstance(arg, torch.Tensor) and arg.numel() > 0:
+-                                _ = int(arg.reshape(-1)[0].item())
+-                                break
+                         # `output` is managed by pytorch's aclgraph pool
+                         output = self.runnable(*args, **kwargs)
+                         # Join offloader's copy stream after forward to avoid
+diff --git a/vllm_ascend/worker/model_runner_v1.py b/vllm_ascend/worker/model_runner_v1.py
+--- a/vllm_ascend/worker/model_runner_v1.py
++++ b/vllm_ascend/worker/model_runner_v1.py
+@@ -2672,9 +2672,6 @@
+         forward_context = get_forward_context()
+         assert forward_context is not None
+ 
+-        if positions is not None and not forward_context.capturing:
+-            positions = positions[:num_tokens_padded].clone()
+-
+         model_inputs: dict[str, Any] = {
+             "input_ids": input_ids,
+             "positions": positions,
+@@ -2939,10 +2936,12 @@
+                 )
+             else:
+                 blk_table = self.input_batch.block_table[kv_cache_gid]
+-                if num_tokens < num_tokens_padded and not for_cudagraph_capture:
+-                    slot_mapping = blk_table.slot_mapping.gpu[:num_tokens_padded].clone()
+-                else:
+-                    slot_mapping = blk_table.slot_mapping.gpu[:num_tokens_padded]
++                source = blk_table.slot_mapping.gpu
++                if not hasattr(blk_table, "_graph_slots"):
++                    blk_table._graph_slots = torch.empty_like(source)
++                slot_mapping = blk_table._graph_slots[:num_tokens_padded]
++                slot_mapping[:num_tokens].copy_(source[:num_tokens])
++                slot_mapping[num_tokens:] = -1
+                 blk_table_tensor = blk_table.get_device_tensor()[:num_reqs_padded]
+                 blk_table_tensor[num_reqs:num_reqs_padded].fill_(0)
+             if self.model_config.enable_return_routed_experts and kv_cache_gid == 0:

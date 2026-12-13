@@ -1,0 +1,14 @@
+diff --git a/vllm_ascend/compilation/acl_graph.py b/vllm_ascend/compilation/acl_graph.py
+--- a/vllm_ascend/compilation/acl_graph.py
++++ b/vllm_ascend/compilation/acl_graph.py
+@@ -185,10 +185,6 @@
+                 forward_context.capturing = True
+                 try:
+                     with torch.npu.graph(aclgraph, pool=self.graph_pool):
+-                        for arg in (*args, *kwargs.values()):
+-                            if isinstance(arg, torch.Tensor) and arg.numel() > 0:
+-                                _ = int(arg.reshape(-1)[0].item())
+-                                break
+                         # `output` is managed by pytorch's aclgraph pool
+                         output = self.runnable(*args, **kwargs)
+                         # Join offloader's copy stream after forward to avoid

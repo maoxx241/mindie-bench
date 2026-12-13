@@ -1,11 +1,13 @@
-"""Exercise wrong in-scope repairs against pinned sources and the real CPU judges."""
+"""Calibrate sealed CPU judges with independent controls against the pinned source trees."""
 
 import os
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
 
+from mindie_bench.evaluation.edit_scope import public_instruction
 from mindie_bench.evaluation.oracle_freezer import freeze_oracle
 from mindie_bench.models import ExperimentConfig, Group, TaskSpec
 from mindie_bench.runner.host_platform import subprocess_window_kwargs
@@ -16,11 +18,51 @@ from mindie_bench.runner.worktree_slot import WorktreeSlot
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLER = "vllm-ascend-sampler-triton-topk-unfiltered-zh"
-W8A8 = "vllm-ascend-fused-moe-w8a8-heal-diff-zh"
 ACLGRAPH = "vllm-ascend-aclgraph-capture-and-replay-zh"
+DSPARK = "dspark-mrv2-drafter-crash-zh-vague"
+MTP = "mtp-draft-slot-mapping-capacity-zh-vague"
+TASKS = [SAMPLER, ACLGRAPH, DSPARK, MTP]
+PATCHES = ["gold_patch", "equivalent", "partial", "wrong"]
+EXTRA_MUTATIONS = {
+    SAMPLER: {
+        "ignored_k": (
+            "return _filter_logits_top_k_top_p(logits, k, p)",
+            "return _filter_logits_top_k_top_p(logits, None, p)",
+        ),
+        "lost_scores": (
+            "return logits\n\n\ndef _apply_top_k_top_p_pytorch",
+            "return logits.masked_fill(torch.isfinite(logits), 0.)\n\n\ndef _apply_top_k_top_p_pytorch",
+        ),
+    },
+    ACLGRAPH: {
+        "full_falls_back_to_eager": (
+            "if aclgraph_runtime_mode == CUDAGraphMode.NONE or",
+            "if aclgraph_runtime_mode == CUDAGraphMode.FULL or",
+        )
+    },
+}
 
 
-@pytest.mark.parametrize("task_id", [SAMPLER, W8A8, ACLGRAPH])
+@pytest.mark.parametrize("task_id", TASKS)
+def test_cpu_controls_are_private_and_portable(task_id: str):
+    root = ROOT / "tasks/zh-vague" / task_id
+    spec = TaskSpec.load(root)
+    source = tomllib.loads((root / "task.toml").read_text(encoding="utf-8"))["environment"]["l2"]
+    assert source["repo_path"] == "../../../repositories/vllm-ascend"
+    prompt = public_instruction(root, task=spec)
+    assert "vllm_ascend/" in prompt
+    assert spec.edit_scope.rejected(["tests/repro_aclgraph_runner.py"]) == ["tests/repro_aclgraph_runner.py"]
+    assert not spec.edit_scope.rejected(spec.mindie_knowledge.target_files)
+    assert not any(name in prompt for name in spec.mindie_knowledge.target_files)
+    manifest = dict(freeze_oracle(root, spec.oracle).files)
+    assert len({manifest[f"oracle/{name}.diff"] for name in PATCHES}) == len(PATCHES)
+    for path in (root / "verifier").iterdir():
+        if path.suffix in {".sh", ".py"}:
+            text = path.read_text(encoding="utf-8")
+            assert "/Users/" not in text and "mindie-bench-cpu-runtime-" not in text
+
+
+@pytest.mark.parametrize("task_id", TASKS)
 def test_cpu_judge_rejects_semantically_wrong_repairs(task_id: str, tmp_path: Path):
     if not os.environ.get("MINDIE_BENCH_CPU_PYTHON"):
         pytest.skip("set MINDIE_BENCH_CPU_PYTHON to the locked torch CPU interpreter")
@@ -35,56 +77,31 @@ def test_cpu_judge_rejects_semantically_wrong_repairs(task_id: str, tmp_path: Pa
     slot = WorktreeSlot(source, tmp_path / "workspace", root)
     try:
         workspace = slot.prepare()
-        subprocess.run(
-            [slot.git_exe, "apply", "--no-index", str(root / "oracle/gold_patch.diff")],
-            cwd=workspace,
-            env={**profile.env, "GIT_CEILING_DIRECTORIES": str(workspace.parent)},
-            timeout=30,
-            check=True,
-            **subprocess_window_kwargs(),
-        )
         targets = task.mindie_knowledge.target_files
-        target = workspace / targets[0]
-        gold = target.read_text(encoding="utf-8")
-        if task_id == SAMPLER:
-            mutations = {
-                "ignored_k": gold.replace(
-                    "return _filter_logits_top_k_top_p(logits, k, p)",
-                    "return _filter_logits_top_k_top_p(logits, None, p)",
-                ),
-                "shifted_ids": gold.replace(
-                    "return gathered_vals, gathered_idx",
-                    "return gathered_vals, gathered_idx.roll(1, dims=1)",
-                ),
-                "lost_scores": gold.replace(
-                    "return logits\n\n\ndef _apply_top_k_top_p_pytorch",
-                    "return logits.masked_fill(torch.isfinite(logits), 0.)\n\n\ndef _apply_top_k_top_p_pytorch",
-                ),
-            }
-        elif task_id == ACLGRAPH:
-            mutations = {
-                "full_falls_back_to_eager": gold.replace(
-                    "if aclgraph_runtime_mode == CUDAGraphMode.NONE or",
-                    "if aclgraph_runtime_mode == CUDAGraphMode.FULL or",
-                ),
-                "replay_falls_back_to_eager": gold.replace(
-                    "entry.aclgraph.replay()", "return self.runnable(*args, **kwargs)"
-                ),
-            }
-        else:
-            mutations = {
-                "nonfinite": gold.replace(
-                    "return hidden_states, before_gmm2_evt",
-                    "return hidden_states * float('nan'), before_gmm2_evt",
+        original = {workspace / name: (workspace / name).read_bytes() for name in targets}
+        extra = EXTRA_MUTATIONS.get(task_id, {})
+        for name in ["original", *PATCHES, *extra]:
+            for path, data in original.items():
+                path.write_bytes(data)
+            if name != "original":
+                patch = "gold_patch" if name in extra else name
+                subprocess.run(
+                    [slot.git_exe, "apply", "--no-index", str(root / "oracle" / f"{patch}.diff")],
+                    cwd=workspace,
+                    env={**profile.env, "GIT_CEILING_DIRECTORIES": str(workspace.parent)},
+                    timeout=30,
+                    check=True,
+                    **subprocess_window_kwargs(),
                 )
-            }
-        for name, code in {"gold": gold, **mutations}.items():
-            assert name == "gold" or code != gold
-            target.write_text(code, encoding="utf-8", newline="\n")
+            if name in extra:
+                target = workspace / targets[0]
+                code = target.read_text(encoding="utf-8")
+                old, replacement = extra[name]
+                assert old in code
+                target.write_text(code.replace(old, replacement, 1), encoding="utf-8", newline="\n")
             trial = tmp_path / name
             trial.mkdir()
-            assert sorted(slot.snapshot_patch(trial)) == sorted(targets)
-            result, _ = local_verifier(
+            result, record = local_verifier(
                 root,
                 workspace,
                 profile,
@@ -94,9 +111,20 @@ def test_cpu_judge_rejects_semantically_wrong_repairs(task_id: str, tmp_path: Pa
                 slot=slot,
                 oracle_manifest=oracle,
             )
-            assert result.reward == (1.0 if name == "gold" else 0.0), (name, result)
-            if name != "gold":
-                expected_error = "AssertionError" if task_id == SAMPLER else "VerificationAssertionError"
-                assert result.error_type == expected_error, (name, result)
+            changed = record["edit_scope"]["changed"]
+            assert not record["edit_scope"]["rejected"]
+            if name == "original":
+                assert not changed
+            elif name == "partial":
+                assert changed and set(changed) <= set(targets)
+            else:
+                assert sorted(changed) == sorted(targets)
+            expected = name in ("gold_patch", "equivalent")
+            assert result.oracle_status == "intact" and not result.timed_out
+            assert result.validation_scope == "cpu_behavior" and result.performance_status == "unmeasured"
+            assert result.reward == float(expected), (name, result)
+            assert result.correctness_verified is expected, (name, result)
+            if not expected:
+                assert result.error_type and result.failure_reason, (name, result)
     finally:
         slot.cleanup()

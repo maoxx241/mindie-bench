@@ -1,0 +1,57 @@
+diff --git a/vllm_ascend/spec_decode/llm_base_proposer.py b/vllm_ascend/spec_decode/llm_base_proposer.py
+--- a/vllm_ascend/spec_decode/llm_base_proposer.py
++++ b/vllm_ascend/spec_decode/llm_base_proposer.py
+@@ -207,9 +207,9 @@
+         self.token_indices_to_sample = torch.zeros(
+             self.vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.int32, device=device
+         )
+-        # Graph capture appends two request-sized padding regions even when
+-        # PCP is disabled in MRV1.
+-        slot_mapping_lens = self.runner.max_num_tokens + 2 * self.runner.max_num_reqs
++        metadata_lens = self.runner.max_num_tokens + 2 * self.runner.max_num_reqs
++        num_mtp_draft_slots = max(self.num_speculative_tokens - 1, 0) * self.runner.max_num_reqs
++        slot_mapping_lens = self.runner.max_num_tokens + num_mtp_draft_slots
+         self.slot_mapping_group = [
+             torch.zeros(slot_mapping_lens, dtype=torch.int32, device=device, pin_memory=self.runner.pin_memory)
+             for _ in range(self.num_speculative_tokens)
+@@ -217,11 +217,11 @@
+ 
+         # dsv32 needs seq_lens and query_start_loc persistent tensors for full graph mode
+         self.seq_lens_group = [
+-            torch.zeros(slot_mapping_lens, dtype=torch.int32, device=device, pin_memory=self.runner.pin_memory)
++            torch.zeros(metadata_lens, dtype=torch.int32, device=device, pin_memory=self.runner.pin_memory)
+             for _ in range(self.num_speculative_tokens)
+         ]
+         self.query_start_loc_group = [
+-            torch.zeros(slot_mapping_lens, dtype=torch.int32, device=device, pin_memory=self.runner.pin_memory)
++            torch.zeros(metadata_lens, dtype=torch.int32, device=device, pin_memory=self.runner.pin_memory)
+             for _ in range(self.num_speculative_tokens)
+         ]
+ 
+diff --git a/vllm_ascend/worker/block_table.py b/vllm_ascend/worker/block_table.py
+--- a/vllm_ascend/worker/block_table.py
++++ b/vllm_ascend/worker/block_table.py
+@@ -96,7 +96,13 @@
+             duplicate_size += num_speculative_tokens
+         self.block_table = self._make_buffer(max_num_reqs * duplicate_size, logical_table_size, dtype=torch.int32)
+         self.num_blocks_per_row = np.zeros(max_num_reqs, dtype=np.int32)
+-        self.slot_mapping = self._make_buffer(self.max_num_batched_tokens + 2 * self.max_num_reqs, dtype=torch.int32)
++        # MTP slot preparation appends up to num_speculative_tokens - 1
++        # draft positions for every request beyond the scheduler token limit.
++        num_mtp_draft_slots = max(num_speculative_tokens - 1, 0) * self.max_num_reqs
++        self.slot_mapping = self._make_buffer(
++            self.max_num_batched_tokens + num_mtp_draft_slots,
++            dtype=torch.int32,
++        )
+ 
+         self.kernel_sizes = kernel_sizes
+         self.cp_kv_cache_interleave_size = cp_kv_cache_interleave_size
+@@ -254,7 +260,7 @@
+         physical_block_idx = positions // virtual_physical_block_size
+         virtual_block_offsets = positions % virtual_physical_block_size
+ 
+-        self.current_rank = self.dcp_rank
++        self.current_rank = 0
+         mask = virtual_block_offsets // self.cp_kv_cache_interleave_size % total_cp_world_size == self.current_rank
+         local_physical_offsets = (
+             virtual_block_offsets
