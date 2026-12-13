@@ -129,6 +129,9 @@ def test_dsh_deployment_is_fixed_in_both_arms(tmp_path, mount, model):
         assert config[0]["config"] == {
             "provider": "deepseek-official", "model": model, "reasoningEffort": "max",
         }
+        disabled = {row["id"] for row in config if row.get("disabled") is True}
+        assert {"tool-goal", "goal-round-driver"} <= disabled
+        assert "tool-todo" not in disabled
     with pytest.raises(ValueError, match="deployment"):
         dsh_cmd("question", tmp_path, work, model=" ")
     assert not (tmp_path / "native-dsh.patch.yml").exists()

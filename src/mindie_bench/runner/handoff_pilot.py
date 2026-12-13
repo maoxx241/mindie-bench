@@ -25,6 +25,7 @@ from mindie_bench.io import digest, sha256_file, tree_hash, write_json
 from mindie_bench.models import TerminalStatus
 from mindie_bench.runner.drivers import driver_for
 from mindie_bench.runner.drivers.dsh import is_resource_warning
+from mindie_bench.runner.dsh_catalog import single_turn_patch
 from mindie_bench.runner.handoff_task import Arm, Trial, check_ledger, evidence, prompt
 from mindie_bench.runner.termination import spawn_owned_popen, terminate_process_group
 
@@ -88,6 +89,7 @@ def command(route: Route, text: str, directory: Path, timeout: int, trial: Trial
             "- id: agent-default-model\n  name: '@deepseek-ai/dsh-agent-default-model'\n"
             "  config:\n    provider: deepseek-official\n"
             f"    model: {route.model}\n    reasoningEffort: {route.effort}\n"
+            + single_turn_patch()
         )
         return ["dsh", "headless", "--patch", str(patch), "--json", text]
     raise ValueError(f"unrecognized host {route.host}")

@@ -255,6 +255,34 @@ def test_file_uri_wheel_sha256_handles_windows_drive_paths(tmp_path):
     assert hashlib.sha256(resolved.read_bytes()).hexdigest() == hashlib.sha256(data).hexdigest()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows Codex Stop hook")
+def test_windows_powershell_cold_start_runs_the_real_stop_hook(tmp_path):
+    """Exercise the shipped command, its stdin and its on-disk capture in a fresh process."""
+    from mindie_bench.runner.drivers.codex import _hook_entry
+
+    destination = tmp_path / "昇腾 team's stop.json"
+    argv = [sys.executable, "-I", "-X", "utf8", "-m", "mindie_bench.integrations.codex_stop", str(destination)]
+    event = {
+        "hook_event_name": "Stop",
+        "session_id": "session-1",
+        "turn_id": "turn-1",
+        "transcript_path": str(tmp_path / "中文 轨迹.jsonl"),
+        "cwd": str(tmp_path),
+    }
+    # Bound cold shell plus isolated Python startup separately from the direct
+    # 15-second PowerShell pipe contract below. Never repeat a Stop delivery.
+    proc = subprocess.run(
+        _hook_entry(argv)["commandWindows"],
+        input=json.dumps(event, ensure_ascii=False).encode("utf-8"),
+        capture_output=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=30,
+        check=True,
+    )
+    assert json.loads(proc.stdout.decode("utf-8")) == {}
+    assert json.loads(destination.read_text(encoding="utf-8")) == event
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 5.1 headless UTF-8 smoke test")
 def test_headless_windows_powershell_51_utf8_under_create_no_window():
     ps_script = (

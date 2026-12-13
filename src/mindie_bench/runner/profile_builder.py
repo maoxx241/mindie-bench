@@ -40,6 +40,7 @@ from mindie_bench.runner.dsh_catalog import (
 from mindie_bench.runner.dsh_catalog import (
     probe_dsh_catalog as probe_dsh_catalog,
 )
+from mindie_bench.runner.dsh_catalog import single_turn_patch
 from mindie_bench.runner.host_platform import resolve_git_bash, subprocess_window_kwargs, which_native
 
 # The pi-ai provider rejects a custom route model that does not advertise the
@@ -494,6 +495,7 @@ def build_dsh_profile(
         "  name: '@deepseek-ai/dsh-tools'",
         "  config:",
         "    mode: native",
+        *single_turn_patch().splitlines(),
     ]
     insert_rows = []
     if catalog_checkpoint:
