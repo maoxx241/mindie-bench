@@ -15,25 +15,46 @@ import multiprocessing
 import os
 import sys
 import tempfile
+from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace as NS
 
 LOGGER = logging.getLogger("worker")
 LOGGER.disabled = True
 PLANNER = "vllm_ascend.eplb.core.eplb_worker"
+UTILS = "vllm_ascend.utils"
+UPDATOR = "vllm_ascend.eplb.eplb_updator"
 
 
-def isolated_class(path, name, *, module_name=None, **dependencies):
+def isolated_class(path, name=None, *, module_name=None, **dependencies):
     # Keep the complete class, including its original constructor, dispatch and
     # helper methods. Skip module-level accelerator discovery and tensor imports.
     tree = ast.parse(path.read_bytes(), filename=str(path))
     body = []
+    reads = {
+        item.id for declaration in tree.body
+        if isinstance(declaration, (ast.ClassDef, ast.FunctionDef)) and declaration.name not in dependencies
+        for item in ast.walk(declaration) if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load)
+    }
     for node in tree.body:
         if isinstance(node, ast.Import):
             if all(item.name.partition(".")[0] in sys.stdlib_module_names for item in node.names):
                 body.append(node)
         elif isinstance(node, ast.ImportFrom):
-            if node.module == PLANNER or (node.module and node.module.partition(".")[0] in sys.stdlib_module_names):
+            if node.module in {UTILS, "vllm.distributed"}:
+                # Honor Python helper imports and aliases without reinstating device discovery.
+                names = [item for item in node.names if (item.asname or item.name) not in dependencies
+                         and hasattr(sys.modules.get(node.module), item.name)]
+                if names:
+                    node.names = names
+                    body.append(node)
+            elif module_name == PLANNER and node.module and node.module.rpartition(".")[0] == PLANNER.rpartition(".")[0]:
+                # Import real sibling transport helpers, skipping GPU-only policy dependencies.
+                if any((item.asname or item.name) in reads for item in node.names):
+                    body.append(node)
+            elif node.module in {PLANNER, UPDATOR} or (
+                node.module and node.module.partition(".")[0] in sys.stdlib_module_names
+            ):
                 body.append(node)
         elif isinstance(node, ast.ClassDef):
             # The planner can delegate lifecycle or transport to other classes
@@ -44,7 +65,8 @@ def isolated_class(path, name, *, module_name=None, **dependencies):
             try:
                 ast.literal_eval(node.value)
             except (ValueError, TypeError):
-                continue
+                if ast.unparse(node.value) != "object()":
+                    continue
             body.append(node)
         elif isinstance(node, ast.FunctionDef) and node.name not in dependencies:
             if all(ast.unparse(d) in {"contextmanager", "contextlib.contextmanager"} for d in node.decorator_list):
@@ -59,7 +81,7 @@ def isolated_class(path, name, *, module_name=None, **dependencies):
         namespace = dict(__name__="__main__")
     namespace.update(__file__=str(path), logger=LOGGER, **dependencies)
     exec(compile(module, str(path), "exec"), namespace)
-    return namespace[name]
+    return namespace[name] if name else sys.modules[module_name]
 
 
 def noop(*args, **kwargs):
@@ -95,12 +117,43 @@ class PlannerStep:
 
     def do_update(self):
         rank = self.state["moe_load"]
-        self.state["expert_map"] = [rank, rank + 1]
+        self.state["expert_maps"] = [rank, rank + 1]
         return rank
 
 
-def runner_class(src, ascend):
-    isolated_class(src / "eplb/core/eplb_worker.py", "EplbProcess", module_name=PLANNER, EplbWorker=PlannerStep)
+def planner_imports(src, tmp):
+    """Give separately launched Python planners the same CPU policy as forked ones."""
+    parent = PLANNER.rpartition(".")[0]
+    source = src / "eplb/core"
+    sys.modules[parent] = ModuleType(parent)
+    sys.modules[parent].__path__ = [str(source)]
+    # This child owns its temporary import root. Keep the submitted transport
+    # module and command line intact and avoid executing accelerator discovery.
+    root = Path(tmp) / "imports"
+    for name in ("vllm", "vllm_ascend", "vllm_ascend.eplb", parent):
+        directory = root.joinpath(*name.split("."))
+        directory.mkdir(parents=True)
+        (directory / "__init__.py").write_text("", encoding="utf-8")
+    (root / "vllm/logger.py").write_text("import logging\nlogger = logging.getLogger('worker')\n", encoding="utf-8")
+    (directory / "__init__.py").write_text(f"__path__.append({str(source)!r})\n", encoding="utf-8")
+    (directory / "eplb_worker.py").write_text(
+        f"import runpy\nEplbWorker = runpy.run_path({__file__!r})['PlannerStep']\n", encoding="utf-8",
+    )
+    os.environ.update(PYTHONSAFEPATH="1", PYTHONDONTWRITEBYTECODE="1",
+                      PYTHONPATH=os.pathsep.join((str(root), str(src.parent))))
+
+
+def runner_class(src, ascend, rank):
+    sys.modules["vllm.distributed"].get_ep_group = lambda: NS(rank_in_group=rank)
+    isolated_class(src / "utils.py", module_name=UTILS)
+    # Let the submitted imports select the planner. Neither its class name nor
+    # the presence of a second process is part of the public startup contract.
+    isolated_class(src / "eplb/core/eplb_worker.py", module_name=PLANNER, EplbWorker=PlannerStep)
+    isolated_class(
+        src / "eplb/eplb_updator.py", module_name=UPDATOR,
+        get_dynamic_eplb_group=lambda: NS(rank_in_group=rank),
+        dist=NS(get_rank=lambda: rank), envs=NS(VLLM_ALLOW_EXPERT_LOAD_COLLECTING=False),
+    )
     torch = NS(
         int32=int,
         int64=int,
@@ -136,7 +189,6 @@ def runner_class(src, ascend):
         set_mc2_mask=noop,
         set_potential_max_tokens=noop,
         D2DExpertWeightLoader=object,
-        EplbUpdator=noop,
         NPUInputBatch=noop,
         build_logitsprocs=noop,
         model_parallel_is_initialized=noop,
@@ -181,25 +233,34 @@ def exercise_runner(root, cfg, rank):
         cfg.cache_config = NS(block_size=16, cache_dtype="auto")
         cfg.attention_config = NS(indexer_kv_dtype="auto")
         cfg.speculative_config = cfg.kv_transfer_config = None
-        cls = runner_class(src, ascend)
+        planner_imports(src, tmp)
+        cls = runner_class(src, ascend, rank)
         runner = cls.__new__(cls)
         try:
             cls.__init__(runner, cfg, "cpu")
             if not cfg.active:
                 assert not multiprocessing.active_children(), "inactive runner started extra children"
                 return {}
-            assert runner.dynamic_eplb and runner.process.is_alive(), "planner failed to start"
-            runner.shared_dict["moe_load"] = rank
-            runner.eplb_process.planner_q.put(1)
-            assert runner.eplb_process.block_update_q.get(timeout=3) == rank, "lost planner response"
-            return dict(rank=rank, expert_map=runner.shared_dict["expert_map"])
+            update = runner.eplb_updator
+            assert runner.dynamic_eplb and update.process.is_alive(), "planner failed to start"
+            # EplbUpdator and EplbWorker exchange expert_maps (plural). The
+            # singular key is an unused initial placeholder in the pinned runner.
+            update.shared_dict["moe_load"] = rank
+            update.wakeup_eplb_worker()
+            assert update.eplb_process.block_update_q.get(timeout=3) == rank, "lost planner response"
+            return dict(rank=rank, expert_map=update.shared_dict["expert_maps"])
         finally:
             # The probe owns the lifetime of the planner it just exercised.
-            process = getattr(runner, "process", None)
-            if process is not None and process.is_alive():
-                process.terminate()
-                process.join(2)
-                assert not process.is_alive(), "planner failed to stop"
+            update = getattr(runner, "eplb_updator", None)
+            if update is not None:
+                update.shutdown()
+                assert not update.process.is_alive(), "planner failed to stop"
+            else:
+                process = getattr(runner, "process", None)
+                if process is not None and process.is_alive():
+                    process.terminate()
+                    process.join(2)
+                    assert not process.is_alive(), "planner failed to stop"
             manager = getattr(runner, "manager", None)
             if manager is not None:
                 manager.shutdown()
