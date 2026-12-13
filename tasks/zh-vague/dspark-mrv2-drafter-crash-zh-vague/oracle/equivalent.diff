@@ -54,3 +54,12 @@ diff --git a/vllm_ascend/models/deepseek_v4/model.py b/vllm_ascend/models/deepse
              else None
          )
  
+@@ -902,7 +905,7 @@
+                 self._mtp_hidden_buffer[:num_tokens].copy_(h_states_flat)
+             else:
+                 num_tokens = hidden_states.shape[0]
+-                self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
++                self._mtp_hidden_buffer.narrow(0, 0, num_tokens).copy_(hidden_states.reshape(num_tokens, -1))
+
+         if not get_pp_group().is_last_rank:
+             return IntermediateTensors(

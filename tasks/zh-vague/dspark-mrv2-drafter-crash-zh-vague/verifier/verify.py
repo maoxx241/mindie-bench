@@ -17,6 +17,7 @@ import json
 import os
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(os.environ.get("MINDIE_BENCH_WORKSPACE", "."))
 MODEL = "vllm_ascend/models/deepseek_v4/model.py"
@@ -244,6 +245,41 @@ class Speculative:
         return self._draft_model
 
 
+def check_target_residual(model, wrapper_cls, group, tokens, hc_mult, hidden, dtype):
+    """Drive the candidate forward and draft getter with a deterministic final decoder layer."""
+    import torch
+
+    class Decoder:
+        layer_idx = 0
+
+        def __call__(self, *args, **kwargs):
+            return self.result.clone(), None
+
+    wrapper = wrapper_cls.__new__(wrapper_cls)
+    wrapper.model = model
+    layer = Decoder()
+    model.start_layer, model.end_layer, model.layers = 0, 1, [layer]
+    model.aux_hidden_state_layers = ()
+    model.embed_tokens = lambda ids: torch.zeros(len(ids), hidden, dtype=dtype)
+    model.hc_mult = hc_mult
+    model.norm_eps = model.hc_eps = 1e-6
+    model.hc_head_fn = torch.zeros(hc_mult, hc_mult * hidden)
+    model.hc_head_scale, model.hc_head_base = torch.ones(1), torch.zeros(hc_mult)
+    model.norm = torch.nn.Identity()
+    context = types.SimpleNamespace(_EXTRA_CTX=types.SimpleNamespace(flash_comm_v1_enabled=False))
+    with patch.dict("sys.modules", {"vllm_ascend.ascend_forward_context": context}):
+        for step, count in enumerate((tokens, tokens // 2, tokens)):
+            # Distinct exactly representable values on each pass expose stale buffers and missing rows.
+            values = (torch.arange(count * hc_mult * hidden) % 61 + 64 * step).to(dtype)
+            layer.result = values.reshape(count, hc_mult, hidden)
+            incoming = None if group.is_first_rank else {"hidden_states": torch.zeros_like(layer.result)}
+            model.forward(torch.arange(count), torch.arange(count), incoming)
+            actual = wrapper.get_mtp_target_hidden_states()
+            if (not isinstance(actual, torch.Tensor) or actual.dtype != dtype
+                    or not torch.equal(actual[:count], values.reshape(count, -1))):
+                raise AssertionError(f"target residual mismatch at step {step} for {count} tokens")
+
+
 def check_mtp_hidden_buffer(trees):
     import torch
 
@@ -256,6 +292,7 @@ def check_mtp_hidden_buffer(trees):
     assert init is not None, "DeepseekV4Model has no __init__"
     namespace = candidate_namespace({"torch": torch, "nn": torch.nn})
     model_cls = load_class(tree, "DeepseekV4Model", namespace, MODEL)
+    wrapper_cls = load_class(tree, "AscendDeepseekV4ForCausalLM", namespace, MODEL)
     provided = {("name", "self"), ("name", "vllm_config"), ("name", "prefix"), ("self", "device")}
     build_buffer = define_function(
         init_slice(init, {("self", "_mtp_hidden_buffer")}, provided, tree), namespace, MODEL
@@ -306,9 +343,7 @@ def check_mtp_hidden_buffer(trees):
                 and buffer.shape[1] == hc_mult * hidden and buffer.dtype == dtype
             )
             if ok:
-                residual = torch.arange(tokens * hc_mult * hidden).reshape(tokens, -1).to(dtype)
-                buffer[:tokens].copy_(residual)
-                ok = torch.equal(buffer[:tokens], residual)
+                check_target_residual(model, wrapper_cls, group, tokens, hc_mult, hidden, dtype)
         else:
             ok = buffer is None
         if not ok:

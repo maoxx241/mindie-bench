@@ -47,6 +47,15 @@ EXTRA_MUTATIONS = {
         )
     },
     DSPARK: {
+        "stale_residual": (
+            "if self._mtp_hidden_buffer is not None:",
+            'if self._mtp_hidden_buffer is not None and not getattr(self, "_copied", False):\n'
+            "            self._copied = True",
+        ),
+        "missing_draft_view": (
+            'return getattr(self.model, "_mtp_hidden_buffer", None)',
+            "return None",
+        ),
         "stale_pages": (
             "self.block_table[: self.num_decodes],",
             'self.common_ratio_to_sas_metadata.setdefault("pages", self.block_table[: self.num_decodes]),',
@@ -176,5 +185,8 @@ def test_cpu_judge_rejects_semantically_wrong_repairs(task_id: str, tmp_path: Pa
                     assert f"DSpark storage slots differ on step {step}" in result.failure_reason
                 if name == "probability_underflow":
                     assert "local scores for k=[2, 2, 2], p=None" in result.failure_reason
+                if name in {"stale_residual", "missing_draft_view"}:
+                    step = 1 if name == "stale_residual" else 0
+                    assert f"target residual mismatch at step {step}" in result.failure_reason
     finally:
         slot.cleanup()
