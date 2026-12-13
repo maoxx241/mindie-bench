@@ -296,6 +296,8 @@ def run_g3_capture(
     errors,
 ):
     """Run post-verifier G3 capture without replacing the primary verdict."""
+    from mindie_bench.evaluation.edit_scope import instruction_sha256, public_instruction
+
     capture_started = time.monotonic()
     auxiliary["business_terminal_status"] = status.value
     group_config = config.groups[group]
@@ -320,12 +322,12 @@ def run_g3_capture(
     ]
     if not answers:
         raise ValueError("G3 requires a public final assistant answer")
-    public = (task_root / "instruction.md").read_text(encoding="utf-8").strip()
+    public = public_instruction(task_root, task=task)
     title = " ".join(public.split())[:120]
     if not title:
         raise ValueError("G3 cannot distill an empty engineering request")
     evidence = {
-        "instruction_sha256": digest(public),
+        "instruction_sha256": instruction_sha256(public),
         "answer_sha256": digest(answers[-1]),
         "benchmark_source_sha256": fingerprint["benchmark_source_sha256"],
         "business_terminal_status": status.value,

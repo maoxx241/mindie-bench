@@ -535,9 +535,10 @@ def probe_harness_version(config, profile, paths, trial_dir):
 
 def build_agent_prompt(profile, task_root, *, remote, devices):
     """Build the one initial prompt; remote and local workspace scopes differ."""
+    from mindie_bench.evaluation.edit_scope import public_instruction
     from mindie_bench.runner.profile_builder import knowledge_prompt
 
-    prompt = knowledge_prompt(profile) + (task_root / "instruction.md").read_text(encoding="utf-8")
+    prompt = knowledge_prompt(profile) + public_instruction(task_root)
     if remote:
         prompt += (
             f"\n\nWork on the isolated SSH endpoint bench-slot. "

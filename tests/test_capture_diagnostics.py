@@ -88,7 +88,7 @@ def test_budget_refusal_journals_zero_new_admission_with_settled_first_request(c
 
 
 @pytest.mark.parametrize("harness", ["codex", "claude-code", "kimi", "dsh"])
-def test_oracle_pass_without_native_completion_never_starts_c6(tmp_path, monkeypatch, harness):
+def test_oracle_pass_without_native_completion_never_starts_distillation(tmp_path, monkeypatch, harness):
     from mindie_bench.runner import trial_finalize
 
     driver = driver_for(harness)
@@ -126,3 +126,40 @@ def test_oracle_pass_without_native_completion_never_starts_c6(tmp_path, monkeyp
     assert auxiliary["capture"]["native_completed"] is False
     assert auxiliary["capture_model_calls"] == 0
     assert not profile.corpus.exists()
+
+
+def test_prompt_and_verified_seed_hash_include_only_public_edit_scope(case, monkeypatch):
+    from mindie_bench.evaluation.edit_scope import instruction_sha256, public_instruction
+    from mindie_bench.models import TaskSpec
+    from mindie_bench.runner import trial_finalize
+    from mindie_bench.runner.trial_preflight import build_agent_prompt
+
+    root = case["task"]
+    with (root / "task.toml").open("a") as spec:
+        spec.write('\n[edit_scope]\nfiles = ["public.py"]\nprefixes = ["tests/"]\n')
+    task = TaskSpec.load(root)
+    profile = SimpleNamespace(fingerprint={}, corpus=case["root"] / "projected")
+    text = public_instruction(root, task=task)
+    assert "public.py" in text and "tests/" in text and "module.py" not in text
+    for remote in (None, SimpleNamespace(path="/slot")):
+        prompt = build_agent_prompt(profile, root, remote=remote, devices=[0])
+        assert prompt.startswith(text) and "module.py" not in prompt
+
+    def capture(**kwargs):
+        assert kwargs["evidence"]["instruction_sha256"] == instruction_sha256(text)
+        assert "public.py" in kwargs["title"] and "module.py" not in kwargs["title"]
+        profile.corpus.mkdir()
+        return {"corpus_lint": {"status": "passed"}}
+
+    monkeypatch.setattr(trial_finalize, "capture_seed", capture)
+    config = case["config"]
+    config.groups[Group.G3] = GroupConfig()
+    trajectory = SimpleNamespace(
+        native_completed=True, native_error=None, public_messages=[{"role": "assistant", "text": "Done."}],
+    )
+    run_g3_capture(
+        task_root=root, task=task, config=config, group=Group.G3, status=TerminalStatus.PASS,
+        primary={"reward": 1, "resolved": True}, trajectory=trajectory, profile=profile,
+        workspace=case["repo"], driver=None, trial_dir=case["root"],
+        fingerprint={"benchmark_source_sha256": "source"}, knowledge_paths=[], auxiliary={}, errors=[],
+    )
