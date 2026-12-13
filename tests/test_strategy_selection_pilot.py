@@ -1,6 +1,6 @@
 """Section 4.7 & Section 16 conditional strategy selection pilot tests.
 
-Exercises committed public corpus units (`knowledge-vllm-ascend` + `knowledge-operators`),
+Exercises committed public corpus nodes,
 strict B vs C context isolation, shared-budget accounting, primary-verdict
 preservation under selector failure, and 36-cell A/B/C pilot comparisons.
 """
@@ -13,12 +13,7 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("mindie_knowledge")
-
 from mindie_bench.cli import main as cli_main
-from mindie_bench.evaluation.knowledge_tiered_support import (
-    build_strategy_navigation_cards as _strategy_cards,
-)
 from mindie_bench.evaluation.mechanism_replay import run_host_mechanism_replay
 from mindie_bench.evaluation.strategy_selection import (
     CANDIDATE_UNIT_IDS,
@@ -36,16 +31,10 @@ from mindie_bench.evaluation.strategy_selection import (
     verify_selector_isolation,
 )
 
-if _strategy_cards is None:
-    pytest.skip(
-        "installed mindie_knowledge predates build_strategy_navigation_cards",
-        allow_module_level=True,
-    )
-
 
 def _corpus_roots() -> list[Path]:
     root = Path(__file__).parent / "fixtures" / "strategy-corpora"
-    return [root / "knowledge-vllm-ascend", root / "knowledge-operators"]
+    return [root]
 
 
 @pytest.fixture(scope="module")
@@ -442,8 +431,6 @@ def test_cli_pilot_without_executor_reports_only_judged_selector_decisions(tmp_p
             "strategy-selection-pilot",
             "--corpus",
             str(roots[0]),
-            "--corpus",
-            str(roots[1]),
             "--repetitions",
             "2",
             "--output",
@@ -488,3 +475,67 @@ def test_cli_pilot_without_executor_reports_only_judged_selector_decisions(tmp_p
     assert selection["C_vs_B"]["selection_acceptable_delta"] > 0
     assert selection["C_vs_B"]["false_adoption_delta"] < 0
     assert CANDIDATE_UNIT_IDS[0] in json.dumps(report)
+
+
+@pytest.mark.tier0
+def test_pinned_navigation_resolves_only_the_exact_shared_closure(routing_index):
+    first = routing_index.nodes[CANDIDATE_UNIT_IDS[0]]
+    card, = routing_index.cards([first.id], conditions={})
+    assert card["match_status"] == "condition_unknown"
+    limit = card["closure_token_estimate"]
+    closure = routing_index.explain_closure([first.ref], token_budget=limit)
+    assert closure["usage"]["estimated_tokens"] == limit
+    assert closure["units"] == [{"id": first.id, "ref": first.ref, "content": first.body}]
+    assert {row["id"] for row in closure["requires"]}.issuperset(first.parents)
+    with pytest.raises(ValueError, match="token budget"):
+        routing_index.explain_closure([first.ref], token_budget=limit - 1)
+    with pytest.raises(ValueError, match="unresolved"):
+        routing_index.explain_closure([first.id + "@9999"], token_budget=limit)
+    with pytest.raises(ValueError, match="disjoint"):
+        load_combined_routing_index(_corpus_roots() * 2)
+
+
+@pytest.mark.tier0
+def test_navigation_rejects_cyclic_and_ambiguous_node_metadata(corpus):
+    root, _ = corpus
+    node = root / "nodes/fixture/unit-origin.md"
+    raw = node.read_text()
+    node.write_text(raw.replace("inherits_from: []", "inherits_from: [unit-origin]"))
+    with pytest.raises(ValueError, match="cyclic"):
+        load_combined_routing_index([root]).cards(["unit-origin"], conditions={})
+    node.write_text(raw.replace("revision: 1", "revision: 1\nrevision: 2"))
+    with pytest.raises(ValueError, match="duplicate"):
+        load_combined_routing_index([root])
+
+
+@pytest.mark.tier0
+def test_navigation_matches_observations_independent_of_judge_or_case_wording(routing_index):
+    def status(index, **observations):
+        card, = routing_index.cards([CANDIDATE_UNIT_IDS[index]], conditions=observations)
+        return card["match_status"]
+
+    assert status(1, affected_state=["ssm_state", "conv_state"]) == "condition_unknown"
+    assert status(1, affected_state=["conv_state", "conv_state"]) == "mismatch"
+    assert status(2, cann_versions="8.10.0") == "condition_unknown"
+    assert status(2, cann_versions="8.4.9") == "mismatch"
+    assert status(0, graph_mode="eager") == "mismatch"
+    assert status(0, **PILOT_CASES["S1-F1-trigger"].observed_conditions) == "matched"
+
+
+@pytest.mark.tier0
+def test_pareto_requires_measured_outcomes_and_a_baseline_floor():
+    from mindie_bench.evaluation.strategy_continuation_metrics import summarize_arm_pareto_and_cop
+
+    def summary(passed, seconds):
+        return {
+            "pass_rate": {"numerator": passed, "value": passed / 4},
+            "valid_cells": 4,
+            "total_wall_clock_sec": seconds,
+        }
+
+    arms = {"A": summary(2, 10), "B": summary(3, 9), "C": summary(1, 1)}
+    assert summarize_arm_pareto_and_cop(arms)["pareto_selection"]["frontier"] == ["B"]
+    arms["B"] = summary(4, None)
+    assert summarize_arm_pareto_and_cop(arms)["pareto_selection"]["frontier"] == ["A"]
+    del arms["A"]
+    assert summarize_arm_pareto_and_cop(arms)["pareto_selection"]["frontier"] == []

@@ -17,7 +17,7 @@ def test_live_gate_discovers_only_required_hosts(pytester: pytest.Pytester):
     }
     assert targets == {
         "test_live_a2_preflight_g0_artifacts_and_g1_lock_and_parallelism": {"a2_target"},
-        "test_live_a2_end_to_end_mechanism_replay_and_graded_repository": {"a2_target"},
+        "test_live_a2_preflight_and_offline_mechanism_snapshot_replay": {"a2_target"},
         "test_live_a3_dual_die_preflight_and_g0_artifacts": {"a3_target"},
         "test_live_a2_and_a3_strategy_selection_navigation_and_abc_cells": {"a2_target", "a3_target"},
     }

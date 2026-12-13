@@ -11,8 +11,6 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("mindie_knowledge")
-
 from mindie_bench.evaluation.strategy_selection import (
     PILOT_CASES,
     StrategyContinuationExecutor,
@@ -26,7 +24,7 @@ from mindie_bench.evaluation.strategy_selection import (
 from mindie_bench.models import SourceEnvironment
 
 CORPORA = Path(__file__).parent / "fixtures" / "strategy-corpora"
-ROOTS = [CORPORA / "knowledge-vllm-ascend", CORPORA / "knowledge-operators"]
+ROOTS = [CORPORA]
 
 
 @pytest.fixture(scope="module")

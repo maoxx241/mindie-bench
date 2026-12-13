@@ -12,108 +12,70 @@ through a host runner or static payload while capturing usage/latency.
 - Host runner wall time is measured with `perf_counter`; no timeout is imposed
   by this module and no locks are held.
 [Side-Effect Policy]
-- In-memory evaluation only; reads a supplied repository and never mutates it.
+- Reads two controller-supplied corpus snapshots without modifying either one.
 """
 
 from __future__ import annotations
 
 import hashlib
 import time
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from mindie_bench.corpus import read_corpus
 from mindie_bench.evaluation.mechanism_replay_cases import MechanismCase
+from mindie_bench.io import digest
 
 MAX_MERGED_BODY_BYTES = 8 * 1024
-SCHEMA = "mindie-bench-mechanism-replay/1"
+SCHEMA = "mindie-bench-mechanism-replay/2"
 
-def _m6_repository(decision, case, context):
-    actual = context.get("m6_repository")
-    if not actual:
-        return None, "no real GradedRepository revision evidence was supplied"
-    revision = decision.get("revision") or {}
-    previous_revision = revision.get("previous_revision", 1)
-    adds_valid = revision.get("adds_valid_branch") is True
-    expected_sha = revision.get("body_sha256", actual.get("current_body_sha256"))
-    checks = {
-        "revision_advanced": isinstance(actual.get("current_revision"), int)
-        and actual["current_revision"] == int(previous_revision) + 1,
-        "old_ref_removed": actual.get("old_ref_status") == "removed_or_superseded",
-        "old_conditions_retained": actual.get("old_conditions_retained") is True,
-        "new_branch_recalled": actual.get("new_branch_recalled") is True,
-        "old_conditions_recalled": actual.get("old_conditions_recalled") is True,
-        "active_unit_count_unchanged": isinstance(actual.get("active_units"), int)
-        and actual.get("active_units") == actual.get("before_active_units"),
-        "body_within_budget": isinstance(actual.get("current_body_bytes"), int)
-        and 0 < actual["current_body_bytes"] <= MAX_MERGED_BODY_BYTES,
-        "body_shrank": isinstance(actual.get("current_body_bytes"), int)
-        and isinstance(actual.get("before_body_bytes"), int)
-        and (actual["current_body_bytes"] < actual["before_body_bytes"] or adds_valid),
-        "body_sha_matches": bool(expected_sha) and actual.get("current_body_sha256") == expected_sha,
-        "complete_body_hash": actual.get("body_complete_hash_matches") is True,
+
+def _m6_corpus_revision(decision, case, context):
+    actual = context.get("m6_revision")
+    if actual is None:
+        return None, "no controller-supplied before/after corpus snapshots"
+    failed = sorted(name for name, passed in actual["checks"].items() if not passed)
+    return not failed, f"failed_snapshot_checks={failed}"
+
+
+def _m6_evidence(before_corpus: Path, after_corpus: Path, revision: Mapping) -> dict:
+    """Verify an isolated revision. This does not measure product retrieval or ingestion."""
+    before_corpus, after_corpus = before_corpus.resolve(), after_corpus.resolve()
+    before, after = read_corpus(before_corpus), read_corpus(after_corpus)
+    before_files = {
+        node.path.relative_to(before_corpus).as_posix(): node.sha256 for node in before.values()
     }
-    failed = sorted(name for name, passed in checks.items() if not passed)
-    return not failed, f"failed_repository_checks={failed}"
-
-
-
-
-def collect_m6_repository_evidence(
-    repository,
-    *,
-    unit_id: str,
-    old_conditions: Mapping,
-    new_query: str,
-    old_query: str,
-    previous_revision: int = 1,
-    before_body: str | None = None,
-    before_active_units: int | None = None,
-) -> dict[str, Any]:
-    """Read a real GradedRepository after U@1 -> U@2; never mutate it."""
-    from mindie_knowledge.materials.references import ReadReferenceError
-
-    current_ref = repository.ref(unit_id)
-    view = repository.explain(current_ref)
-    previous_ref = repository.ref(unit_id, previous_revision)
-    try:
-        repository.explain(previous_ref)
-        old_ref_status = "readable"
-    except ReadReferenceError:
-        old_ref_status = "removed_or_superseded"
-    current_body = view["content"]
-    new_result = repository.query(new_query, conditions=dict(old_conditions), limit=5,
-                                  token_budget=4096, include_unknown=True)
-    old_result = repository.query(old_query, conditions=dict(old_conditions), limit=5,
-                                  token_budget=4096, include_unknown=True)
-    def ids(payload):
-        return {
-            str(row["id"])
-            for bucket in ("results", "cards", "foundation_cards")
-            for row in payload.get(bucket, ())
-        }
-
-    current_bytes = len(current_body.encode("utf-8"))
-    before_bytes = len(before_body.encode("utf-8")) if before_body is not None else None
-    before_sha = hashlib.sha256(before_body.encode("utf-8")).hexdigest() if before_body else None
-    return {
-        "unit_id": unit_id,
-        "current_ref": current_ref,
-        "current_revision": view.get("revision"),
-        "previous_revision": previous_revision,
-        "current_body_bytes": current_bytes,
-        "current_body_sha256": hashlib.sha256(current_body.encode("utf-8")).hexdigest(),
-        "before_body_bytes": before_bytes,
-        "before_body_sha256": before_sha,
-        "before_active_units": before_active_units,
-        "active_units": len(repository._load().units),
-        "old_ref_status": old_ref_status,
-        "old_conditions_retained": view.get("frontmatter", {}).get("conditions")
-        == dict(old_conditions),
-        "new_branch_recalled": unit_id in ids(new_result),
-        "old_conditions_recalled": unit_id in ids(old_result),
-        "body_complete_hash_matches": before_sha is not None
-        and before_sha == hashlib.sha256(before_body.encode("utf-8")).hexdigest(),
-        "frontmatter_conditions": view.get("frontmatter", {}).get("conditions"),
+    after_files = {
+        node.path.relative_to(after_corpus).as_posix(): node.sha256 for node in after.values()
     }
+    uid = revision.get("target_unit_id")
+    checks = {"same_unit_ids": before.keys() == after.keys(),
+              "target_present": isinstance(uid, str) and uid in before and uid in after}
+    actual = {"checks": checks, "before_nodes_sha256": digest(before_files),
+              "after_nodes_sha256": digest(after_files), "before_active_units": len(before),
+              "active_units": len(after)}
+    if not checks["target_present"]:
+        return actual
+    old, new = before[uid], after[uid]
+    old_body, new_body = old.body.encode(), new.body.encode()
+    actual.update(
+        unit_id=uid, previous_revision=old.revision, current_revision=new.revision,
+        before_body_bytes=len(old_body), current_body_bytes=len(new_body),
+        before_body_sha256=hashlib.sha256(old_body).hexdigest(),
+        current_body_sha256=hashlib.sha256(new_body).hexdigest(),
+    )
+    previous = revision.get("previous_revision")
+    changed = {path for path in before_files.keys() | after_files.keys()
+               if before_files.get(path) != after_files.get(path)}
+    checks.update(
+        only_target_changed=changed == {old.path.relative_to(before_corpus).as_posix()},
+        revision_advanced=type(previous) is int and previous == old.revision == 1 and new.revision == 2,
+        conditions_retained=old.conditions == new.conditions == revision.get("old_conditions"),
+        inheritance_retained=old.parents == new.parents,
+        body_compacted=0 < len(new_body) < len(old_body) and len(new_body) <= MAX_MERGED_BODY_BYTES,
+        body_sha_matches=actual["current_body_sha256"] == revision.get("body_sha256", actual["current_body_sha256"]),
+    )
+    return actual
 
 
 # --------------------------------------------------------------- public evaluator
@@ -123,8 +85,8 @@ def evaluate_mechanism_replay(
     case: str | MechanismCase,
     decision: Mapping,
     *,
-    repository=None,
-    revision_context: Mapping | None = None,
+    before_corpus: Path | None = None,
+    after_corpus: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate a structured decision without exposing post-decision material."""
     from mindie_bench.evaluation.mechanism_replay import (
@@ -140,22 +102,10 @@ def evaluate_mechanism_replay(
     prompt = prepare_learner_prompt_view(selected)
     leak_report = verify_prompt_isolation(prompt, selected)
     context: dict[str, Any] = {}
-    if selected.case_id == "M6-01" and repository is not None:
-        revision = decision.get("revision") or {}
-        required = ("target_unit_id", "old_conditions", "new_branch_query", "old_query")
-        missing = [key for key in required if key not in revision]
-        if not missing:
-            before = revision_context or {}
-            context["m6_repository"] = collect_m6_repository_evidence(
-                repository,
-                unit_id=revision["target_unit_id"],
-                old_conditions=before.get("before_conditions") or revision["old_conditions"],
-                new_query=revision["new_branch_query"],
-                old_query=revision["old_query"],
-                previous_revision=int(revision.get("previous_revision", 1)),
-                before_body=before.get("before_body"),
-                before_active_units=before.get("before_active_units"),
-            )
+    if before_corpus is not None or after_corpus is not None:
+        if selected.case_id != "M6-01" or before_corpus is None or after_corpus is None:
+            raise ValueError("only M6-01 accepts a pair of before/after corpus snapshots")
+        context["m6_revision"] = _m6_evidence(before_corpus, after_corpus, decision.get("revision") or {})
     criteria = []
     allowed = selected.private_judge.get("allowed_actions", ())
     action = decision.get("action")
@@ -188,6 +138,7 @@ def evaluate_mechanism_replay(
         state = "completed"
     return {
         "schema_version": SCHEMA,
+        **context,
         "case_id": selected.case_id,
         "state": state,
         "accepted": state == "completed",
@@ -206,8 +157,8 @@ def run_host_mechanism_replay(
     *,
     runner: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
     decision_payload: Mapping[str, Any] | None = None,
-    repository=None,
-    revision_context: Mapping[str, Any] | None = None,
+    before_corpus: Path | None = None,
+    after_corpus: Path | None = None,
 ) -> dict[str, Any]:
     """Execute a mechanism replay case via a host runner or decision payload and capture metrics."""
     from mindie_bench.evaluation.mechanism_replay import (
@@ -230,8 +181,8 @@ def run_host_mechanism_replay(
     report = evaluate_mechanism_replay(
         selected,
         decision,
-        repository=repository,
-        revision_context=revision_context,
+        before_corpus=before_corpus,
+        after_corpus=after_corpus,
     )
     raw_prompt_tokens = metrics.get("prompt_tokens")
     raw_completion_tokens = metrics.get("completion_tokens")

@@ -1,20 +1,21 @@
-# [Role] Reads native local packages and the published knowledge feed contract.
-# [Invariants] Fail closed: missing or uncertain evidence is never reported as success.
-# [Timeouts & Locks] Callers bound external waits; no unbounded process or lock wait is owned here.
-# [Side-Effect Policy] Writes only explicitly owned artifacts; no network or host user-directory mutation.
+"""Read the unified Agent corpus for offline selection, replay and mining.
 
-"""Explicit readers for native local packages and the published feed contract."""
-
+[Role] Project the current manifest and Markdown nodes without starting an Agent.
+[Invariants] Node identity, revision, contents and digests come from the same bytes.
+[Timeouts & Locks] Bounded local reads. No external process or lock.
+[Side-Effect Policy] Read-only. No import of product internals or private services.
+"""
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
 
-class UniqueLoader(yaml.SafeLoader):
+class UniqueLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
     pass
 
 
@@ -22,8 +23,8 @@ def unique_mapping(loader, node, deep=False):
     result = {}
     for key, value in node.value:
         name = loader.construct_object(key, deep=deep)
-        if name in result:
-            raise ValueError(f"duplicate YAML frontmatter key: {name}")
+        if not isinstance(name, str) or name in result:
+            raise ValueError(f"invalid or duplicate YAML frontmatter key: {name}")
         result[name] = loader.construct_object(value, deep=deep)
     return result
 
@@ -31,72 +32,110 @@ def unique_mapping(loader, node, deep=False):
 UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, unique_mapping)
 
 
-def frontmatter(path: Path) -> dict:
-    text = path.read_text(encoding="utf-8")
-    parts = text.split("---\n", 2)
-    if len(parts) != 3 or parts[0]:
-        raise ValueError(f"missing explicit frontmatter: {path}")
-    header = yaml.load(parts[1], Loader=UniqueLoader)
-    if not isinstance(header, dict):
-        raise ValueError(f"invalid frontmatter object: {path}")
-    return header
-
-
 @dataclass(frozen=True)
-class Package:
-    layout: str
-    navigation: Path
-    blocks: list[Path]
+class CorpusNode:
+    path: Path
+    sha256: str
+    id: str
+    revision: int
     title: str
-    source_status: str
+    conditions: dict[str, object]
+    keywords: tuple[str, ...]
+    parents: tuple[str, ...]
+    body: str
+
+    @property
+    def ref(self) -> str:
+        return f"{self.id}@{self.revision}"
 
 
-def read_package(root: Path) -> Package:
-    local, public = root / "PACKAGE.md", root / "index.md"
-    if local.is_file() == public.is_file():
-        raise ValueError(f"package must have exactly one recognized navigation format: {root.name}")
-    if local.is_file():
-        blocks = sorted((root / "materials").glob("*.md"))
-        if not blocks:
-            raise ValueError(f"local package has no material blocks: {root.name}")
-        title = next(
-            (
-                line.lstrip("# ").strip()
-                for line in local.read_text(encoding="utf-8").splitlines()
-                if line.startswith("#")
-            ),
-            root.name,
-        )
-        return Package("local-package-materials", local, blocks, title, "unspecified")
-    header = frontmatter(public)
+FORMAT = {
+    "schema": "mindie-corpus/3",
+    "unit_schema": "mindie-graded-unit/1",
+    "nodes_dir": "nodes",
+    "vocab_dir": "vocab",
+    "evidence_dir": "evidence",
+}
+
+
+def manifest(source: Path) -> dict:
+    path = source / "corpus-manifest.json"
+    if not path.is_file() or path.is_symlink() or (source / "nodes").is_symlink():
+        raise ValueError("a regular mindie-corpus/3 manifest and nodes tree are required")
+    data = json.loads(path.read_bytes())
     if (
-        header.get("schema") != "mindie-material-task/1"
-        or header.get("task_id") != root.name
-        or header.get("status") not in {"pending", "incomplete", "complete", "failed", "uncertain"}
+        not isinstance(data, dict)
+        or not FORMAT.items() <= data.items()
+        or not isinstance(data.get("corpus_version"), str)
+        or not data["corpus_version"].strip()
+        or not (source / "nodes").is_dir()
     ):
-        raise ValueError(f"invalid published task contract: {root.name}")
-    descriptors = header.get("blocks")
-    if not isinstance(descriptors, list) or not descriptors:
-        raise ValueError(f"published package has no block descriptors: {root.name}")
-    identities = [row["block_id"] for row in descriptors]
-    if len(set(identities)) != len(identities):
-        raise ValueError("duplicate published block IDs")
-    declared = {str(identity) + ".md" for identity in identities}
-    actual = {path.name for path in (root / "blocks").iterdir()}
-    if declared != actual:
-        raise ValueError(f"published block inventory mismatch: {root.name}")
-    blocks = []
-    for row in descriptors:
-        path = root / "blocks" / (row["block_id"] + ".md")
-        if not path.resolve().is_relative_to(root.resolve()):
-            raise ValueError("published block path escapes package")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != row["sha256"]:
-            raise ValueError(f"published block hash mismatch: {root.name}/{path.name}")
-        block = frontmatter(path)
-        if block.get("schema") != "mindie-material-block/1" or block.get("block_id") != row["block_id"]:
-            raise ValueError("published block identity mismatch")
-        blocks.append(path)
-    entry = header.get("entry", {})
-    if entry.get("schema") != "mindie-entry/3" or entry.get("entry_id") != root.name:
-        raise ValueError("published entry identity mismatch")
-    return Package("published-index-blocks", public, blocks, entry["title"], header["status"])
+        raise ValueError("invalid mindie-corpus/3 manifest or nodes directory")
+    return dict(FORMAT, corpus_version=data["corpus_version"])
+
+
+def _records(source: Path) -> dict[str, tuple[Path, dict, bytes, str]]:
+    """The SDK validates content. The projection owns path, ID and dependency checks."""
+    from mindie_bench.evaluation.unified_knowledge import pinned_unit
+
+    manifest(source)
+    selected = {}
+    for path in sorted((source / "nodes").rglob("*")):
+        if path.is_symlink():
+            raise ValueError("knowledge nodes must not contain symlinks")
+        if path.is_dir():
+            continue
+        if not path.is_file() or not path.match("unit-*.md"):
+            raise ValueError("knowledge nodes accept unit Markdown only, never cached indexes")
+        if path.stat().st_size > 262144:
+            raise ValueError("knowledge unit exceeds the SDK byte limit")
+        content = path.read_bytes()
+        raw = content.decode("utf-8").replace("\r\n", "\n")
+        if not raw.startswith("---\n") or "\n---\n" not in raw:
+            raise ValueError("knowledge unit requires authoritative frontmatter")
+        frontmatter, body = raw[4:].split("\n---\n", 1)
+        metadata = yaml.load(frontmatter, Loader=UniqueLoader)
+        if not isinstance(metadata, dict) or metadata.get("schema") != FORMAT["unit_schema"]:
+            raise ValueError("invalid knowledge unit metadata")
+        identity, revision = metadata.get("id"), metadata.get("revision")
+        node = path.parent.relative_to(source / "nodes").as_posix()
+        if (
+            type(revision) is not int or identity != path.stem
+            or pinned_unit(f"mindie://{node}/{identity}@{revision}") is None
+            or identity in selected
+        ):
+            raise ValueError("knowledge unit path, identity or revision is invalid or duplicated")
+        parents = metadata.get("inherits_from", [])
+        if not isinstance(parents, list) or not all(isinstance(ref, str) for ref in parents):
+            raise ValueError("knowledge unit must have explicit parent identities")
+        selected[identity] = (path, metadata, content, body)
+    if any(
+        ref not in selected for _, meta, _, _ in selected.values() for ref in meta.get("inherits_from", [])
+    ):
+        raise ValueError("knowledge unit inherits from an absent parent")
+    return selected
+
+
+def units(source: Path) -> dict[str, tuple[Path, dict]]:
+    return {uid: (path, metadata) for uid, (path, metadata, _, _) in _records(source).items()}
+
+
+def read_corpus(root: Path) -> dict[str, CorpusNode]:
+    result = {}
+    for uid, (path, meta, content, body) in _records(root.resolve(strict=True)).items():
+        if (
+            not isinstance(meta.get("title"), str) or not meta["title"].strip()
+            or not body.strip() or not isinstance(meta.get("conditions"), dict)
+            or not isinstance(meta.get("triggers"), dict)
+        ):
+            raise ValueError(f"invalid corpus node: {uid}")
+        keywords = meta["triggers"].get("keywords")
+        if not isinstance(keywords, list) or not all(isinstance(k, str) and k for k in keywords):
+            raise ValueError(f"invalid keywords: {uid}")
+        result[uid] = CorpusNode(
+            path, hashlib.sha256(content).hexdigest(), uid, meta["revision"], meta["title"],
+            meta["conditions"], tuple(keywords), tuple(meta.get("inherits_from", ())), body,
+        )
+    if not result:
+        raise ValueError("corpus contained no nodes")
+    return result

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from mindie_bench.mining.knowledge_to_task import compile_recipe
+from mindie_bench.mining.knowledge_to_task import compile_recipe, mine_knowledge
 from mindie_bench.models import TaskSpec
 from mindie_bench.runner.soundness import check_soundness
 
@@ -19,12 +19,12 @@ def recipe(case, corpus, tmp_path):
     source, commit = corpus
     root = tmp_path / "recipe"
     root.mkdir()
-    block = source / "tasks/origin/materials/0001.md"
+    block = source / "nodes/fixture/unit-origin.md"
     spec = case["spec"].model_dump(exclude_none=True)
     spec["task"]["evidence"] = "candidate"
     spec["mindie_knowledge"].update(
         knowledge_gradient="near_exact",
-        same_origin_task_hashes=["origin"],
+        same_origin_task_hashes=["unit-origin"],
         analogical_task_hashes=[],
     )
     assets = {
@@ -46,15 +46,15 @@ def recipe(case, corpus, tmp_path):
         path.write_text(text, encoding="utf-8", newline="\n")
         descriptors[name] = {"path": "assets/" + name, "sha256": sha(path.read_bytes())}
     manifest = {
-        "schema": "mindie-bench-l2-recipe/1",
+        "schema": "mindie-bench-l2-recipe/2",
         "corpus_commit": commit,
         "task_spec": spec,
         "source_files_sha256": {"module.py": sha((case["repo"] / "module.py").read_bytes())},
         "assets": descriptors,
         "knowledge_evidence": [
             {
-                "package_id": "origin",
-                "block_id": "0001",
+                "node_id": "unit-origin",
+                "revision": 1,
                 "sha256": sha(block.read_bytes()),
                 "relation": "same_origin",
                 "supporting_text": "NPU error; pytest failed then fixed.",
@@ -107,7 +107,7 @@ def test_real_source_gold_execution_and_exact_proof_can_compile_verified_copy(re
         compile_recipe(recipe[3], recipe[1], copied)
 
 
-@pytest.mark.parametrize("kind", ["asset", "source", "corpus", "interpreter", "quote", "block"])
+@pytest.mark.parametrize("kind", ["asset", "source", "corpus", "interpreter", "quote", "node", "revision", "header_only", "schema"])
 def test_tampered_input_is_rejected_without_inventing_a_task(recipe, tmp_path, kind):
     data = recipe[2]
     if kind == "asset":
@@ -120,10 +120,16 @@ def test_tampered_input_is_rejected_without_inventing_a_task(recipe, tmp_path, k
         data["runtime"]["python_binary_sha256"] = "0" * 64
     elif kind == "quote":
         data["knowledge_evidence"][0]["supporting_text"] = "No such support in the body."
-    elif kind == "block":
-        (recipe[3] / "tasks/origin/materials/0001.md").write_text("changed source body")
+    elif kind == "header_only":
+        data["knowledge_evidence"][0]["supporting_text"] = "Synthetic ACLGraph replay origin"
+    elif kind == "revision":
+        data["knowledge_evidence"][0]["revision"] = True
+    elif kind == "schema":
+        data["schema"] = "mindie-bench-l2-recipe/1"
+    elif kind == "node":
+        (recipe[3] / "nodes/fixture/unit-origin.md").write_text("changed source body")
         data["knowledge_evidence"][0]["sha256"] = sha(
-            (recipe[3] / "tasks/origin/materials/0001.md").read_bytes()
+            (recipe[3] / "nodes/fixture/unit-origin.md").read_bytes()
         )
     save(recipe)
     output = tmp_path / "rejected"
@@ -149,12 +155,17 @@ def test_no_hit_requires_a_frozen_explicit_scope_not_keyword_search_absence(reci
     with pytest.raises(ValueError, match="completely judged"):
         compile_recipe(recipe[3], recipe[1], tmp_path / "invalid-no-hit")
     data["knowledge_condition"].update(
-        scope_commit=data["corpus_commit"], scope_package_ids=[], scope_complete_judgement=True
+        scope_commit=data["corpus_commit"], scope_node_ids=[], scope_complete_judgement=True
     )
     save(recipe)
-    result = compile_recipe(recipe[3], recipe[1], tmp_path / "declared-empty-scope")
+    with pytest.raises(ValueError, match="completely judged"):
+        compile_recipe(recipe[3], recipe[1], tmp_path / "declared-empty-scope")
+    scope = ["unit-origin", "unit-stale", "unit-analogy"]
+    data["knowledge_condition"]["scope_node_ids"] = scope
+    save(recipe)
+    result = compile_recipe(recipe[3], recipe[1], tmp_path / "judged-scope")
     assert result["evidence"] == "candidate"
-    assert result["knowledge_condition"]["scope_package_ids"] == []
+    assert result["knowledge_condition"]["scope_node_ids"] == scope
 
 
 def test_unknown_or_unbound_proof_is_preserved_as_failure_not_promoted(recipe, tmp_path):
@@ -172,3 +183,29 @@ def test_unknown_or_unbound_proof_is_preserved_as_failure_not_promoted(recipe, t
     assert not (output / "soundness_receipt.json").exists()
     with pytest.raises(ValueError, match="no soundness receipt"):
         TaskSpec.load(output)
+
+def test_mining_binds_nodes_at_the_unified_repo_subdirectory(corpus, tmp_path):
+    from conftest import git
+
+    source, _ = corpus
+    subdir = source / "corpora"
+    subdir.mkdir()
+    for path in ("nodes", "corpus-manifest.json"):
+        git(source, "mv", path, "corpora")
+    git(source, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "commit", "-qm", "unified corpus")
+    rows = mine_knowledge(subdir, tmp_path / "output", limit=2)
+    assert len(rows) == 2
+    for row in rows:
+        assert row["revision"] == 1 and row["node_id"] == Path(row["path"]).stem
+        assert row["sha256"] == sha((subdir / row["path"]).read_bytes())
+        assert row["source_commit"] == git(source, "rev-parse", "HEAD")
+
+
+def test_mining_rejects_ignored_extra_node(corpus, tmp_path):
+    source, _ = corpus
+    extra = source / "nodes/fixture/unit-extra.md"
+    extra.write_text((extra.parent / "unit-origin.md").read_text().replace("unit-origin", "unit-extra"))
+    (source / ".git/info/exclude").write_text("unit-extra.md\n")
+    with pytest.raises(ValueError, match="inventory differs"):
+        mine_knowledge(source, tmp_path / "output")
