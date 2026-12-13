@@ -9,9 +9,9 @@ import pytest
 from conftest import noop_true
 from test_parallel_matrix import configure, make_task
 
+from mindie_bench.corpus import units
 from mindie_bench.models import Group, GroupConfig, MCPServer, TerminalStatus
 from mindie_bench.runner import orchestrator
-from mindie_bench.runner.graded_view import units
 
 
 def runtime(case, corpus):

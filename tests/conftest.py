@@ -192,7 +192,7 @@ def _case_source_template(tmp_path_factory):
 def _corpus_source_template(tmp_path_factory):
     root = tmp_path_factory.mktemp("corpus-source-template") / "corpus-source"
     root.mkdir()
-    from mindie_bench.runner.graded_view import FORMAT
+    from mindie_bench.corpus import FORMAT
 
     (root / "corpus-manifest.json").write_text(json.dumps(dict(FORMAT, corpus_version="0.1.0")))
     (root / "nodes/fixture").mkdir(parents=True)

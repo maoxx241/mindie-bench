@@ -8,10 +8,10 @@ import subprocess
 import time
 from pathlib import Path
 
+from mindie_bench.corpus import units
 from mindie_bench.evaluation.unified_knowledge import pinned_unit
 from mindie_bench.integrations import unified_capture
 from mindie_bench.io import sha256_file
-from mindie_bench.runner.graded_view import units
 from mindie_bench.runner.host_platform import subprocess_window_kwargs
 from mindie_bench.runner.sandbox import native_command
 

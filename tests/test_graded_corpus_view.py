@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from mindie_bench.runner.graded_view import units
+from mindie_bench.corpus import units
 from mindie_bench.runner.profile_builder import filtered_corpus
 
 
