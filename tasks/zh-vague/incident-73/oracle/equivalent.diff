@@ -1,0 +1,90 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+@@ -975,7 +975,7 @@
+         block_size_scale = tensor_num_blocks // self.num_blocks
+         block_len = cache[0].numel() * cache.element_size() * block_size_scale
+         block_stride = cache.stride(0) * cache.element_size() * block_size_scale
+-        region_len = (self.num_blocks - 1) * block_stride + block_len if self.num_blocks else 0
++        region_len = (tensor_num_blocks - 1) * cache.stride(0) * cache.element_size() + block_len // block_size_scale
+         return block_len, block_stride, region_len, block_size_scale
+
+     @staticmethod
+@@ -1028,6 +1028,7 @@
+         return per_layer * n_global
+
+     def _infer_cache_group_metadata(self, group_id: int, layer_names: list[str]):
++        page_windows = []
+         group_addrs: list[int] = []
+         group_block_lens: list[int] = []
+         group_block_strides: list[int] = []
+@@ -1046,17 +1047,19 @@
+             for layer_name in sorted(layer_names_by_physical[phys]):
+                 cache_or_caches = self.kv_caches[layer_name]
+                 for cache in self._as_cache_tuple(cache_or_caches):
+-                    base_addr = cache.data_ptr()
+-                    block_len, block_stride, _, _ = self._get_cache_block_metadata(cache)
+-                    group_addrs.append(base_addr)
+-                    group_block_lens.append(block_len)
+-                    group_block_strides.append(block_stride)
++                    size, stride, _, count = self._get_cache_block_metadata(cache)
++                    for page in range(count):
++                        group_addrs.append(cache.data_ptr() + page * (stride // count))
++                        group_block_lens.append(size // count)
++                        group_block_strides.append(stride)
++                        page_windows.append((page, count))
+             layer_cache_entry_offsets.append(len(group_addrs))
+         self.group_kv_caches_base_addr[group_id] = group_addrs
+         self.group_block_len[group_id] = group_block_lens
+         self.group_block_stride[group_id] = group_block_strides
+         self.group_layer_cache_entry_offsets[group_id] = layer_cache_entry_offsets
+         self.group_num_layers[group_id] = len(layer_names_by_physical)
++        self.token_database.windows[group_id] = page_windows
+
+     def _align_kv_ptrs(self, registered_regions: dict[int, tuple[int, int]]):
+         """
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metadata.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metadata.py
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metadata.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metadata.py
+@@ -345,6 +345,7 @@
+         self.block_size = block_size
+         self.group_kv_caches_base_addr: dict[int, list[int]] = {}
+         self.group_block_len: dict[int, list[int]] = {}
++        self.windows = {}
+         self.group_block_stride: dict[int, list[int]] = {}
+         self.group_layer_cache_entry_offsets: dict[int, list[int]] = {}
+         self.group_cache_families: dict[str, dict[int, str]] = {
+@@ -520,17 +521,23 @@
+         size_list: list[int] = []
+         group_addrs, group_block_len, group_block_stride = self._get_group_buffers(0)
+         num_layers = self.group_num_layers.get("kv", {}).get(0, 1)
+-        entries_per_layer = len(group_addrs) // num_layers if num_layers else 0
+-        if layer_id >= num_layers or entries_per_layer == 0:
++        if not 0 <= layer_id < num_layers:
+             return [], [], 0
+-        start_idx = layer_id * entries_per_layer
+-        for i in range(entries_per_layer):
+-            idx = start_idx + i
+-            block_stride = group_block_stride[idx] if group_block_stride else group_block_len[idx]
+-            addr = group_addrs[idx] + block_id * block_stride
+-            size = int(group_block_len[idx] / group_block_size * (end - start))
+-            addr_list.append(addr)
+-            size_list.append(size)
++        offsets = self.group_layer_cache_entry_offsets.get(0)
++        if offsets is None:
++            offsets = [i * (len(group_addrs) // num_layers) for i in range(num_layers + 1)]
++        for slot in range(offsets[layer_id], offsets[layer_id + 1]):
++            page, count = self.windows[0][slot] if 0 in self.windows else (0, 1)
++            span = group_block_size // count
++            first = block_idx * group_block_size + page * span
++            left = max(0, start - first)
++            right = min(span, end - first)
++            if right > left:
++                stride = (group_block_stride or group_block_len)[slot]
++                base = group_addrs[slot] + block_id * stride
++                per_token = group_block_len[slot] // span
++                addr_list.append(base + left * per_token)
++                size_list.append((right - left) * per_token)
+         return addr_list, size_list, block_id
+
+     def _iter_token_chunks(

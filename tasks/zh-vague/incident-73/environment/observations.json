@@ -1,0 +1,17 @@
+{
+  "source": "同一进程内重放的单层注意力样本，CPU，单请求，关闭采样，每组独立启动",
+  "model": {"attention": "MLA", "dtype": "bfloat16", "kv_lora_rank": 512, "qk_rope_head_dim": 64, "tp": 1},
+  "runtime": {"kv_connector": "AscendStoreConnector", "kernel_block_size": 128, "num_blocks": 2, "prefix_caching": true},
+  "input": {
+    "tokens": "t 从 0 起，连续位置，长度等于 block_size",
+    "query": "全零，区间内各行权重相同",
+    "value": "第 0 列为 1 + floor(t / 128)",
+    "readout": "在给定的左闭右开区间内，对第 0 列做 FP32 均值，保留 6 位小数"
+  },
+  "runs": [
+    {"block_size": 128, "layerwise": false, "interval": [0, 128], "cold": 1.0, "reuse": 1.0},
+    {"block_size": 384, "layerwise": false, "interval": [0, 384], "cold": 2.0, "reuse": 1.75},
+    {"block_size": 384, "layerwise": true, "interval": [160, 288], "cold": 2.25, "reuse": 0.0},
+    {"block_size": 5760, "layerwise": true, "interval": [0, 5760], "cold": 23.0, "reuse": 18.222221}
+  ]
+}
