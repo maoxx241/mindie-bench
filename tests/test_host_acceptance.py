@@ -63,7 +63,7 @@ while line := src.readline():
                                     "revision":1 if fault!="revision" else 2,"body":"verified body"}],ready_to_apply=False)
                 if fault == "spill":
                     data.update(truncated=True, spill={"path":"/private/never-export"})
-                    del data["units"][0]["body"]
+                    data["units"] = [{"ref":ref,"ready_to_apply":False}]
             else:
                 raise AssertionError("unexpected active remote operation")
         result["content"] = [{"type":"text","text":json.dumps(data)}]

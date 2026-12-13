@@ -1,5 +1,6 @@
 """Exercise current kb_* tools through the same private stdio relay used by native trials."""
 
+import hashlib
 import json
 import os
 import platform
@@ -26,6 +27,39 @@ from mindie_bench.runner.profile_builder import bind_mcp_transport
 from mindie_bench.scorer.metrics import trajectory_metrics
 
 
+def _assert_private_spill(profile, call, reply, pin, prerequisites):
+    """Compare the actual upstream receipt, private artifact and foreground bytes."""
+    log = profile.private_root / "mcp" / call["session_id"] / "protocol.jsonl"
+    frames = {
+        event["direction"]: event["frame"]
+        for event in map(json.loads, log.read_bytes().splitlines())
+        if event["frame"].get("id") == call["request_id"]
+    }
+    assert frames["projected_response"] == reply
+    assert hashlib.sha256(json.dumps(reply).encode()).hexdigest() == call["delivered_sha256"]
+    upstream = frames["response"]["result"]
+    assert upstream["isError"] is False and delivered_explain_refs(upstream) == (None, False)
+    raw = json.loads(upstream["content"][0]["text"])
+    assert raw["ready_to_apply"] is False and raw["truncated"] is True
+    assert raw["units"] == [{"ref": pin, "ready_to_apply": False}]
+    assert raw["requires"] == [{"ref": ref, "ready_to_apply": False} for ref in prerequisites]
+    assert raw["known_ref_hits"] == []
+    spill = raw["spill"]
+    path = Path(spill["path"])
+    assert str(path) == raw["full_output_path"] and path.resolve().is_relative_to(profile.private_root.resolve())
+    contents = path.read_bytes()
+    assert len(contents) == spill["bytes"] > spill["threshold_bytes"]
+    assert hashlib.sha256(contents).hexdigest() == spill["sha256"]
+    saved = json.loads(contents)
+    assert saved["op_id"] == raw["op_id"] and saved["units"][0]["ref"] == pin
+    assert [row["ref"] for row in saved["requires"]] == prerequisites
+    public = json.dumps(reply)
+    for private in (str(profile.private_root), str(path), "full_output_path", "/spills/", "body",
+                    "ephemeral_spill", "structuredContent", "structured_content", spill["sha256"]):
+        assert private not in public
+    return saved
+
+
 @pytest.mark.parametrize("host", ["codex", "agy", "dsh"])
 def test_unified_agent_private_knowledge(case, corpus, host):
     checkout = os.environ.get("MINDIE_BENCH_TEST_AGENT_ROOT")
@@ -45,12 +79,11 @@ def test_unified_agent_private_knowledge(case, corpus, host):
         / "unit-ascend-fused-infer-attention-and-flash-mla-c8-sop.md"
     )
     common = source / "nodes/operators/_common"
-    for entry in (
-        unit,
-        large,
+    dependencies = (
         common / "unit-ascend-910b-a3-memory-alignment-and-tiling-axioms.md",
         common / "unit-ascend-a5-950-ub-l1-cube-vector-architecture-axioms.md",
-    ):
+    )
+    for entry in (unit, large, *dependencies):
         selected = feed / entry.relative_to(source)
         selected.parent.mkdir(parents=True, exist_ok=True)
         selected.write_bytes(entry.read_bytes())
@@ -117,21 +150,54 @@ def test_unified_agent_private_knowledge(case, corpus, host):
             reply = call(8, "kb_explain", refs=[pin], intent="reference")
             preview = unified_preview("kb_explain", reply["result"])
             assert preview and preview["units"] == [{"ref": pin, "unit_id": large.stem}]
+            assert preview["ready_to_apply"] is False and "kb_explain" in preview["continuation_hint"]
+            assert preview["requires"] == [
+                {"ref": f"mindie://operators/_common/{dep.stem}@{rev}", "unit_id": dep.stem}
+                for dep, rev in zip(dependencies, (3, 1), strict=True)
+            ]
+            assert json.loads(reply["result"]["content"][0]["text"]) == preview
             assert delivered_explain_refs(reply["result"]) == (None, False)
-            for private in (str(profile.private_root), "full_output_path", "/spills/", "body"):
-                assert private not in json.dumps(reply)
+            interim = summarize_broker_knowledge(journal, preflight_finished_monotonic_sec=boundary)
+            initial = observe_strategy_adoption(candidate_ids=[large.stem], broker_knowledge=interim)
+            assert initial["loaded_strategy_refs"] == [] and not initial["loading_observation_complete"]
+            refs = [entry["ref"] for entry in preview["requires"]]
+            saved = _assert_private_spill(profile, interim["calls"][-1], reply, pin, refs)
+
+            # Recover using only foreground refs. The preview must not deduplicate unread bodies.
+            deps = call(9, "kb_explain", refs=refs, intent="reference")["result"]
+            supplied = unified_result("kb_explain", deps)
+            assert supplied and supplied["known_ref_hits"] == [] and supplied["requires"] == []
+            assert [r["ref"] for r in supplied["units"]] == refs
+            for row, dep, stored in zip(supplied["units"], dependencies, saved["requires"], strict=True):
+                assert row["body"] == stored["body"]
+                assert row["body"].strip() == dep.read_text().split("\n---\n", 1)[1].strip()
+            recovered = call(10, "kb_explain", refs=[pin], intent="reference")["result"]
+            payload = unified_result("kb_explain", recovered)
+            assert payload and payload["known_ref_hits"] == refs and payload["requires"] == []
+            [target] = payload["units"]
+            assert target["ref"] == pin and target["body"] == saved["units"][0]["body"]
+            assert target["body"].strip() == large.read_text().split("\n---\n", 1)[1].strip()
+            assert delivered_explain_refs(recovered) == ([f"{large.stem}@2"], True)
         finally:
             stop_front(front)
     summary = summarize_broker_knowledge(journal, preflight_finished_monotonic_sec=boundary)
     assert summary["preflight"]["completed_calls"] == 2
-    assert (summary["query_count"], summary["explain_count"]) == (2, 3)
-    assert [c["is_error"] for c in summary["calls"]] == [True, False, False, True, False]
+    assert (summary["query_count"], summary["explain_count"]) == (2, 5)
+    assert summary["admitted_calls"] == summary["completed_calls"] == 7
+    assert (summary["successful_calls"], summary["failed_calls"], summary["incomplete_calls"]) == (5, 2, 0)
+    assert [c["is_error"] for c in summary["calls"]] == [True, False, False, True, False, False, False]
     assert summary["preview_calls"] == 1
-    bounded = summary["calls"][-1]
+    bounded, prerequisites, final = summary["calls"][-3:]
     assert bounded["delivery"] == "preview" and bounded["loaded_refs"] == []
     assert not bounded["refs_complete"] and bounded["response_sha256"] != bounded["delivered_sha256"]
+    assert prerequisites["loaded_refs"] == [ref.rsplit("/", 1)[1] for ref in refs]
+    assert final["loaded_refs"] == bounded["requested_refs"] == [f"{large.stem}@2"]
+    for complete in (prerequisites, final):
+        assert complete["delivery"] == "complete" and complete["refs_complete"]
+        assert complete["response_sha256"] == complete["delivered_sha256"]
     adoption = observe_strategy_adoption(candidate_ids=[large.stem], broker_knowledge=summary)
-    assert adoption["loaded_strategy_refs"] == [] and not adoption["loading_observation_complete"]
+    assert adoption["loaded_strategy_refs"] == [f"{large.stem}@2"]
+    assert not adoption["loading_observation_complete"] and adoption["applied_strategy_refs"] is None
     read = summary["calls"][2]
     assert read["requested_refs"] == read["loaded_refs"] == [card["ref"].rsplit("/", 1)[1]]
     assert read["refs_complete"] and read["requested_refs_complete"]
@@ -194,7 +260,8 @@ def test_probe_requires_both_unified_tools_and_rejects_legacy_aliases():
 
 
 @pytest.mark.parametrize("host", ["codex", "dsh"])
-def test_native_knowledge_observations_do_not_promote_delivery_to_adoption(case, host):
+@pytest.mark.parametrize("preview", [False, True])
+def test_native_knowledge_observations_do_not_promote_delivery_to_adoption(case, host, preview):
     driver = driver_for(host)
     driver.server_components = {"private": "knowledge"}
     nav = {
@@ -213,10 +280,14 @@ def test_native_knowledge_observations_do_not_promote_delivery_to_adoption(case,
             }
         ],
     }
+    reply = receipt()
+    if preview:
+        raw = receipt(truncated=True, units=[dict(ref=REF, ready_to_apply=False)])
+        reply = project_private_preview("kb_explain", raw)
     for index, (name, args, result) in enumerate(
         [
             ("kb_query", {"query": "verification"}, nav),
-            ("kb_explain", {"refs": [REF]}, receipt()),
+            ("kb_explain", {"refs": [REF]}, reply),
         ]
     ):
         if host == "codex":
@@ -254,7 +325,11 @@ def test_native_knowledge_observations_do_not_promote_delivery_to_adoption(case,
     )
     assert aux["knowledge_queries_count"] == aux["knowledge_explains_count"] == 1
     observed = observe_strategy_adoption(candidate_ids=[UNIT], trajectory=trajectory)
-    assert observed["loaded_strategy_refs"] == [f"{UNIT}@2"]
+    result = trajectory.calls[-1].result_observation
+    assert result.classification == "success"
+    assert result.classification_reason == ("kb_preview" if preview else "kb_receipt_completed")
+    assert result.knowledge_refs_complete is (not preview)
+    assert observed["loaded_strategy_refs"] == ([] if preview else [f"{UNIT}@2"])
     assert observed["applied_strategy_refs"] is None
 
 
@@ -263,7 +338,7 @@ def test_private_preview_is_not_a_complete_load_even_with_partial_text():
     path = "/private/spills/example.json"
     raw = receipt(
         truncated=True, full_output_path=path, spill={"path": path}, preview="partial",
-        continuation_hint=f"Open {path}",
+        continuation_hint=f"Open {path}", units=[dict(ref=REF, ready_to_apply=False)],
     )
     data = json.loads(raw["content"][0]["text"])
     raw["structuredContent"] = data
@@ -272,7 +347,11 @@ def test_private_preview_is_not_a_complete_load_even_with_partial_text():
     assert not any(s in json.dumps(safe) for s in (path, "partial", "body", "full_output_path"))
     assert unified_preview("kb_explain", safe)["delivery"] == "preview"
     assert delivered_explain_refs(safe) == (None, False)
-    for bad in (raw | {"isError": True}, raw | {"structuredContent": {"spill": data["spill"]}}):
+    for bad in (
+        raw | {"isError": True},
+        raw | {"structuredContent": {"spill": data["spill"]}},
+        {"isError": False, "content": raw["content"] * 2},
+    ):
         error = project_private_preview("kb_explain", bad)
         assert error["isError"] is True and path not in json.dumps(error)
     query = receipt(schema="mindie-kb-query-result/3", cards=[dict(ref=REF, unit_id=UNIT)], truncated=True)
@@ -284,3 +363,65 @@ def test_private_preview_is_not_a_complete_load_even_with_partial_text():
     assert observed["explain_probe"]["loaded"] is False
     assert observed["explain_probe"]["delivery"] == "preview"
     assert path not in json.dumps(observed)
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("bad", [
+    {"ref": REF},
+    {"ref": REF, "ready_to_apply": True},
+    {"ref": REF, "ready_to_apply": 0},
+    {"ref": REF, "ready_to_apply": False, "unit_id": "unit-wrong"},
+    {"ref": REF, "ready_to_apply": False, "body": "secret partial body"},
+    {"ref": "mindie://../unit-wrong@2", "ready_to_apply": False},
+    {"ref": REF.split("@")[0], "ready_to_apply": False},
+    {"ref": REF.replace("@2", "@0"), "ready_to_apply": False},
+])
+def test_invalid_spill_target_or_prerequisite_is_never_forwarded(bad):
+    valid = {"ref": REF, "ready_to_apply": False}
+    for group in ("units", "requires"):
+        rows = {"units": [valid], "requires": [valid], group: [bad]}
+        raw = receipt(**rows, truncated=True, spill={"path": "/private/spills/example.json"})
+        assert unified_preview("kb_explain", raw) is None
+        assert delivered_explain_refs(raw) == (None, False)
+        safe = project_private_preview("kb_explain", raw)
+        assert safe["isError"] is True
+        assert json.loads(safe["content"][0]["text"]) == {"error_code": "invalid_kb_preview"}
+
+
+@pytest.mark.tier0
+def test_compact_card_and_spilled_navigation_preserve_their_roles_without_delivering_bodies():
+    fields = dict(schema="mindie-kb-query-result/3", cards=[], units=[], truncated=True)
+    for group in ("foundation_cards", "reference_cards"):
+        compact = receipt(**fields, **{group: [{"ref": REF}]})
+        assert project_private_preview("kb_query", compact) is None
+        nav = unified_result("kb_query", compact)
+        assert nav["cards"] == [] and nav[group] == [{"ref": REF}]
+        wrong = receipt(**fields, **{group: [{"ref": REF, "unit_id": "unit-unrelated"}]})
+        assert unified_result("kb_query", wrong) is None
+        raw = receipt(**fields, spill={"path": "/private/hidden"}, **{
+            group: [dict(ref=REF, ready_to_apply=False)]
+        })
+        safe = project_private_preview("kb_query", raw)
+        assert "/private" not in json.dumps(safe)
+        assert unified_result("kb_query", safe) is None
+        preview = unified_preview("kb_query", safe)
+        assert preview[group] == [{"ref": REF, "unit_id": UNIT}] and preview["cards"] == []
+
+
+@pytest.mark.tier0
+def test_full_body_rules_are_independent_of_preview_identity_projection():
+    pin = dict(ref=REF, ready_to_apply=False)
+    raw = receipt(truncated=True, units=[pin])
+    safe = project_private_preview("kb_explain", raw)
+    assert unified_preview("kb_explain", safe)["units"] == [{"ref": REF, "unit_id": UNIT}]
+    for invalid in (
+        receipt(truncated=True, ready_to_apply=True, units=[pin]),
+        receipt(truncated=True, units=[pin] * 6),
+        receipt(truncated=True, units=[pin], requires="malformed"),
+        receipt(truncated=True, units=[pin], delivery="complete"),
+        receipt(truncated=True, units=[dict(ref=REF, unit_id="unit-wrong")], delivery="preview"),
+    ):
+        assert project_private_preview("kb_explain", invalid)["isError"] is True
+    assert delivered_explain_refs(receipt(units=[pin])) == (None, False)
+    assert delivered_explain_refs(receipt(requires=[pin])) == (None, False)
+    assert delivered_explain_refs(receipt()) == ([f"{UNIT}@2"], True)
