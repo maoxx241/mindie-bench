@@ -29,6 +29,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS
+from mindie_bench.host_acceptance.source import CATALOGS
 from mindie_bench.runner.handoff_pilot import ROUTES
 from mindie_bench.runner.sandbox import native_command
 from mindie_bench.runner.termination import spawn_owned_popen, terminate_process_group
@@ -56,6 +58,56 @@ _DSH_DISABLED = (
     "tool-workflow",
     "tool-web",
 )
+
+
+@dataclass(frozen=True)
+class ReadOnlyCatalog:
+    """Project a verified SDK catalog into the CPU workspace's actual permissions.
+
+    Check the full upstream catalog on *every* connection. A model calling an
+    unavailable operation receives a correlated MCP error and can continue with
+    local development. The broker never forwards the rejected operation.
+    """
+
+    host: str
+    surface: str
+
+    def __post_init__(self) -> None:
+        if self.host not in CATALOGS or self.surface not in {"remote", "all"}:
+            raise ValueError("expected a supported native host and SDK surface")
+
+    @property
+    def expected(self) -> frozenset[str]:
+        tools = CATALOGS[self.host]
+        return frozenset(tools - UNIFIED_TOOLS if self.surface == "remote" else tools)
+
+    @property
+    def allowed(self) -> frozenset[str]:
+        return self.expected & READ_ONLY_TOOLS
+
+    def project(self, result: dict) -> dict:
+        tools = result.get("tools")
+        if (not isinstance(tools, list) or result.get("nextCursor") is not None
+                or not all(isinstance(t, dict) and isinstance(t.get("name"), str) for t in tools)):
+            raise ValueError("expected one complete SDK tools/list result")
+        if len(tools) != len(self.expected) or {t["name"] for t in tools} != self.expected:
+            raise ValueError("SDK catalog differs from the requested surface")
+        return {"tools": [t for t in tools if t["name"] in self.allowed]}
+
+    def rejection(self, request: dict) -> dict | None:
+        if request.get("method") != "tools/call":
+            return None
+        params, rpc = request.get("params"), request.get("id")
+        if not isinstance(params, dict) or type(rpc) not in (str, int):
+            raise ValueError("a tool request needs parameters and a correlated RPC id")
+        name = params.get("name")
+        if isinstance(name, str) and name in self.allowed:
+            return None
+        body = dict(error_code="outside_trial_scope", effect_state="not_applied",
+                    message="Only listed read-only operations are available. Use local tools for this workspace.")
+        return dict(jsonrpc="2.0", id=rpc, result=dict(
+            isError=True, content=[dict(type="text", text=json.dumps(body))],
+        ))
 
 
 @dataclass(frozen=True)

@@ -18,12 +18,51 @@ from mindie_bench.runner.native_mount import (
     READ_ONLY_TOOLS,
     DshShell,
     NativeMount,
+    ReadOnlyCatalog,
     acp_servers,
     codex_cmd,
     codex_trial_env,
     dsh_cmd,
     dsh_shell,
 )
+
+
+@pytest.mark.parametrize("host", ["codex", "dsh", "agy"])
+@pytest.mark.parametrize("surface", ["remote", "all"])
+def test_read_only_catalog_checks_upstream_then_advertises_only_callable_operations(host, surface):
+    from mindie_bench.host_acceptance.source import CATALOGS
+
+    catalog = ReadOnlyCatalog(host, surface)
+    full = CATALOGS[host]
+    expected = full if surface == "all" else full - {"kb_query", "kb_explain"}
+    tools = [dict(name=name, inputSchema={"type": "object"}) for name in sorted(expected)]
+    visible = catalog.project(dict(tools=tools))["tools"]
+    assert {tool["name"] for tool in visible} == expected & READ_ONLY_TOOLS
+    assert bool({"kb_query", "kb_explain"} & catalog.allowed) == (surface == "all")
+    assert all(tool["inputSchema"] == {"type": "object"} for tool in visible)
+    for invalid in (tools[:-1], [*tools, tools[0]], tools[:-1] + [tools[0]]):
+        with pytest.raises(ValueError):
+            catalog.project(dict(tools=invalid))
+    with pytest.raises(ValueError):
+        catalog.project(dict(tools=tools, nextCursor="more"))
+    assert catalog.project(dict(tools=tools))["tools"] == visible
+
+
+def test_dsh_out_of_scope_call_has_receipt_and_subsequent_reads_remain_available():
+    catalog = ReadOnlyCatalog("dsh", "all")
+    call = dict(jsonrpc="2.0", id=0, method="tools/call", params=dict(name="remote_bash"))
+    response = catalog.rejection(call)
+    assert response["id"] == 0 and response["result"]["isError"] is True
+    payload = json.loads(response["result"]["content"][0]["text"])
+    assert payload["effect_state"] == "not_applied"
+    assert payload["error_code"] == "outside_trial_scope"
+    assert "op_id" not in payload
+    read = dict(call, id="next", params=dict(name="kb_query"))
+    assert catalog.rejection(read) is None
+    assert ReadOnlyCatalog("dsh", "remote").rejection(read)["id"] == "next"
+    assert catalog.rejection(dict(method="notifications/initialized")) is None
+    with pytest.raises(ValueError):
+        catalog.rejection(dict(call, id=None))
 
 
 @pytest.fixture
