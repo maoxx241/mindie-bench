@@ -1,4 +1,4 @@
-# [Role] Reproducible zero-model soundness for eight historical CPU behavior judges.
+# [Role] Reproducible zero-model soundness for historical CPU behavior judges.
 # [Invariants] Real subprocesses must reject base/no-op and accept gold/helper extraction.
 # [Timeouts & Locks] Each verifier has a 60s process deadline; git reads/apply have 20s deadlines.
 # [Side-Effect Policy] Writes receipts/logs and generated control patches; original archives are read-only.
@@ -23,10 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from mindie_bench.runner.host_platform import resolve_git_bash, subprocess_window_kwargs
 
 TASKS = (
-    'dspark-mrv2-drafter-crash-zh-vague', 'l3-dspark-mrv2-drafter-crash-zh-vague',
+    'dspark-mrv2-drafter-crash-zh-vague',
     'k3-idle-dp-gdn-state-zh-vague', 'mtp-draft-slot-mapping-capacity-zh-vague',
-    'sfa-mtp-seq-lens-seed-zh-vague', 'sfa-mtp-seq-lens-eval-zh-vague',
-    'mrv2-dsa-prefill-metadata-zh-vague', 'l3-mrv2-dsa-prefill-metadata-zh-vague',
+    'mrv2-dsa-prefill-metadata-zh-vague',
 )
 
 
@@ -51,7 +50,6 @@ def extracted_helpers(source, relative):
         'dsa_v1.py': {'build_req_metadata', 'get_kv_cache_shape'},
         'model_runner_v1.py': {'_build_attention_metadata'},
         'block_table.py': {'compute_slot_mapping_draft'},
-        'sfa_v1.py': {'build', 'build_for_drafting'},
         'attn_utils.py': {'build_attn_metadata'},
         'default.py': {'prepare_attn'},
         'speculator.py': {'_ascend_update_seq_lens'},
@@ -257,7 +255,7 @@ def main():
     for name in args.task or TASKS:
         task = root / 'tasks/zh-vague' / name
         config = tomllib.loads((task / 'task.toml').read_text(encoding='utf-8'))
-        tier, environment = next(iter(config['environment'].items()))
+        environment = config['environment']['l2']
         commit, repository = environment['base_commit'], environment['repo_path']
         out = output / name
         out.mkdir(parents=True, exist_ok=True)
@@ -324,7 +322,7 @@ def main():
         hashes = {p.relative_to(task).as_posix(): digest(p.read_bytes()) for p in sorted((task / 'verifier').rglob('*'))
                   if p.is_file() and '__pycache__' not in p.parts}
         receipt = dict(schema_version='2.0', status='completed' if passed else 'failed',
-                       task=name, tier=tier, validation_scope='cpu_behavior', model_calls=0,
+                       task=name, tier="l2", validation_scope='cpu_behavior', model_calls=0,
                        source_commit=commit, repository=repository, python=args.python,
                        before_reward=stages['base']['reward'], after_reward=stages['gold']['reward'],
                        negative_control_reward=stages['negative_control']['reward'],

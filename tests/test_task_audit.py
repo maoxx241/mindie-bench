@@ -1,5 +1,6 @@
 """Regression checks for task admission, local proof replay and overlap."""
 
+import hashlib
 import shutil
 import sys
 from pathlib import Path
@@ -30,35 +31,56 @@ def test_interpreter_contract_preserves_venv_and_explicit_override(monkeypatch, 
         _local_interpreters()
 
 
-def test_inventory_separates_seed_overlap_from_cross_tier_duplicate():
-    roots = sorted(
-        p
-        for p in ZH.iterdir()
-        if p.name.startswith("sfa-mtp-seq-lens") or p.name.endswith("aclgraph-capture-and-replay-zh")
-    )
+def test_seed_overlap_is_not_a_duplicate_evaluation():
+    roots = sorted((ZH.parent / "ascend").glob("rope-rotary-dim-*"))
+    report = audit_tasks(roots, [TaskSpec.load(r) for r in roots], "l3", None)
+    assert report["eligible_eval"] == report["eval_same_patch_as_seed"] == 1
+    assert not any(row["same_case_as"] for row in report["tasks"])
+
+
+def test_inventory_excludes_cross_tier_candidate_duplicate(tmp_path):
+    # A copied CPU task remains ineligible even with an extra L3 declaration.
+    source = ZH / "vllm-ascend-aclgraph-capture-and-replay-zh"
+    candidate = tmp_path / "duplicate"
+    shutil.copytree(source, candidate)
+    (candidate / "soundness_receipt.json").unlink()
+    spec = candidate / "task.toml"
+    content = spec.read_text().replace(source.name, candidate.name)
+    content = content.replace('evidence = "verified"', 'evidence = "candidate"')
+    spec.write_text(content + "\n[environment.l3]\n" + content.split("[environment.l2]")[1])
+    roots = [source, candidate]
     report = audit_tasks(roots, [TaskSpec.load(r) for r in roots], "l2", None)
-    assert report["eligible_eval"] == 2
-    assert report["eval_difficulty"] == {"medium": 1, "hard": 1}
-    assert report["eval_same_patch_as_seed"] == 1
+    assert report["eligible_eval"] == 1
+    assert report["eval_difficulty"] == {"hard": 1}
+    assert report["eval_same_patch_as_seed"] == 0
     assert report["blockers"] == {"not_verified": 1}
     assert sum(bool(row["same_case_as"]) for row in report["tasks"]) == 2
 
 
-def test_cpu_only_remote_cases_stay_out_of_device_evaluation():
-    roots = sorted(ZH.glob("l3-*"))
-    tasks = [TaskSpec.load(root) for root in roots]
-    report = audit_tasks(roots, tasks, "l3", None)
-    archived = ZH.parents[1] / "docs/archive/cpu-only-l3"
-    by_name = {row["instance_id"]: row for row in report["tasks"]}
-    receipts = sorted(archived.glob("*.json"))
-    assert len(receipts) == 5
-    for receipt in receipts:
-        assert read_json(receipt)["tier"] == "l3"
-        assert by_name[receipt.stem]["blockers"] == ["not_verified"]
+def test_frozen_retrieval_inputs_match_original_prompt_digests():
+    retrieval = ZH.parents[1] / "benchmarks/retrieval"
+    prompts = read_json(retrieval / "unified-prompts.json")
+    labels = read_json(retrieval / "unified-targets.json")["tasks"]
+    assert len(prompts) == len(labels) == 25
+    assert {key: hashlib.sha256(value.encode()).hexdigest() for key, value in prompts.items()} == {
+        row["instance_id"]: row["prompt_sha256"] for row in labels
+    }
+
+
+def test_retired_receipts_are_not_runnable_tasks():
+    bank = ZH.parent
+    active = {TaskSpec.load(p.parent).task.instance_id for p in bank.rglob("task.toml")}
+    archive = bank.parent / "docs/archive"
+    for group, tier in (("cpu-only-l3", "l3"), ("retired-tasks", "l3"), ("retired-l2", "l2")):
+        receipts = list((archive / group).glob("*.json"))
+        assert receipts
+        for receipt in receipts:
+            assert read_json(receipt)["tier"] == tier
+            assert receipt.stem not in active
 
 
 def test_duplicate_eval_entries_are_not_cherry_picked(tmp_path):
-    root = ZH / "cpu-rope-rotary-dim-32-zh-vague"
+    root = ZH / "mtp-draft-slot-mapping-capacity-zh-vague"
     second = tmp_path / "another"
     shutil.copytree(root, second)
     path = second / "task.toml"
@@ -82,7 +104,7 @@ def test_duplicate_eval_entries_are_not_cherry_picked(tmp_path):
 )
 def test_registered_proof_requires_actual_base_tier_and_zero_calls(tmp_path, change):
     root = tmp_path / "case"
-    shutil.copytree(ZH / "cpu-rope-rotary-dim-32-zh-vague", root)
+    shutil.copytree(ZH / "mtp-draft-slot-mapping-capacity-zh-vague", root)
     path = root / "soundness_receipt.json"
     write_json(path, read_json(path) | change)
     with pytest.raises(ValueError, match="stale or incomplete"):

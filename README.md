@@ -5,7 +5,7 @@
 <h1 align="center">MindIE Agent Benchmark (<code>mindie-bench</code>)</h1>
 
 <p align="center">
-  <strong>给 AI 编程助手准备的“昇腾 NPU 真机考场与消融评测套件”——在物理隔离沙箱与行为级防作弊裁判下，用 20 个真实工程任务（109 项三态与辅助变体对照），客观量化远端工具（<code>G1</code>）、领域知识（<code>G2</code>）、跨任务经验复用（<code>G3</code>）与去偏置开放探索（<code>G4</code>）到底提升了多少成功率、省了多少总成本</strong>
+  <strong>给 AI 编程助手准备的“昇腾 NPU 真机考场与消融评测套件”——在物理隔离沙箱与行为级防作弊裁判下，用 20 个 CPU 任务与 10 个 NPU 任务，客观量化远端工具（<code>G1</code>）、领域知识（<code>G2</code>）、跨任务经验复用（<code>G3</code>）与去偏置开放探索（<code>G4</code>）到底提升了多少成功率、省了多少总成本</strong>
 </p>
 
 <p align="center">
@@ -29,17 +29,17 @@
 `mindie-bench`（包名 `mindie_bench`，当前正式版本 [`v0.4.24`](./docs/releases/mindie-bench-0.4.24.md)）是 MindIE Agent 生态的**独立评测驱动器与常驻昇腾 NPU 基准测试套件**。它固定宿主客户端（Claude Code / Codex / Kimi Code / DSH / AGY / OpenClaw）、底层大模型、任务快照与预算上限，通过严格的对照实验回答核心问题：**加了远端工具、昇腾领域知识库、跨任务经验飞轮与开放探索模式之后，Agent 在真实昇腾工程任务上的完成率（Completion Rate）和端到端总交付成本（Total Cost）究竟提升了多少？**
 
 - **物理隔离的宿主沙箱（Isolated Host Runner）**：每次 Trial 在全新的 `HOME` / `XDG` 目录、独立 Shell 临时目录及操作系统级沙箱（macOS Seatbelt / Linux `bubblewrap`）中启动宿主 CLI；答案测试集（`oracle_tests/`）在启动前打包密封到沙箱外部（`oracle.bundle` + SHA-256 清单），模型 API 密钥由父进程 `MeteringGateway` 代理持有，彻底杜绝偷看测试集与凭据泄露。
-- **20 个行为级判分任务与精度/性能双重门禁（Behavioral Oracles & Gate Runner）**：全量 20 个基准任务的判分器（Oracle）均在真实子进程中导入候选代码并验证修复后的动态运行时行为，通过 **109 项三态与辅助变体对照**（`base` 必败、`negative_control` 必败、`gold` 必过）。性能优化任务必须同时通过**独立数值精度校验、ACLGraph 图捕获、显存预算、留一法消融与热态服务吞吐/Roofline HAP 加速门禁**——单靠牺牲精度换来的“伪加速”一律判败。
+- **[题库和判分](docs/task-quality.md)** 包含 19 道 CPU 评估题、7 道 NPU 评估题和 4 道种子题。CPU 裁判只验证行为，设备正确性和吞吐收益需按各自工作负载另行实测。
 - **G0–G4 严格受控消融与跨任务经验复用**：在同一套任务矩阵上对比 `G0`（裸宿主基线）、`G1`（接入 `remote-dev` 远端执行、`npu-top` 物理卡快照、`coordinator` 并发租约仲裁、`debugger` 昇腾故障定界与数值精度定位、`profiler` 性能与显存归因、`sim` 算子与整图性能仿真及 `diagnostics` 组件异常脱敏上报）、`G2`（接入按时间戳与同源哈希物理过滤的 `knowledge` 7 大领域 `450` 个 `L1–L4` 知识单元）、`G3`（种子任务完成后自动脱敏沉淀经验包，并供下游异构任务检索复用）与 `G4`（`mode="explore"` 去偏置开放探索 + 留一法消融）。
 - **四态诚实回执与可复现发布契约**：严格区分 `completed_pass`、`completed_fail`、`infra_failed`（环境/探针故障）与 `unknown`（超时或断连后外部副作用不确定），绝不把基础设施故障静默折算为业务失败，也不会自动重跑覆盖失败证据。
 
 ```mermaid
 flowchart TB
-    Task["📦 20 个行为级基准任务与 G0-G4 消融矩阵<br/>(vLLM-Ascend / 算子 L1-L5 / 组件修复 / 诊断重放 / 知识检索)"]
+    Task["📦 20 个 CPU 任务、10 个 NPU 任务与 G0-G4 消融矩阵<br/>(vLLM-Ascend / 算子 L1-L5 / 组件修复 / 诊断重放 / 知识检索)"]
     Sandbox["🔒 隔离宿主运行器 (Isolated Host Runner)<br/>(Claude Code / Codex / Kimi / DSH · 独立 HOME/XDG/TMPDIR · Seatbelt/bwrap 沙箱)"]
     Broker["🛡️ 父进程代理与防篡改层<br/>(MeteringGateway 计费代理 · Oracle 密封测试包 · 同源知识物理剔除)"]
     Slot["⚡ 远端昇腾 NPU 受管槽位 (A2 910B / A3 910C 双 Die / A5 950DT)<br/>(SSH + Docker 容器直通 · 卡级租约 · 进程树清理与显存对账)"]
-    Gate["⚖️ 行为级独立裁判与发布门禁 (Behavioral Oracle & Scorer)<br/>(109 项三态对照 · FP32 精度 + HAP/消融门禁 · 四态回执 · 脱敏导出 HF Parquet)"]
+    Gate["⚖️ 行为级独立裁判与发布门禁 (Behavioral Oracle & Scorer)<br/>(原版与参考补丁对照 · FP32 精度 + HAP/消融门禁 · 四态回执 · 脱敏导出 HF Parquet)"]
 
     Task --> Sandbox
     Sandbox -->|"API 计费与同源过滤"| Broker
@@ -148,14 +148,15 @@ uv run mindie-bench score --input /tmp/bench-demo/run
 ```bash
 # 1. 校验任务定义与实验配置契约（0 次模型调用）
 uv run mindie-bench validate \
-  --tasks tasks/cpu \
+  --tasks tasks/zh-vague \
   --config examples/codex.template.toml
 
 # 2. 验证单个任务的 Base FAIL / Gold PASS 健全性
+export MINDIE_BENCH_CPU_PYTHON=/absolute/new-owned-cpu-runtime/venv/bin/python
 uv run mindie-bench soundness \
-  --task tasks/cpu/aten-Resolve-torch.AcceleratorError-CUDA-error-device-s \
+  --task tasks/zh-vague/mtp-draft-slot-mapping-capacity-zh-vague \
   --config examples/codex.template.toml \
-  --tier l2 \
+  --tier l2 --recheck \
   --output /tmp/soundness-check
 ```
 
@@ -168,7 +169,7 @@ uv run mindie-bench soundness \
 uv run mindie-bench run \
   --tasks tasks/ascend \
   --config experiment.toml \
-  --tier l2 \
+  --tier l3 \
   --groups G0,G1,G2,G3 \
   --repetitions 3 \
   --concurrency 2 \
@@ -214,7 +215,7 @@ uv run mindie-bench value-verify \
 | [Fused RMSNorm 算子性能门禁 (`tasks/performance/README.md`)](./tasks/performance/README.md) | 真机 NPU 同步计时、隐藏测试 Shape、轮转 Buffer、ACLGraph 图捕获、Workspace 与热态八步服务性能门禁。 |
 | [冻结知识检索基准 (`benchmarks/retrieval/README.md`)](./benchmarks/retrieval/README.md) | 针对固定 661 包知识语料库的已知正样本检索问题集，评测组件检索召回率与延迟。 |
 | [昇腾真机冒烟套件 (`tasks/ascend/README.md`)](./tasks/ascend/README.md) | 3 类历史缺陷家族与 6 组 Seed/Eval 变体，附带独立的 A2/A3 真机 Base-Fail / Gold-Pass 证明。 |
-| [PyTorch CPU 契约任务 (`tasks/cpu/README.md`)](./tasks/cpu/README.md) | 4 个独立的 CPU 源码修复契约任务，具备显式运行时锁与健全性证明。 |
+| [PyTorch CPU 运行环境 (`tasks/cpu/README.md`)](./tasks/cpu/README.md) | 锁定 CPU 裁判依赖并复核 L2 任务的原版与参考补丁。 |
 | [路由与检索切片 (`tasks/L1-L2-acceptance.md`)](./tasks/L1-L2-acceptance.md) · [候选挖掘池 (`tasks/candidates/README.md`)](./tasks/candidates/README.md) | 独立标注的路由/检索/原生协议观测切片，以及待晋升的源码绑定历史任务档案。 |
 
 ---
@@ -231,7 +232,7 @@ mindie-bench/
 │   ├── integrations/                # 一等公民组件运行时适配器 (knowledge / remote-dev / coordinator / debugger / diagnostics 等) 与多仓库一致性检查
 │   ├── mining/                      # 知识包到可执行基准任务的自动化挖掘与编译工具 (knowledge_to_task)
 │   └── hf_sync/                     # 确定性隐私脱敏、Gitleaks 扫描与 Hugging Face 双切分 Parquet 导出器
-├── tasks/                           # L1 / L2 / L3 真实算子、vLLM-Ascend 推理、诊断重放与跨任务复用基准集
+├── tasks/                           # L2 / L3 真实算子、vLLM-Ascend 推理、诊断重放与跨任务复用基准集
 ├── benchmarks/                      # 产品价值套件 (product-value-v1.json)、组件发布基准 (release.json) 与冻结检索标签
 ├── examples/                        # Claude Code / Codex 等宿主实验配置模板 (*.template.toml)
 ├── docs/                            # 架构设计、使用手册、实测验收报告与发布门禁规范

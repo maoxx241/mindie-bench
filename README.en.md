@@ -5,7 +5,7 @@
 <h1 align="center">MindIE Agent Benchmark (<code>mindie-bench</code>)</h1>
 
 <p align="center">
-  <strong>The standalone evaluation harness and live Ascend NPU benchmark suite for MindIE Agent — measure real task completion rate, speedup gates, and total engineering cost across 20 behavioral-oracle tasks (109 three-state & helper controls) under isolated host sandboxes (<code>G0</code>), remote tools (<code>G1</code>), domain knowledge (<code>G2</code>), cross-task experience reuse (<code>G3</code>), and de-biased exploration (<code>G4</code>)</strong>
+  <strong>The standalone evaluation harness and live Ascend NPU benchmark suite for MindIE Agent — measure real task completion rate, speedup gates, and total engineering cost across 20 CPU and 10 NPU tasks under isolated host sandboxes (<code>G0</code>), remote tools (<code>G1</code>), domain knowledge (<code>G2</code>), cross-task experience reuse (<code>G3</code>), and de-biased exploration (<code>G4</code>)</strong>
 </p>
 
 <p align="center">
@@ -29,17 +29,17 @@ Evaluating AI coding agents on Ascend NPU infrastructure is notoriously easy to 
 `mindie-bench` (`mindie_bench`, current formal release [`v0.4.24`](./docs/releases/mindie-bench-0.4.24.en.md)) is the **standalone, evidence-preserving evaluation harness and live Ascend NPU benchmark suite** for the MindIE Agent ecosystem. It holds the native host harness (Claude Code, Codex, Kimi Code, DSH, AGY, OpenClaw), model deployment, source snapshot, and execution budget constant while measuring the exact impact of remote tools, domain knowledge, cross-task experience reuse, and de-biased exploration:
 
 - **Isolated Host Runner**: Launches fresh native Claude Code, OpenAI Codex, Kimi Code, or DSH profiles inside isolated `HOME` / `XDG` / shell temporary directories and OS sandboxes (macOS Seatbelt / Linux `bubblewrap`). Oracle test suites (`oracle_tests/`) are sealed into an external host bundle (`oracle.bundle` + SHA-256 manifest) before the agent starts, and real model API keys stay inside the parent `MeteringGateway` proxy.
-- **20 Behavioral-Oracle Tasks & Accuracy/Performance Speedup Gates**: All 20 benchmark task oracles execute candidate code in real subprocesses and verify dynamic runtime behavior across **109 verified three-state and helper controls** (`base` must fail, `negative_control` must fail, `gold` must pass). Performance tasks must pass **independent FP32 numerical verification, `ACLGraph` capture, memory bounds, leave-one-out ablation, warm-service latency, and Roofline-anchored HAP (Hardware Achievable Performance) speedup gates** — isolated speedup without numerical correctness never earns a pass.
+- **[Task inventory and grading](docs/task-quality.md)** covers 19 CPU and 7 NPU evaluations plus 4 seed tasks. CPU checks establish behavior only. Hardware and throughput claims require separate measurements against the workload-specific contract.
 - **Controlled `G0–G4` Ablation & Cross-Task Knowledge Reuse**: Compares `G0` (base harness), `G1` (`+ remote-dev` remote execution, `npu-top` device snapshots, `coordinator` lease arbitration, `debugger` Ascend PLOG fault triage & numerical precision localization, `profiler` latency/memory attribution, `sim` operator/graph performance modeling, and `diagnostics` local fault redaction/reporting), `G2` (`+ knowledge` retrieval over physically holdout-filtered corpora across 7 domains / `450` graded `L1–L4` units), `G3` (post-trial experience capture $\to$ deterministic redaction $\to$ corpus quality gate $\to$ downstream evaluation reuse), and `G4` (`mode="explore"` de-biased exploration + leave-one-out ablation).
 - **Four-State Terminal Receipts & Publication Contracts**: Strictly separates `completed_pass`, `completed_fail`, `infra_failed`, and `unknown` external effects. Failed or uncertain trials are never silently folded into business failures or automatically overwritten.
 
 ```mermaid
 flowchart TB
-    Task["📦 20 Behavioral-Oracle Tasks & G0-G4 Ablation Matrix<br/>(vLLM-Ascend / Operators L1-L5 / Component Repair / Diagnostic Replay / Retrieval)"]
+    Task["📦 20 CPU + 10 NPU Tasks & G0-G4 Ablation Matrix<br/>(vLLM-Ascend / Operators L1-L5 / Component Repair / Diagnostic Replay / Retrieval)"]
     Sandbox["🔒 Isolated Host Runner<br/>(Claude Code / Codex / Kimi / DSH · Fresh HOME/XDG/TMPDIR · Seatbelt/bwrap Sandbox)"]
     Broker["🛡️ Parent Metering & Anti-Tamper Layer<br/>(MeteringGateway Proxy · Sealed Oracle Bundle · Same-Origin Holdout Filter)"]
     Slot["⚡ Managed Remote Ascend NPU Slot (A2 910B / A3 910C Dual-Die / A5 950DT)<br/>(SSH + Docker Exec · Cooperative Card Leases · Process-Tree Drain)"]
-    Gate["⚖️ Behavioral Verifier & Publication Gate<br/>(109 3-State Controls · FP32 Accuracy + HAP/Ablation Gates · 4-State Receipts · Redacted HF Parquet)"]
+    Gate["⚖️ Behavioral Verifier & Publication Gate<br/>(Source / Patch Controls · FP32 Accuracy + HAP/Ablation Gates · 4-State Receipts · Redacted HF Parquet)"]
 
     Task --> Sandbox
     Sandbox -->|"Metered LLM & MCP calls"| Broker
@@ -141,14 +141,15 @@ Before spending LLM tokens or NPU cluster hours, verify that your task and exper
 ```bash
 # 1. Validate task and experiment contracts (0 model calls)
 uv run mindie-bench validate \
-  --tasks tasks/cpu \
+  --tasks tasks/zh-vague \
   --config examples/codex.template.toml
 
 # 2. Prove base FAIL and gold PASS for a task in an isolated L2 sandbox
+export MINDIE_BENCH_CPU_PYTHON=/absolute/new-owned-cpu-runtime/venv/bin/python
 uv run mindie-bench soundness \
-  --task tasks/cpu/aten-Resolve-torch.AcceleratorError-CUDA-error-device-s \
+  --task tasks/zh-vague/mtp-draft-slot-mapping-capacity-zh-vague \
   --config examples/codex.template.toml \
-  --tier l2 \
+  --tier l2 --recheck \
   --output /tmp/soundness-check
 ```
 
@@ -161,7 +162,7 @@ Admit the matrix only after the initial `--canary-first` cell produces a valid b
 uv run mindie-bench run \
   --tasks tasks/ascend \
   --config experiment.toml \
-  --tier l2 \
+  --tier l3 \
   --groups G0,G1,G2,G3 \
   --repetitions 3 \
   --concurrency 2 \
@@ -207,7 +208,7 @@ uv run mindie-bench value-verify \
 | [Fused RMSNorm Performance Gate (`tasks/performance/README.md`)](./tasks/performance/README.md) | Real NPU synchronized timing, hidden shapes, rotating buffers, `ACLGraph`, workspace, and warm 8-step service gates. |
 | [Frozen Retrieval Questions (`benchmarks/retrieval/README.md`)](./benchmarks/retrieval/README.md) | Known-positive retrieval questions over the fixed 661-package corpus measuring component retrieval quality and latency. |
 | [Ascend Smoke Suite (`tasks/ascend/README.md`)](./tasks/ascend/README.md) | Three historical defect families and six seed/eval variants with independent A2/A3 source-fail and gold-pass proofs. |
-| [PyTorch CPU Recipes (`tasks/cpu/README.md`)](./tasks/cpu/README.md) | Four CPU source-contract repair tasks with explicit runtime locks and soundness proofs. |
+| [PyTorch CPU Runtime (`tasks/cpu/README.md`)](./tasks/cpu/README.md) | Pin the CPU verifier dependencies and recheck L2 tasks against original source and reference patches. |
 | [Routing Slices (`tasks/L1-L2-acceptance.md`)](./tasks/L1-L2-acceptance.md) · [Mining Candidates (`tasks/candidates/README.md`)](./tasks/candidates/README.md) | Separately labeled routing, retrieval, and native protocol observations, plus source-grounded historical dossiers. |
 
 ---
@@ -224,7 +225,7 @@ mindie-bench/
 │   ├── integrations/                # First-party component runtime adapter (knowledge / remote-dev / coordinator / debugger / diagnostics, etc.) & checkout verifier
 │   ├── mining/                      # Automated knowledge-to-benchmark-task miner and hashed L2 recipe compiler
 │   └── hf_sync/                     # Deterministic redaction, Gitleaks scanner, and dual-split Hugging Face Parquet exporter
-├── tasks/                           # L1 / L2 / L3 operator, vLLM-Ascend inference, diagnostic replay, and cross-task reuse suites
+├── tasks/                           # L2 / L3 operator, vLLM-Ascend inference, diagnostic replay, and cross-task reuse suites
 ├── benchmarks/                      # Product value suite (product-value-v1.json), release benchmarks (release.json) & retrieval labels
 ├── examples/                        # Experiment configuration templates for Claude Code and Codex (*.template.toml)
 ├── docs/                            # Architecture design, usage guide, measured acceptance reports & release benchmark contracts

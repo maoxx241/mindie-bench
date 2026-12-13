@@ -21,7 +21,6 @@ _TARGETS_ONLY = {
     "vllm-ascend-graph-fusion-pass-ub-roofline-zh",
     "vllm-ascend-kda-varlen-chunk-eval-zh",
     "vllm-ascend-kda-varlen-chunk-seed-zh",
-    "vllm-ascend-mla-prolog-rope-kvcache-fusion-rsi-zh",
     "vllm-ascend-sampler-triton-topk-unfiltered-zh",
 }
 _TARGETS_AND_TESTS = {
@@ -53,13 +52,4 @@ def local_edit_scope(task: TaskSpec) -> EditScope | None:
         return EditScope(files, ("tests/",))
     if name == "vllm-ascend-multi-die-topology-and-cpu-binding-zh":
         return EditScope(files, ("tests/", "docs/"))
-    if name == "vllm-ascend-dspark-mtp-aclgraph-d2h-rsi-zh":
-        return EditScope(
-            (),
-            (
-                "vllm_ascend/worker/v2/spec_decode/dspark/",
-                "vllm_ascend/worker/v2/spec_decode/dflash/",
-                "tests/",
-            ),
-        )
     return None

@@ -385,7 +385,7 @@ def test_hardened_g4_rsi_verifiers_reject_constant_returning_dummy_modules(tmp_p
             "    }\n",
             encoding="utf-8",
         )
-        verifier_sh = repo_root / "tasks/zh-vague" / task_id / "verifier/test.sh"
+        verifier_sh = repo_root / "tests/fixtures/cpu-ablation" / task_id / "test.sh"
         bash_bin, env = _verifier_bash_env(tmp_path, ws)
         proc = subprocess.run(
             [bash_bin, str(verifier_sh)],
@@ -419,10 +419,6 @@ STRING_ONLY_ARTIFACTS = {
     "vllm_ascend/worker/block_table.py": 'required_names = "num_speculative_tokens - 1 self.max_num_reqs"\n',
     "vllm_ascend/spec_decode/llm_base_proposer.py":
         'required_names = "num_speculative_tokens - 1 2 * self.runner.max_num_reqs"\n',
-    "vllm_ascend/attention/sfa_v1.py": (
-        "def _build():\n    return \"draft_index spec_actual_seq_lengths_query[draft_index - 1] "
-        'spec_actual_seq_lengths_key[draft_index - 1]"\n'
-    ),
 }
 
 
@@ -430,11 +426,8 @@ STRING_ONLY_ARTIFACTS = {
     "task_id",
     [
         "dspark-mrv2-drafter-crash-zh-vague",
-        "l3-dspark-mrv2-drafter-crash-zh-vague",
         "k3-idle-dp-gdn-state-zh-vague",
         "mtp-draft-slot-mapping-capacity-zh-vague",
-        "sfa-mtp-seq-lens-eval-zh-vague",
-        "sfa-mtp-seq-lens-seed-zh-vague",
     ],
 )
 def test_behavior_verifiers_reject_string_only_artifacts(tmp_path, task_id):

@@ -43,8 +43,9 @@ The isolated `run` driver and its settings below are separate.
 
 ## Native experiment
 
-The real task runbooks are `tasks/ascend/README.md` and `tasks/cpu/README.md`;
-the routing/retrieval evidence contract is `tasks/L1-L2-acceptance.md`.
+Use [the CPU runtime](../tasks/cpu/README.md) for L2 repairs under `tasks/zh-vague`.
+[Ascend smoke tests](../tasks/ascend/README.md) require L3. See the
+[routing and retrieval evidence contract](../tasks/L1-L2-acceptance.md) for component metrics.
 Copy an experiment template from `examples/` and fill in the exact installed
 binary version, pinned model, model endpoint, and component commands. The model
 API key must already exist in the explicitly named environment variable. The
