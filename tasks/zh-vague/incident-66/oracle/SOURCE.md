@@ -27,10 +27,29 @@ draft padding, inactive local and peer recording, sequence parallelism and the
 ordinary prefix-sum path are covered. Interleaving is deterministic and does
 not claim to verify thread scheduling on device.
 
+The pinned `moe_comm_method.py` registry selects one communication object per
+communication type and expert shape. All homogeneous layers in this replay
+use its single prepare/finalize owner, as in `routed_experts.py`. The Ascend
+state's `add_model` and propagation hooks run over a CPU substitute for the
+[vLLM state](https://github.com/vllm-project/vllm/blob/24420b7a341af37a9bc3186e6fc6062512e0aa58/vllm/distributed/eplb/eplb_state.py).
+Shared tensors are allocated at load time and recording runs under inference
+mode. One draft padding tensor is bound to all layers as in the pinned
+`target_dependent_ar/speculator.py`.
+
 The alternate patch uses a per-context dictionary. The incorrect patch treats
 padding as valid. The partial patch shares one slot across microbatches. Both
 match the public unpadded case. A candidate must preserve the hidden accounting
 and communication budget too.
+
+Two additional controls distinguish safe ownership from stale reuse.
+`shared_owner.diff` partitions a forward-local cache by transport, microbatch
+and padding identity. `stale.diff` retains the same entries on the persistent
+transport for drafts and must fail when the next forward changes eligibility.
+The upstream regression test `test_consecutive_forwards_outside_the_controller_each_gather_a_mask`
+exercises both draft generation and capture. Two draft forwards here change
+the same source buffer in place. Warmup and graph capture use identical rows.
+Neither pair passes through the controller between forwards, so a cache
+cleared only by `prepare_forward` or `step` cannot satisfy the contract.
 
 Run `mindie-bench soundness --task tasks/zh-vague/incident-66 --config configs/example.toml --tier l2 --recheck --output <fresh-dir>`
 with the pinned repository and CPU PyTorch available. Counts are returned as

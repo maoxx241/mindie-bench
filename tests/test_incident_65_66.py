@@ -18,6 +18,7 @@ INCIDENTS = {
     66: ("为什么加了一倍的卡，性能反而下降了？", 3600),
 }
 PATCHES = ("gold_patch", "equivalent", "wrong", "partial")
+OWNER_PATCHES = ("shared_owner", "stale")
 
 
 @pytest.mark.parametrize("number", INCIDENTS)
@@ -38,11 +39,15 @@ def test_performance_incident_visibility(number):
     files = dict(freeze_oracle(task, spec.oracle).files)
     assert "environment/observations.json" not in files
     assert "oracle/SOURCE.md" in files and "verifier/verify.py" in files
-    assert len({files[f"oracle/{name}.diff"] for name in PATCHES}) == len(PATCHES)
+    controls = PATCHES + OWNER_PATCHES if number == 66 else PATCHES
+    assert len({files[f"oracle/{name}.diff"] for name in controls}) == len(controls)
 
 
-@pytest.mark.parametrize("number", INCIDENTS)
-@pytest.mark.parametrize("control", ("original", *PATCHES))
+@pytest.mark.parametrize(
+    ("number", "control"),
+    [(n, name) for n in INCIDENTS for name in ("original", *PATCHES)]
+    + [(66, name) for name in OWNER_PATCHES],
+)
 def test_performance_incident_sealed_counters(tmp_path, number, control):
     task = ROOT / f"tasks/zh-vague/incident-{number}"
     spec = TaskSpec.load(task)
@@ -59,7 +64,7 @@ def test_performance_incident_sealed_counters(tmp_path, number, control):
         oracle_sha256=freeze_oracle(task, spec.oracle).sha256, patch=patch,
         patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest(), output=tmp_path / "replay",
     )
-    passed = control in {"gold_patch", "equivalent"}
+    passed = control in {"gold_patch", "equivalent", "shared_owner"}
     assert proof["source_commit"] == pin.base_commit and proof["cleanup_warning"] is None
     assert proof["terminal_status"] == (TerminalStatus.PASS if passed else TerminalStatus.FAIL)
     result = proof["result"]
@@ -68,7 +73,7 @@ def test_performance_incident_sealed_counters(tmp_path, number, control):
     assert result["validation_scope"] == "cpu_behavior" and result["performance_status"] == "unmeasured"
     assert "measured_npu_speedup" not in result and "speedup_ratio" not in result
 
-    # Both negative patches hit the public count target. Only hidden workloads
+    # All negative patches hit the public count target. Only hidden workloads
     # and independent output checks can tell them apart from a complete fix.
     counters = result["observed_cpu_ablation"]
     data = json.loads((task / "environment/observations.json").read_text(encoding="utf-8"))
@@ -84,4 +89,6 @@ def test_performance_incident_sealed_counters(tmp_path, number, control):
         window = data["samples"][1] if original else data["reference"]
         assert counters["dp2_tp2"] == window["collective_calls_by_rank"]
         if passed:
-            assert counters["layers_checked"] >= 528 and not counters["excess_or_missing"]
+            assert counters["layers_checked"] >= 618 and not counters["excess_or_missing"]
+        if control == "stale":
+            assert counters["failed_phase"] == "draft_next"
