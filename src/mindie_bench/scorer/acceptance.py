@@ -50,6 +50,14 @@ class Calls:
 
 
 @dataclass(frozen=True)
+class Deployment:
+    reported_model: str | None
+    reported_effort: str | None
+    policy_model: str | None
+    model_config_sha256: str | None
+
+
+@dataclass(frozen=True)
 class Cell:
     repetition: int
     host: str
@@ -64,6 +72,7 @@ class Cell:
     initial_verdict: str | None = None
     warnings: tuple[str, ...] = ()
     quota_retry_seconds: int | None = None
+    deployment: Deployment | None = None
 
     @property
     def comparison_status(self) -> str:
@@ -202,6 +211,25 @@ def _verify(rec: dict, binding: dict, verdict: dict, seed: str | None) -> None:
         raise ValueError("verdict differs from the frozen submission")
 
 
+def _deployment(rec: dict, expected: dict) -> Deployment:
+    """Keep host echoes and the effective CLI policy distinct from the planned route."""
+    native = rec.get("native")
+    native = native if isinstance(native, dict) else {}
+    model, effort = native.get("reported_model"), native.get("thought_level")
+    policy, config = rec.get("policy_model"), rec.get("model_config_sha256")
+    if (policy is not None or config is not None) and (
+        rec["host"] != "dsh" or policy != expected["model"]
+        or not isinstance(config, str) or not re.fullmatch("[0-9a-f]{64}", config)
+    ):
+        raise ValueError("effective model policy differs from schedule or lacks its configuration digest")
+    if rec["status"] in VALID and (
+        (model is not None and model != expected["model"])
+        or (effort is not None and effort != expected["effort"])
+    ):
+        raise ValueError("host reported a different model or reasoning effort")
+    return Deployment(model, effort, policy, config)
+
+
 def read_cell(root: Path, plan: dict, rep: int, host: str, tid: str, group: str, recheck: Path | None) -> Cell:
     if (host not in CATALOGS or tid not in plan["bindings"] or group not in tuple(Group)
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", tid)):
@@ -229,6 +257,7 @@ def read_cell(root: Path, plan: dict, rep: int, host: str, tid: str, group: str,
     if (rec["admission"] != binding or rec["version"][host] != plan["version"][host]
             or (budget is not None and rec["budget"] != budget)):
         raise ValueError("model, budget or source changed after admission")
+    deployment = _deployment(rec, plan["version"][host])
     if "skills" in plan:
         mount = {Group.G0: "none", Group.G1: "remote", Group.G2: "all", Group.G3: "all"}[group]
         skill = plan["skills"][host] if mount == "all" else None
@@ -260,7 +289,7 @@ def read_cell(root: Path, plan: dict, rep: int, host: str, tid: str, group: str,
         seconds = None
         warnings += ("invalid_time",)
     return Cell(*where, status, started, "wall_deadline" in rec["reasons"], seconds, usage, tools, original,
-                warnings, retry)
+                warnings, retry, deployment)
 
 
 def _ratio(n: int, d: int) -> float | None:
@@ -301,7 +330,11 @@ def summarize(cells: list[Cell]) -> dict:
                     missing=missing, inline_rate=_ratio(bodies, explains) if not missing else None)
     tasks = {c.tid for c in cells}
     missed = {c.tid for c in cells if c.comparison_status != TerminalStatus.PASS}
+    deployments = [c.deployment for c in cells if c.deployment]
     return dict(planned=len(cells), distinct_tasks=len(tasks), all_repetitions_passed=len(tasks - missed),
+                deployment=dict(reported_model=sum(d.reported_model is not None for d in deployments),
+                                reported_effort=sum(d.reported_effort is not None for d in deployments),
+                                policy_bound=sum(d.policy_model is not None for d in deployments)),
                 started=started, valid=len(valid), **{s.value: counts[s] for s in TerminalStatus},
                 provider_quota=sum(interrupted.values()), interrupted_statuses=dict(interrupted),
                 blocked=counts["blocked"], timeouts=sum(c.timeout for c in cells), success_rate=_ratio(n, len(valid)),
@@ -335,6 +368,9 @@ def rows_for(cells: list[Cell]) -> list[dict]:
     """Keep each native host and arm separate, including partially observed pairs."""
     rows = []
     for host in sorted({c.host for c in cells}):
+        configs = {c.deployment.model_config_sha256 for c in cells if c.host == host and c.deployment}
+        if len(configs - {None}) > 1:
+            raise ValueError("effective model configuration changed across matched sessions")
         runs = [c for c in cells if c.host == host and c.tid != "seed"]
         for group in sorted({c.group for c in runs}):
             metrics = summarize([c for c in runs if c.group == group])

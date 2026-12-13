@@ -50,6 +50,43 @@ def record(root, task, group, status, *, time=10, calls=(), timeout=False, token
     return work
 
 
+def test_host_echo_must_match_the_frozen_model_and_effort_for_a_valid_submission(tmp_path):
+    matrix(tmp_path, ["service"])
+    receipt = record(tmp_path, "service", "G0", SUCCESS) / "result.json"
+    raw = read_json(receipt)
+    for model, effort in [("other", "xhigh"), ("model", "low")]:
+        raw["native"].update(reported_model=model, thought_level=effort)
+        write_json(receipt, raw)
+        with pytest.raises(ValueError, match="host reported"):
+            acceptance([tmp_path])
+    raw["native"].update(reported_model="model", thought_level="xhigh")
+    write_json(receipt, raw)
+    row = acceptance([tmp_path])["rows"][0]
+    assert row["deployment"] == {"reported_model": 1, "reported_effort": 1, "policy_bound": 0}
+    raw["native"]["reported_model"] = "wrong"
+    write_json(receipt, dict(raw, status="infra_failed", reasons=["wrong_model"]))
+    assert acceptance([tmp_path])["rows"][0]["infra_failed"] == 1
+
+
+def test_dsh_policy_is_distinct_from_an_echo_and_must_match_across_arms(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "HOST", "dsh")
+    matrix(tmp_path, ["service"])
+    for group in ("G0", "G2"):
+        receipt = record(tmp_path, "service", group, SUCCESS) / "result.json"
+        raw = read_json(receipt)
+        raw.update(policy_model="model", model_config_sha256="a" * 64)
+        write_json(receipt, raw)
+    row = acceptance([tmp_path])["rows"][1]
+    assert row["deployment"] == {"reported_model": 0, "reported_effort": 0, "policy_bound": 1}
+    for model, digest in [("other", "a" * 64), ("model", "a" * 63), ("model", None), (None, "a" * 64)]:
+        write_json(receipt, dict(raw, policy_model=model, model_config_sha256=digest))
+        with pytest.raises(ValueError, match="effective model policy"):
+            acceptance([tmp_path])
+    write_json(receipt, dict(raw, model_config_sha256="b" * 64))
+    with pytest.raises(ValueError, match="configuration changed"):
+        acceptance([tmp_path])
+
+
 def test_matched_denominators_and_telemetry_do_not_override_outcomes(tmp_path):
     matrix(tmp_path, ["win", "loss", "tie", "missing", "partial", "infra"])
     record(tmp_path, "win", "G0", FAIL)
