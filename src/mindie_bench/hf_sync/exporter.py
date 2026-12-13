@@ -1,9 +1,9 @@
-"""No network upload; atomic HF-compatible artifacts after two fail-closed gates.
+"""Atomically stage HF-compatible artifacts after two fail-closed gates.
 
 [Role]
 Builds public Hugging Face dataset artifacts (`trials.parquet`, `tasks.parquet`,
 `receipts.json`, `leaderboard.json`, `README.md`) from verified trial receipts
-after passing first-party `mindie_knowledge` redaction and identity validation.
+after passing MindIE-Agent SDK redaction and identity validation.
 
 [Invariants]
 - Raw exceptions, prompts, reasoning, command arguments, and private home paths
@@ -36,7 +36,6 @@ from mindie_bench.io import digest, write_json
 from mindie_bench.scorer.comparator import grouped_summaries, load_receipts
 
 _REDACT_WORKER = Path(__file__).with_name("redact_worker.py")
-REDACT = _REDACT_WORKER.read_text(encoding="utf-8")
 
 PUBLIC_FINGERPRINT = {
     "inference_contract",
@@ -219,7 +218,7 @@ def export_hf(
     source: Path,
     output: Path,
     *,
-    knowledge_python: Path,
+    agent_root: Path,
     gitleaks: Path,
     tasks_root: Path | None = None,
     upload_repo: str | None = None,
@@ -227,9 +226,9 @@ def export_hf(
 ) -> dict:
     if output.exists():
         raise FileExistsError("export destination already exists")
-    if not knowledge_python.is_absolute() or not gitleaks.is_absolute():
+    if not agent_root.is_absolute() or not gitleaks.is_absolute():
         raise ValueError("use explicit absolute redactor runtime and scanner paths")
-    if not knowledge_python.is_file() or not gitleaks.is_file():
+    if not agent_root.is_dir() or not gitleaks.is_file():
         raise ValueError("required redactor runtime or gitleaks is unavailable")
     try:
         import pyarrow as pa
@@ -247,11 +246,11 @@ def export_hf(
         "receipts": [public_row(r) for r in receipts],
         "leaderboard": summaries,
     }
-    private_paths = [str(Path.home()), str(source.resolve())]
+    roots = [Path.home(), source, agent_root, output]
     if tasks_root is not None:
-        tasks_root = tasks_root.resolve(strict=True)
-        payload["tasks"] = load_public_tasks(tasks_root)
-        private_paths.append(str(tasks_root))
+        roots.append(tasks_root)
+        payload["tasks"] = load_public_tasks(tasks_root.resolve(strict=True))
+    private_paths = sorted({str(name) for path in roots for name in (path.absolute(), path.resolve())})
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".mindie-export-", dir=output.parent) as temporary:
         staging = Path(temporary) / "dataset"
@@ -259,15 +258,19 @@ def export_hf(
         request = dict(
             text=json.dumps(payload, ensure_ascii=False),
             gitleaks=str(gitleaks),
-            key=os.urandom(32).hex(),
+            agent_root=str(agent_root.resolve(strict=True)),
             private_paths=private_paths,
         )
         from mindie_bench.runner.host_platform import subprocess_window_kwargs
 
-        # Use the installed first-party deterministic redactor, not a new,
-        # weaker regex implementation or a summarizing model.
+        env = {
+            key: val for key, val in os.environ.items()
+            if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "PATHEXT", "LANG", "LC_ALL"}
+        }
+        env.update(HOME=temporary, USERPROFILE=temporary, TMP=temporary, TEMP=temporary, TMPDIR=temporary)
         result = subprocess.run(
-            [str(knowledge_python), "-I", "-X", "utf8", str(_REDACT_WORKER)],
+            [sys.executable, "-I", "-B", "-X", "utf8", str(_REDACT_WORKER.resolve())],
+            env=env, cwd=temporary,
             input=json.dumps(request),
             capture_output=True,
             text=True,
@@ -276,7 +279,7 @@ def export_hf(
             **subprocess_window_kwargs(),
         )
         if result.returncode != 0:
-            raise RuntimeError("required mindie_knowledge redaction failed; no export was published")
+            raise RuntimeError("required MindIE-Agent redaction failed; no export was published")
         clean = json.loads(result.stdout)
         data = json.loads(clean["clean"])
         validate_redacted_receipts(data, payload["receipts"])
@@ -290,32 +293,6 @@ def export_hf(
         (staging / "index.html").write_text(
             render(data["leaderboard"]), encoding="utf-8", newline="\n"
         )
-        scanner_config = Path(temporary) / "gitleaks.toml"
-        scanner_config.write_text("[extend]\nuseDefault = true\n", encoding="utf-8", newline="\n")
-        scan = subprocess.run(
-            [
-                str(gitleaks),
-                "dir",
-                str(staging),
-                "--config",
-                str(scanner_config),
-                "--no-banner",
-                "--no-color",
-                "--ignore-gitleaks-allow",
-                "--exit-code",
-                "1",
-                "--report-format",
-                "json",
-                "--report-path",
-                str(Path(temporary) / "scan.json"),
-            ],
-            capture_output=True,
-            timeout=120,
-            env={k: v for k, v in os.environ.items() if not k.startswith("GITLEAKS_")},
-            **subprocess_window_kwargs(),
-        )
-        if scan.returncode != 0:
-            raise RuntimeError("required final Gitleaks gate failed; no export was published")
         rows = []
         for row in data["receipts"]:
             rows.append(
@@ -348,6 +325,7 @@ def export_hf(
             attempts=len(rows),
             public_trial_id_scheme="sha256-utf8-native-trial-id",
             redaction_rules=clean["rules"],
+            gitleaks_version=clean["gitleaks_version"],
             gitleaks_gate="passed",
             payload_sha256=digest(data),
             uploaded=uploaded,
@@ -364,6 +342,32 @@ def export_hf(
             encoding="utf-8",
             newline="\n",
         )
+        scanner_config = Path(temporary) / "gitleaks.toml"
+        scanner_config.write_text("[extend]\nuseDefault = true\n", encoding="utf-8", newline="\n")
+        scan = subprocess.run(
+            [
+                str(gitleaks),
+                "dir",
+                str(staging.resolve()),
+                "--config",
+                str(scanner_config.resolve()),
+                "--no-banner",
+                "--no-color",
+                "--ignore-gitleaks-allow",
+                "--exit-code",
+                "1",
+                "--report-format",
+                "json",
+                "--report-path",
+                str(Path(temporary).resolve() / "scan.json"),
+            ],
+            capture_output=True,
+            timeout=120,
+            env=env, cwd=temporary,
+            **subprocess_window_kwargs(),
+        )
+        if scan.returncode != 0:
+            raise RuntimeError("required final Gitleaks gate failed; no export was published")
         if upload_repo:
             try:
                 from huggingface_hub import HfApi

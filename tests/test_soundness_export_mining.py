@@ -101,7 +101,7 @@ def test_missing_redactor_is_fail_closed(tmp_path):
         export_hf(
             tmp_path / "input",
             tmp_path / "public",
-            knowledge_python=missing,
+            agent_root=missing,
             gitleaks=missing,
         )
     assert not (tmp_path / "public").exists()
@@ -113,7 +113,7 @@ def test_redactor_failure_never_publishes_partial_output(tmp_path, monkeypatch):
     scanner = write_executable_shim(tmp_path, "scanner", "raise SystemExit(1)\n")
     output = tmp_path / "public"
     with pytest.raises(RuntimeError, match="redaction"):
-        export_hf(source, output, knowledge_python=Path(sys.executable), gitleaks=scanner)
+        export_hf(source, output, agent_root=tmp_path, gitleaks=scanner)
     assert not output.exists()
     assert not list(tmp_path.glob(".mindie-export-*"))
 
@@ -140,7 +140,7 @@ def mock_redaction(monkeypatch, mutate):
             data = json.loads(json.loads(kwargs["input"])["text"])
             mutate(data["receipts"])
             return SimpleNamespace(
-                returncode=0, stdout=json.dumps({"clean": json.dumps(data), "rules": []})
+                returncode=0, stdout=json.dumps({"clean": json.dumps(data), "rules": [], "gitleaks_version": "8.30.1"})
             )
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
@@ -206,7 +206,7 @@ def test_redaction_damage_to_receipt_identity_never_publishes(
     mock_redaction(monkeypatch, mutate)
     output = tmp_path / "public"
     with pytest.raises(ValueError, match="redaction.*receipt"):
-        export_hf(source, output, knowledge_python=Path(sys.executable), gitleaks=scanner)
+        export_hf(source, output, agent_root=tmp_path, gitleaks=scanner)
     assert not output.exists()
     assert not list(tmp_path.glob(".mindie-export-*"))
 
@@ -225,7 +225,7 @@ def test_valid_public_ids_and_failure_states_survive_export_round_trip(
 
     mock_redaction(monkeypatch, redact)
     output = tmp_path / "public"
-    result = export_hf(source, output, knowledge_python=Path(sys.executable), gitleaks=scanner)
+    result = export_hf(source, output, agent_root=tmp_path, gitleaks=scanner)
     assert result["rows"] == len(originals)
     rows = json.loads((output / "receipts.json").read_text())
     by_id = {row["trial_id"]: row for row in rows}
@@ -273,7 +273,7 @@ def test_export_hf_includes_public_tasks_and_optional_upload(
     result = export_hf(
         source,
         output,
-        knowledge_python=Path(sys.executable),
+        agent_root=tmp_path,
         gitleaks=scanner,
         tasks_root=case["task"],
         upload_repo="Ascend/mindie-bench-test",
