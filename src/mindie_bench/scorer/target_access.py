@@ -23,16 +23,14 @@ from collections import defaultdict
 
 from mindie_bench.evaluation.broker_knowledge import BASIS as BROKER_KNOWLEDGE_BASIS
 from mindie_bench.evaluation.broker_knowledge import SCHEMA as BROKER_KNOWLEDGE_SCHEMA
+from mindie_bench.evaluation.broker_knowledge import TOOLS as KNOWLEDGE_OPERATIONS
 from mindie_bench.evaluation.source_visibility import source_evidence_metrics
 from mindie_bench.models import HarnessConfig, TaskSpec, ToolCall, Trajectory
 from mindie_bench.scorer.command_observations import (
     is_recognized_npu_command,
     observe_npu_command,
 )
-from mindie_bench.scorer.target_access_rsi import (  # noqa: F401
-    _extract_shell_knowledge_query_args,
-    _rsi_exploration_observations,
-)
+from mindie_bench.scorer.target_access_rsi import _rsi_exploration_observations
 from mindie_bench.scorer.target_access_shell import (  # noqa: F401
     _python_accesses,
     _shell_accesses,
@@ -514,8 +512,6 @@ def trajectory_metrics(
     tier: str,
     source_visibility: dict | None = None,
     broker_knowledge: dict | None = None,
-    knowledge_audit_records: list[dict] | None = None,
-    knowledge_audit_error: str | None = None,
 ) -> tuple[dict, dict]:
     remote = [c for c in trajectory.calls if remote_execution(c)]
     all_remote = [
@@ -524,8 +520,11 @@ def trajectory_metrics(
         if c.component == "remote-dev" or tool_name(c.name).startswith("remote_") or remote_execution(c)
     ]
     knowledge = [
-        c for c in trajectory.calls if tool_name(c.name) in {"knowledge_query", "knowledge_explain"}
+        c for c in trajectory.calls
+        if c.component == "knowledge" and tool_name(c.name) in KNOWLEDGE_OPERATIONS
     ]
+    queries = sum(KNOWLEDGE_OPERATIONS[tool_name(c.name)] == "query" for c in knowledge)
+    explains = len(knowledge) - queries
 
     remote_timing = _duration_profile(remote)
     all_remote_timing = _duration_profile(all_remote)
@@ -628,12 +627,12 @@ def trajectory_metrics(
         foreground_knowledge_queries_count=(
             broker_knowledge["query_count"]
             if broker_knowledge is not None
-            else sum(tool_name(c.name) == "knowledge_query" for c in knowledge)
+            else queries
         ),
         foreground_knowledge_explains_count=(
             broker_knowledge["explain_count"]
             if broker_knowledge is not None
-            else sum(tool_name(c.name) == "knowledge_explain" for c in knowledge)
+            else explains
         ),
         llm_and_exploration_sec=remainder,
         total_turns=trajectory.total_turns,
@@ -651,18 +650,9 @@ def trajectory_metrics(
     )
     tool_observations = summarize_tool_observations(all_remote)
     auxiliary = dict(
-        knowledge_queries_count=sum(
-            tool_name(c.name) in {"knowledge_query", "query"} for c in knowledge
-        ),
-        knowledge_explains_count=sum(
-            tool_name(c.name) in {"knowledge_explain", "explain"} for c in knowledge
-        ),
-        rsi_exploration=_rsi_exploration_observations(
-            trajectory.calls,
-            broker_knowledge,
-            knowledge_audit_records,
-            knowledge_audit_error,
-        ),
+        knowledge_queries_count=queries,
+        knowledge_explains_count=explains,
+        rsi_exploration=_rsi_exploration_observations(knowledge, broker_knowledge),
         knowledge_measurement=(
             dict(
                 basis=BROKER_KNOWLEDGE_BASIS,
@@ -671,6 +661,7 @@ def trajectory_metrics(
                 admitted_calls=broker_knowledge["admitted_calls"],
                 completed_calls=broker_knowledge["completed_calls"],
                 successful_calls=broker_knowledge["successful_calls"],
+                preview_calls=broker_knowledge["preview_calls"],
                 failed_calls=broker_knowledge["failed_calls"],
                 incomplete_calls=broker_knowledge["incomplete_calls"],
                 timing_complete=knowledge_timing["complete"],
@@ -679,8 +670,13 @@ def trajectory_metrics(
             if broker_knowledge is not None
             else dict(
                 basis="native_tool_trajectory/1",
-                query_count=sum(tool_name(c.name) == "knowledge_query" for c in knowledge),
-                explain_count=sum(tool_name(c.name) == "knowledge_explain" for c in knowledge),
+                preview_calls=sum(
+                    call.result_observation is not None
+                    and call.result_observation.classification_reason == "kb_preview"
+                    for call in knowledge
+                ),
+                query_count=queries,
+                explain_count=explains,
                 scope="native named tool calls only; shell-launched MCP clients unmeasured",
             )
         ),

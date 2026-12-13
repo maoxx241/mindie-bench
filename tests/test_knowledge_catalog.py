@@ -22,12 +22,18 @@ from mcp.server.fastmcp import FastMCP
 server = FastMCP("actual-catalog-regression")
 
 @server.tool()
-def knowledge_query(query: str) -> dict:
-    return {"query": query, "fixture": "actual-query"}
+def kb_query(query: str, navigation_only: bool = True, conditions: dict | None = None) -> str:
+    import json
+    return json.dumps({"op_id":"op_actual", "schema":"mindie-kb-query-result/3",
+        "effect_state":"completed", "cards":[{"unit_id":"unit-actual-query",
+        "ref":"mindie://fixture/unit-actual-query@1"}]})
 
 @server.tool()
-def knowledge_explain(ref: str) -> str:
-    return "actual-explanation:" + ref
+def kb_explain(refs: list[str], intent: str = "apply") -> str:
+    import json
+    return json.dumps({"op_id":"op_actual", "schema":"mindie-kb-explain-result/3",
+        "effect_state":"completed", "units":[{"unit_id":"unit-actual-query",
+        "ref":refs[0], "revision":1, "body":"actual explanation"}], "ready_to_apply":False})
 
 @server.tool()
 def private_admin() -> str:
@@ -114,15 +120,15 @@ def test_actual_fastmcp_catalog_and_scoped_denials_keep_knowledge_session_usable
                 front,
                 9,
                 "tools/call",
-                {"name": "knowledge_query", "arguments": {"query": "current-evidence"}},
+                {"name": "kb_query", "arguments": {"query": "current-evidence"}},
             )
             assert query["result"]["isError"] is False
             assert "actual-query" in json.dumps(query)
             assert set(initialized["result"]["capabilities"]) == {"tools"}
             tools = request(front, 2, "tools/list")
             assert {tool["name"] for tool in tools["result"]["tools"]} == {
-                "knowledge_query",
-                "knowledge_explain",
+                "kb_query",
+                "kb_explain",
             }
             assert not sentinel.exists()
             assert gateway.infrastructure_error is None

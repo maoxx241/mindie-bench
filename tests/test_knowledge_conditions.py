@@ -33,9 +33,8 @@ def test_explicit_condition_uses_single_user_gesture_without_internal_tool_coach
     assert profile.fingerprint["knowledge_mode"] == "explicit"
     prompt = knowledge_prompt(profile)
     assert prompt == "/mindie-agent\n\n"
-    assert "mindie_entry" not in prompt
-    assert "knowledge_query" not in prompt
-    assert "knowledge_explain" not in prompt
+    assert "kb_query" not in prompt
+    assert "kb_explain" not in prompt
     assert "Actual task applicability conditions" not in prompt
     assert str(profile.corpus) not in prompt
     assert profile.fingerprint["oracle_context_sha256"] is None

@@ -33,9 +33,13 @@ import uuid
 from pathlib import Path
 
 from mindie_bench.evaluation.strategy_adoption import (
-    EXPLAIN_TOOLS,
     delivered_explain_refs,
     requested_explain_refs,
+)
+from mindie_bench.evaluation.unified_knowledge import (
+    UNIFIED_TOOLS,
+    project_private_preview,
+    unified_result,
 )
 from mindie_bench.runner.host_platform import PipeReader, PipeWriter, subprocess_window_kwargs
 from mindie_bench.runner.sandbox import native_command
@@ -43,7 +47,7 @@ from mindie_bench.runner.termination import spawn_owned_popen, terminate_process
 
 MAX_FRAME = 1024 * 1024
 MAX_SESSION_BYTES = 32 * MAX_FRAME
-TOOLS = {"knowledge_query", "knowledge_explain", "query", "explain"}
+TOOLS = UNIFIED_TOOLS
 METHODS = {
     "initialize",
     "ping",
@@ -174,6 +178,8 @@ class KnowledgeSession:
             if not isinstance(params, dict):
                 raise KnowledgeInputError("invalid knowledge MCP params: expected an object")
             identity = frame.get("id")
+            if identity is None and frame["method"] == "tools/call":
+                raise KnowledgeInputError("invalid knowledge tool request without an ID")
             if identity is not None and (type(identity) not in {int, str} or identity in identities):
                 raise KnowledgeInputError("invalid or duplicate knowledge request ID")
             if identity is not None:
@@ -182,7 +188,10 @@ class KnowledgeSession:
                 (-32601, "knowledge MCP method is not permitted")
                 if frame["method"] not in METHODS
                 else (-32602, "knowledge tool is not permitted")
-                if frame["method"] == "tools/call" and params.get("name") not in TOOLS
+                if frame["method"] == "tools/call" and (
+                    not isinstance(params.get("name"), str) or params["name"] not in TOOLS
+                    or not isinstance(params.get("arguments"), dict)
+                )
                 else None
             )
             validated.append((line, frame, error))
@@ -237,7 +246,10 @@ class KnowledgeSession:
                 self.requests[identity] = request
                 if request["tool"]:
                     refs = {}
-                    if request["tool"] in EXPLAIN_TOOLS:
+                    if request["tool"] == "kb_query":
+                        mode = params["arguments"].get("mode", "reuse")
+                        refs = {"mode": mode if mode in ("reuse", "explore") else None}
+                    elif request["tool"] == "kb_explain":
                         requested, complete = requested_explain_refs(params.get("arguments", {}))
                         refs = {"requested_refs": requested, "requested_refs_complete": complete}
                     self.record(
@@ -291,6 +303,15 @@ class KnowledgeSession:
                     raise ValueError("knowledge server returned an invalid tool catalog")
                 selected = [tool for tool in catalog if tool["name"] in TOOLS]
                 projected = dict(frame, result=dict(result, tools=selected))
+            preview = False
+            if request and request["tool"]:
+                safe = project_private_preview(request["tool"], result)
+                if safe is not None:
+                    if "error" in frame:
+                        raise ValueError("contradictory MCP result and error")
+                    result = safe
+                    projected = {"jsonrpc": "2.0", "id": identity, "result": result}
+                    preview = safe["isError"] is False
             delivered = json.dumps(projected).encode() if projected != frame else line
             if catalog is not None:
                 self.record(
@@ -309,13 +330,20 @@ class KnowledgeSession:
                     ).hexdigest(),
                     changed=projected != frame,
                 )
-                if projected != frame:
-                    self._raw("projected_response", projected)
+            if projected != frame:
+                self._raw("projected_response", projected)
             if request and request["tool"]:
                 refs = {}
-                if request["tool"] in EXPLAIN_TOOLS:
-                    loaded, complete = delivered_explain_refs(result)
+                tool = request["tool"]
+                if preview:
+                    failed = False
+                    refs = {"loaded_refs": [], "refs_complete": False}
+                elif tool == "kb_explain":
+                    loaded, complete = (None, False) if "error" in frame else delivered_explain_refs(result)
+                    failed = loaded is None
                     refs = {"loaded_refs": loaded, "refs_complete": complete}
+                else:
+                    failed = "error" in frame or unified_result(tool, result) is None
                 self.record(
                     "knowledge_tool_end",
                     server=self.name,
@@ -324,9 +352,9 @@ class KnowledgeSession:
                     tool=request["tool"],
                     elapsed_sec=time.monotonic() - request["started"],
                     response_sha256=hashlib.sha256(line).hexdigest(),
-                    is_error=(
-                        "error" in frame or isinstance(result, dict) and result.get("isError") is True
-                    ),
+                    delivered_sha256=hashlib.sha256(delivered).hexdigest(),
+                    delivery="preview" if preview else "error" if failed else "complete",
+                    is_error=failed,
                     **refs,
                 )
             output.extend(delivered + b"\n")

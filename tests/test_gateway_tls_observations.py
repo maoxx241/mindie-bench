@@ -493,7 +493,7 @@ def test_existing_journal_consumer_ignores_additive_transport_fields(tmp_path):
             "server": "knowledge",
             "session_id": "s",
             "request_id": 1,
-            "tool": "knowledge_query",
+            "tool": "kb_query",
         },
         {
             "kind": "knowledge_tool_end",
@@ -501,7 +501,8 @@ def test_existing_journal_consumer_ignores_additive_transport_fields(tmp_path):
             "server": "knowledge",
             "session_id": "s",
             "request_id": 1,
-            "tool": "knowledge_query",
+            "tool": "kb_query",
+            "delivery": "complete",
             "elapsed_sec": 3.0,
             "is_error": False,
         },

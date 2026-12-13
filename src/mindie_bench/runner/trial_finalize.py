@@ -39,19 +39,18 @@ from mindie_bench.scorer.metrics import trajectory_metrics
 
 
 def _mark_private_knowledge_unmeasured(primary, auxiliary):
-    """Native Codex shells hide private CLI and direct corpus access from MCP counters."""
+    """A missing private broker journal cannot establish zero knowledge use."""
     measurement = auxiliary["knowledge_measurement"]
     measurement.update(
         observed_named_query_count_lower_bound=measurement["query_count"],
         observed_named_explain_count_lower_bound=measurement["explain_count"],
+        observed_named_preview_count_lower_bound=measurement["preview_calls"],
+        preview_calls=None,
         query_count=None,
         explain_count=None,
         basis="native_private_knowledge_unmeasured/1",
         coverage="unmeasured",
-        scope=(
-            "Named MCP events are only a lower bound. Private knowledge_cli.py operations "
-            "(including describe) and direct corpus reads require a separate native trace audit."
-        ),
+        scope="The required private broker journal is unavailable. Named MCP calls give a lower bound.",
     )
     primary.update(
         foreground_knowledge_queries_count=None,
@@ -67,18 +66,15 @@ def _mark_private_knowledge_unmeasured(primary, auxiliary):
         timing_overlaps_or_missing=True,
     )
     timing = auxiliary["tool_timing"]
-    # Preserve native_* observations while withholding totals that omit private CLI calls.
+    # Preserve native_* observations while withholding totals that require the broker.
     for field in ("knowledge", "combined"):
         timing[field] = dict.fromkeys(timing[field]) | {"complete": False}
     timing.update(
         knowledge_measurement_basis=measurement["basis"],
-        remainder_reason="private_cli_and_direct_corpus_access_unmeasured",
+        remainder_reason="missing_knowledge_broker_observation",
         cross_component_overlap_sec=None,
         within_wall_clock=None,
-        scope=(
-            "native_knowledge/native_combined cover named tool events only; "
-            "private CLI calls and direct corpus reads have no measured knowledge duration"
-        ),
+        scope="Native timing covers named tools only. Private broker duration was unavailable.",
     )
 
 
@@ -132,10 +128,11 @@ def score_trial_trajectory(
                 public_root=task_root / "environment",
             )
             write_json(trial_dir / "source_visibility.json", source_visibility, exclusive=True)
+        private_knowledge = "knowledge" in fingerprint.get("components", ())
         if (
             config.backend == "native"
             and gateway
-            and not fingerprint.get("native_product")
+            and (not private_knowledge or gateway.knowledge is not None)
             and (trial_dir / "broker.jsonl").is_file()
         ):
             from mindie_bench.evaluation.broker_knowledge import summarize_broker_knowledge
@@ -150,34 +147,6 @@ def score_trial_trajectory(
                 ),
             )
             write_json(trial_dir / "broker_knowledge.json", broker_knowledge, exclusive=True)
-        knowledge_audit_records = None
-        knowledge_audit_error = None
-        audit_path = trial_dir / "profile" / "knowledge_query_audit.jsonl"
-        if audit_path.is_file():
-            try:
-                knowledge_audit_records = [
-                    json.loads(line)
-                    for line in audit_path.read_text(encoding="utf-8").splitlines()
-                    if line.strip()
-                ]
-            except TimeoutError as exc:
-                knowledge_audit_error = f"{audit_path}: {type(exc).__name__}: {exc}"
-                errors.append(
-                    dict(
-                        stage="scoring",
-                        type=type(exc).__name__,
-                        message=f"knowledge_query_audit unreadable: {knowledge_audit_error}",
-                    )
-                )
-            except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
-                knowledge_audit_error = f"{audit_path}: {type(exc).__name__}: {exc}"
-                errors.append(
-                    dict(
-                        stage="scoring",
-                        type=type(exc).__name__,
-                        message=f"knowledge_query_audit unreadable: {knowledge_audit_error}",
-                    )
-                )
         measured_primary, measured_aux = trajectory_metrics(
             trajectory,
             task,
@@ -186,12 +155,10 @@ def score_trial_trajectory(
             tier=tier,
             source_visibility=source_visibility,
             broker_knowledge=broker_knowledge,
-            knowledge_audit_records=knowledge_audit_records,
-            knowledge_audit_error=knowledge_audit_error,
         )
         primary = dict(measured_primary, **primary)
         auxiliary = dict(measured_aux, **auxiliary)
-        if fingerprint.get("native_product") and config.harness.name == "codex":
+        if config.backend == "native" and private_knowledge and broker_knowledge is None:
             _mark_private_knowledge_unmeasured(primary, auxiliary)
         if any(error["stage"] == "capture" for error in errors):
             primary["cost_complete"] = False

@@ -28,8 +28,8 @@ import subprocess
 import time
 
 from mindie_bench import __version__
+from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS, unified_preview, unified_result
 from mindie_bench.io import digest
-from mindie_bench.runner import graded_view
 from mindie_bench.runner.host_platform import PipeReader, subprocess_window_kwargs
 from mindie_bench.runner.sandbox import native_command
 from mindie_bench.runner.termination import spawn_owned_popen, terminate_process_group
@@ -43,14 +43,98 @@ DEFAULT_CAPABILITIES = {
         "remote_run_command",
         "bash",
     },
-    "knowledge": {"knowledge_query", "query"},
 }
 
 
 def supports_default_capability(component: str, available) -> bool:
     names = set(available)
+    if component == "knowledge":
+        return UNIFIED_TOOLS <= names
     aliases = DEFAULT_CAPABILITIES.get(component, names)
     return bool(aliases & names)
+
+
+def _probe_unified(tools, conditions, send, response):
+    """Exercise both v3 read tools without granting the foreground any private paths."""
+    missing = UNIFIED_TOOLS - tools.keys()
+    if missing:
+        raise ValueError(f"unified knowledge server lacks required tools: {sorted(missing)}")
+
+    def call(identity, tool, arguments):
+        schema = tools[tool].get("inputSchema")
+        if (
+            not isinstance(schema, dict) or schema.get("type") != "object"
+            or schema.get("additionalProperties") is not False
+        ):
+            raise ValueError(f"invalid {tool} input schema")
+        props = schema.get("properties")
+        required = schema.get("required")
+        principal = "query" if tool == "kb_query" else "refs"
+        if (
+            not isinstance(props, dict)
+            or not arguments.keys() <= props.keys()
+            or not isinstance(required, list)
+            or principal not in required
+            or any(key not in arguments for key in required)
+            or any(not isinstance(props[key], dict) for key in arguments)
+        ):
+            raise ValueError(f"missing required {tool} SDK arguments")
+        if tool == "kb_query":
+            valid = (
+                props["query"].get("type") == "string"
+                and props["navigation_only"].get("type") == "boolean"
+                and props["conditions"].get("type", "object") == "object"
+            )
+        else:
+            refs = props["refs"]
+            valid = (
+                refs.get("type") == "array"
+                and refs.get("items") == {"type": "string"}
+                and refs.get("minItems") == 1
+                and isinstance(props["intent"].get("enum"), list)
+                and "reference" in props["intent"]["enum"]
+            )
+        if not valid:
+            raise ValueError(f"invalid {tool} SDK argument types")
+        send(
+            dict(
+                jsonrpc="2.0",
+                id=identity,
+                method="tools/call",
+                params=dict(name=tool, arguments=arguments),
+            )
+        )
+        result = response(identity)
+        data = unified_result(tool, result)
+        if data is None:
+            data = unified_preview(tool, result)
+            if data is None:
+                raise ValueError(f"invalid or failed {tool} receipt during zero-model preflight")
+        return data, dict(
+            tool=tool, response_sha256=digest(result), status="completed",
+            delivery="preview" if data.get("delivery") == "preview" else "complete",
+        )
+
+    nav, read = call(
+        3, "kb_query", dict(query="benchmark readiness", conditions=conditions, navigation_only=True)
+    )
+    # An empty hit list is valid. Exercise the SDK's unresolved-reference response
+    # without assuming a specific private corpus unit is installed.
+    cards = nav["cards"]
+    ref = cards[0]["ref"] if cards else "mindie://bench/readiness/unit-bench-readiness@1"
+    body, explanation = call(4, "kb_explain", dict(refs=[ref], intent="reference"))
+    resolved = any(unit["ref"] == ref for unit in body["units"])
+    loaded = resolved and explanation["delivery"] == "complete"
+    if not resolved and (
+        cards
+        or body["units"]
+        or not any(
+            isinstance(row, dict) and row.get("ref") == ref and row.get("error_code") == "not_found"
+            for row in body.get("unresolved", [])
+        )
+    ):
+        raise ValueError("kb_explain preflight did not resolve the requested reference")
+    return dict(read_probe=dict(read, cards=len(cards)), explain_probe=dict(explanation, loaded=loaded))
 
 
 def close_probe(process, timeout: float | None = None, *, reader: PipeReader | None = None):
@@ -195,18 +279,17 @@ def probe_servers(profile, group_config, read_paths, trial_dir, gateway):
                 if len(tools) != len(catalog["tools"]):
                     raise ValueError(f"MCP server {name} returned duplicate tool names")
                 if profile.fingerprint["group"] == "G1":
-                    leaked = sorted(
-                        tool for tool in tools
-                        if tool.startswith(("kb_", "knowledge_")) or tool in {"query", "explain"}
-                    )
+                    leaked = sorted(tool for tool in tools if tool.startswith("kb_"))
                     if leaked:
                         raise ValueError(f"G1 MCP server {name} exposes knowledge tools: {leaked}")
                 required = set(spec.required_tools)
-                if not required:
-                    if not supports_default_capability(spec.component, tools):
-                        raise ValueError(
-                            f"MCP server {name} lacks its declared {spec.component} capability"
-                        )
+                unified = spec.component == "knowledge"
+                if (
+                    not required
+                    and not unified
+                    and not supports_default_capability(spec.component, tools)
+                ):
+                    raise ValueError(f"MCP server {name} lacks its declared {spec.component} capability")
                 if not required <= tools.keys():
                     raise ValueError(
                         f"MCP server {name} lacks required tools: {sorted(required - tools.keys())}"
@@ -216,34 +299,11 @@ def probe_servers(profile, group_config, read_paths, trial_dir, gateway):
                     tool_names=sorted(tools),
                     tool_schema_sha256=digest(catalog),
                 )
-                if (
-                    spec.component == "knowledge"
-                    and profile.corpus is not None
-                    and graded_view.is_graded(profile.corpus)
-                ):
-                    query_tool = next(tool for tool in ("knowledge_query", "query") if tool in tools)
-                    send(
-                        dict(
-                            jsonrpc="2.0",
-                            id=3,
-                            method="tools/call",
-                            params=dict(
-                                name=query_tool,
-                                arguments=dict(
-                                    query="benchmark readiness",
-                                    conditions=profile.fingerprint["knowledge_conditions"],
-                                    limit=1,
-                                ),
-                            ),
+                if unified:
+                    observed[name].update(
+                        _probe_unified(
+                            tools, profile.fingerprint["knowledge_conditions"], send, response
                         )
-                    )
-                    result = response(3)
-                    if result.get("isError"):
-                        raise ValueError(
-                            f"graded knowledge query failed during zero-model preflight: {result}"
-                        )
-                    observed[name]["read_probe"] = dict(
-                        tool=query_tool, response_sha256=digest(result), status="completed"
                     )
             except BaseException as error:
                 failure = error

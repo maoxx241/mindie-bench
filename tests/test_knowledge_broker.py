@@ -18,6 +18,19 @@ from mindie_bench.runner.orchestrator import runtime_paths
 from mindie_bench.runner.profile_builder import bind_mcp_transport, build_profile
 from mindie_bench.runner.sandbox import native_command
 
+CATALOG = [
+    {"name": "kb_query", "inputSchema": {
+        "type": "object", "required": ["query"], "additionalProperties": False,
+        "properties": {"query": {"type": "string"}, "conditions": {"description": "soc/cann"},
+                       "navigation_only": {"type": "boolean"}, "mode": {"enum": ["reuse", "explore"]}},
+    }},
+    {"name": "kb_explain", "inputSchema": {
+        "type": "object", "required": ["refs"], "additionalProperties": False,
+        "properties": {"refs": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                       "intent": {"enum": ["apply", "reference"]}},
+    }},
+]
+
 SERVER = """
 import json,sys
 from pathlib import Path
@@ -27,23 +40,30 @@ for line in sys.stdin:
         continue
     method=request["method"]
     if method=="initialize":
-        result={"protocolVersion":"2024-11-05","serverInfo":{"name":"transport-fixture","version":"1"}}
+        result={"protocolVersion":"2024-11-05","serverInfo":{"name":"transport-fixture","version":"1"},
+                "capabilities":{"tools":{}}}
     elif method=="tools/list":
-        result={"tools":[{"name":"knowledge_query"},{"name":"knowledge_explain"}]}
-    else:
-        if request["params"]["arguments"].get("fail"):
-            result={"isError":True,"content":[{"type":"text","text":"fixture error remains visible"}]}
-        elif "refs" in request["params"]["arguments"]:
-            result={"structuredContent":{"units":[
-                {"id":"unit-reviewed","revision":1,
-                 "ref":"mindie://operators/units/unit-reviewed@1",
-                 "content":Path(sys.argv[1]).read_text(encoding="utf-8")}],
-                "requires":[],"unresolved":[{"ref":"unit-missing","status":"not_found"}]},
-                "isError":False}
+        result={"tools":CATALOG}
+    elif method=="tools/call":
+        args=request["params"]["arguments"]
+        ref="mindie://operators/review/unit-reviewed@1"
+        body={"op_id":"op_test","effect_state":"completed"}
+        if request["params"]["name"]=="kb_query" and args.get("query"):
+            body.update(schema="mindie-kb-query-result/3",cards=[{"ref":ref,"unit_id":"unit-reviewed"}])
+        elif request["params"]["name"]=="kb_explain" and args.get("refs"):
+            text = Path(sys.argv[1]).read_text(encoding="utf-8") if len(sys.argv)>1 else "startup example"
+            body.update(schema="mindie-kb-explain-result/3",ready_to_apply=False,units=[
+                {"unit_id":"unit-reviewed","revision":1,"ref":ref,"body":text}],
+                requires=[],unresolved=[{"ref":"unit-missing","error_code":"not_found"}])
         else:
-            result={"structuredContent":{"text":Path(sys.argv[1]).read_text(encoding="utf-8")},"isError":False}
+            body.update(effect_state="not_applied",error_code="invalid_argument",submission_state="not_sent")
+        result={"content":[{"type":"text","text":json.dumps(body)}],"isError":"error_code" in body}
+    else:
+        print(json.dumps({"jsonrpc":"2.0","id":request["id"],
+                          "error":{"code":-32601,"message":"Method not found"}}),flush=True)
+        continue
     print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":result}),flush=True)
-"""
+""".replace("CATALOG", repr(CATALOG))
 
 
 def setup_profile(case, corpus):
@@ -181,9 +201,9 @@ def test_real_broker_records_delivered_explain_refs_separately_from_requested(ca
         try:
             request(front, 1, "initialize")
             response = request(front, 2, "tools/call", {
-                "name": "knowledge_explain", "arguments": {"refs": ["unit-reviewed", "unit-missing"]},
+                "name": "kb_explain", "arguments": {"refs": ["unit-reviewed", "unit-missing"]},
             })
-            assert response["result"]["structuredContent"]["units"][0]["content"]
+            assert json.loads(response["result"]["content"][0]["text"])["units"][0]["body"]
         finally:
             stop_front(front)
     summary = summarize_broker_knowledge(journal)
@@ -288,18 +308,18 @@ def test_actual_os_boundary_denies_direct_corpus_and_state_but_relays_mcp(case, 
                 2,
                 "tools/call",
                 {
-                    "name": "knowledge_explain",
-                    "arguments": {"ref": "fixture-ref"},
+                    "name": "kb_explain",
+                    "arguments": {"refs": ["unit-reviewed@1"]},
                 },
             )
-            assert result["result"]["structuredContent"]["text"] == expected
+            assert json.loads(result["result"]["content"][0]["text"])["units"][0]["body"] == expected
             failed = request(
                 front,
                 3,
                 "tools/call",
                 {
-                    "name": "knowledge_query",
-                    "arguments": {"fail": True},
+                    "name": "kb_query",
+                    "arguments": {"query": ""},
                 },
             )
             assert failed["result"]["isError"] is True
@@ -348,8 +368,8 @@ def test_parent_cleanup_drain_does_not_claim_a_late_response_reached_the_front(c
     script = Path(config.runtime_read_paths[0])
     script.write_text(
         SERVER.replace(
-            "    print(json.dumps(",
-            "    import time; time.sleep(0.2)\n    print(json.dumps(",
+            "\n    print(json.dumps(",
+            "\n    import time; time.sleep(0.2)\n    print(json.dumps(",
         )
     )
     import base64

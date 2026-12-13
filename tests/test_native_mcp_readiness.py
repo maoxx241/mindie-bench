@@ -9,37 +9,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from test_knowledge_broker import setup_profile
+from test_knowledge_broker import CATALOG, setup_profile
+from test_knowledge_broker import SERVER as KB_SERVER
 
 from mindie_bench.models import Group, MCPServer, TerminalStatus
 from mindie_bench.runner.orchestrator import run_trial
 
-SERVER = """
-import json, sys, time
-for line in sys.stdin:
-    request = json.loads(line)
-    if "id" not in request:
-        continue
-    if request["method"] == "initialize":
-        time.sleep(1.5)
-        result = {
-            "protocolVersion": request["params"]["protocolVersion"],
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "slow-synthetic-startup", "version": "1"},
-        }
-    elif request["method"] == "tools/list":
-        result = {"tools": [
-            {"name": name, "description": "Synthetic startup contract fixture",
-             "inputSchema": {"type": "object", "properties": {}}}
-            for name in ["remote_bash", "knowledge_query", "knowledge_explain"]
-        ]}
-    else:
-        # Modern clients can probe server/discover before initialize.
-        print(json.dumps({"jsonrpc":"2.0", "id":request["id"],
-                          "error":{"code":-32601, "message":"Method not found"}}), flush=True)
-        continue
-    print(json.dumps({"jsonrpc":"2.0", "id":request["id"], "result":result}), flush=True)
-"""
+SERVER = KB_SERVER.replace(
+    repr(CATALOG), repr([*CATALOG, {"name": "remote_bash", "inputSchema": {"type": "object", "properties": {}}}])
+).replace('if method=="initialize":', 'if method=="initialize":\n        import time; time.sleep(1.5)')
 
 
 def test_declared_mcp_tools_are_visible_in_the_first_native_model_turn(case, corpus, monkeypatch):
@@ -150,8 +128,8 @@ def test_declared_mcp_tools_are_visible_in_the_first_native_model_turn(case, cor
     ]
     assert len(tool_outputs) == 1
     actual = json.dumps(tool_outputs[0])
-    assert "mcp__knowledge__knowledge_query" in actual
-    assert "mcp__knowledge__knowledge_explain" in actual
+    assert "mcp__knowledge__kb_query" in actual
+    assert "mcp__knowledge__kb_explain" in actual
     trial = output / receipt.trial_id
     events = [json.loads(line) for line in (trial / "broker.jsonl").read_text().splitlines()]
     session = [row for row in events if row["kind"] == "knowledge_session_open"][-1]["session_id"]

@@ -27,6 +27,7 @@ def post(gateway, payload):
         b"\xff\n",
         b"[]\n",
         b'{"jsonrpc":"2.0","method":"initialize","params":[]}\n',
+        b'{"jsonrpc":"2.0","method":"tools/call","params":{"name":"kb_query","arguments":{}}}\n',
     ],
 )
 def test_bad_client_frames_are_visible_without_poisoning_a_valid_session(case, corpus, malformed):
@@ -54,7 +55,7 @@ def test_bad_client_frames_are_visible_without_poisoning_a_valid_session(case, c
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {"name": "knowledge_query", "arguments": {"query": "valid after rejection"}},
+            "params": {"name": "kb_query", "arguments": {"query": "valid after rejection"}},
         }
         result = post(
             gateway,

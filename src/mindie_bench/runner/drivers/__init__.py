@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS
 from mindie_bench.models import HarnessConfig, Trajectory
 from mindie_bench.runner.profile_builder import Profile
 
@@ -21,12 +22,13 @@ def normalize_tool(name: str, server: str | None, components: dict) -> tuple[str
         encoded_server, name = name[5:].rsplit("__", 1)
         server = server or encoded_server
     component = components.get(server)
+    # DSH can emit an unqualified name. Never relabel an unrelated named server.
+    if name in UNIFIED_TOOLS and server is None and "knowledge" in components.values():
+        component = "knowledge"
     if component == "remote-dev" and not name.startswith("remote_"):
         name = "remote_" + name
-    if component == "knowledge" and name in {"query", "explain"}:
-        name = "knowledge_" + name
-    if component is None and (name == "mindie_entry" or name.startswith("knowledge_")):
-        component = "knowledge"
+    if component == "knowledge" and name not in UNIFIED_TOOLS:
+        component = None
     return name, component
 
 

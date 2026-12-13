@@ -90,10 +90,7 @@ class CodexDriver:
             "\n".join(lines) + "\n", encoding="utf-8"
         )
         capture_hook = profile.fingerprint.get("group") in {"G3", "G4"}
-        native_product = profile.fingerprint.get("native_product")
         hooks = {}
-        if native_product:
-            hooks["UserPromptSubmit"] = [{"hooks": [_hook_entry(native_product["prompt_hook"])]}]
         if capture_hook:
             hook = [
                 sys.executable,

@@ -370,7 +370,7 @@ def test_union_timing_deduplicates_parent_child_and_cross_component_overlap(case
         [
             call("parent", "pytest", name="remote_bash", start=0, end=10),
             call("child", "pytest", name="remote_bash", start=3, end=8),
-            call("knowledge", name="knowledge_query", start=7, end=12),
+            call("knowledge", name="kb_query", start=7, end=12),
         ],
         wall=15,
     )
@@ -402,7 +402,7 @@ def test_poll_wait_is_removed_from_remainder_but_is_not_a_test_attempt(case):
         case,
         [
             call("poll", name="remote_job_stdin", start=2, end=10, job_id="job", chars=""),
-            call("query", name="knowledge_query", start=7, end=12),
+            call("query", name="kb_query", start=7, end=12),
         ],
         wall=15,
     )

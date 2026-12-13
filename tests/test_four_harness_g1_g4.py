@@ -544,7 +544,7 @@ def test_g1_through_g4_trial_and_matrix_execution_with_rsi_and_qualification_gat
         calls=[
             ToolCall(
                 id="k1",
-                name="knowledge_query",
+                name="kb_query",
                 component="knowledge",
                 arguments={"query": "Ascend ACLGraph", "mode": "reuse"},
                 turn=1,
@@ -554,7 +554,7 @@ def test_g1_through_g4_trial_and_matrix_execution_with_rsi_and_qualification_gat
             ),
             ToolCall(
                 id="k2",
-                name="knowledge_query",
+                name="kb_query",
                 component="knowledge",
                 arguments={
                     "query": "Ascend ACLGraph",

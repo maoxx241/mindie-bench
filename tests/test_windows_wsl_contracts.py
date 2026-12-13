@@ -502,7 +502,7 @@ def test_knowledge_session_write_timeout_taints_stream_and_never_resubmits_on_cl
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": "knowledge_query", "arguments": {"query": "x" * 200000}},
+                "params": {"name": "kb_query", "arguments": {"query": "x" * 200000}},
             }
         ).encode()
         + b"\n"

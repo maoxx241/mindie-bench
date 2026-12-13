@@ -225,7 +225,7 @@ def test_nested_unknown_is_preserved_even_with_a_top_level_running_state():
     assert call.result_observation.exit_code == 0
 
 
-def test_codex_native_knowledge_completion_is_call_success_without_inventing_hits():
+def test_codex_completion_without_a_kb_receipt_is_not_a_verified_hit():
     driver = CodexDriver()
     driver.server_components = {"knowledge": "knowledge"}
     driver.consume(
@@ -235,7 +235,7 @@ def test_codex_native_knowledge_completion_is_call_success_without_inventing_hit
                 "id": "query-1",
                 "type": "mcp_tool_call",
                 "server": "knowledge",
-                "tool": "knowledge_query",
+                "tool": "kb_query",
                 "arguments": {"query": "some query"},
                 "status": "completed",
                 "result": {"content": [{"type": "text", "text": '{"results": []}'}]},
@@ -246,8 +246,8 @@ def test_codex_native_knowledge_completion_is_call_success_without_inventing_hit
         1,
     )
     observation = driver.trajectory().calls[0].result_observation
-    assert observation.classification == "success"
-    assert observation.classification_reason == "explicit_native_mcp_completion"
+    assert observation.classification == "protocol_error"
+    assert observation.classification_reason == "invalid_kb_receipt"
     assert observation.mcp_is_error is None
 
 
@@ -287,7 +287,7 @@ def test_unknown_native_error_is_not_overridden_by_a_false_mcp_error_flag():
                 "id": "query-1",
                 "type": "mcp_tool_call",
                 "server": "knowledge",
-                "tool": "knowledge_query",
+                "tool": "kb_query",
                 "status": "failed",
                 "error": {"message": "opaque native failure"},
                 "result": {"isError": False},

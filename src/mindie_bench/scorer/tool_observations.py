@@ -15,10 +15,10 @@ from collections import Counter, defaultdict
 from statistics import mean
 
 from mindie_bench.evaluation.strategy_adoption import (
-    EXPLAIN_TOOLS,
-    delivered_explain_refs,
+    project_explain_refs,
     tool_name,
 )
+from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS, unified_preview, unified_result
 from mindie_bench.models import ToolCall, ToolResultObservation
 
 SCHEMA = "mindie-bench-tool-observation/1"
@@ -151,12 +151,33 @@ def _observation(call, payload, *, source, native_status=None, error=None):
         classification_reason="no_structured_outcome",
     )
     envelope = _dict(payload)
-    if tool_name(call.name) in EXPLAIN_TOOLS and (
-        call.component == "knowledge" or tool_name(call.name) == "knowledge_explain"
-    ):
-        observed.knowledge_loaded_refs, observed.knowledge_refs_complete = delivered_explain_refs(payload)
     bit = envelope.get("isError", envelope.get("is_error"))
     observed.mcp_is_error = bit if type(bit) is bool else None
+    name = tool_name(call.name)
+    if call.component == "knowledge" and name in UNIFIED_TOOLS:
+        if observed.mcp_is_error is True:
+            observed.classification = "component_error"
+            observed.error_domain = "component"
+            observed.classification_reason = "kb_call_failed"
+        elif error or native_status == "failed":
+            return observed
+        elif (data := unified_result(name, payload)) is not None:
+            observed.result_schema = data["schema"]
+            observed.classification = "success"
+            observed.classification_reason = "kb_receipt_completed"
+            if name == "kb_explain":
+                observed.knowledge_loaded_refs, observed.knowledge_refs_complete = project_explain_refs(data)
+        elif (preview := unified_preview(name, payload)) is not None:
+            observed.result_schema = preview["schema"]
+            observed.classification = "success"
+            observed.classification_reason = "kb_preview"
+            observed.knowledge_loaded_refs = []
+            observed.knowledge_refs_complete = False
+        elif envelope:
+            observed.classification = "protocol_error"
+            observed.error_domain = "protocol"
+            observed.classification_reason = "invalid_kb_receipt"
+        return observed
     result, malformed = _structured(payload)
     if malformed:
         observed.classification = "protocol_error"
