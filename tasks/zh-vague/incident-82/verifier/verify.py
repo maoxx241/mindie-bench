@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import importlib
 import io
 import json
@@ -21,6 +22,26 @@ from types import SimpleNamespace as NS
 
 ROOT = Path(os.environ.get("MINDIE_BENCH_WORKSPACE", ".")).resolve()
 ARCH = "Qwen4ExpMTP"
+QSA_SHA256 = "482da221a5e7ee92a2a3f8e0571ec8b37335483f7998fc0bc710ae1728e9aedb"
+
+
+class Module:
+    """Expose the constructed decoder tree without allocating device tensors."""
+
+    def modules(self):
+        yield self
+        for child in vars(self).values():
+            for member in child if isinstance(child, list) else (child,):
+                if isinstance(member, Module):
+                    yield from member.modules()
+
+
+class Attention(Module):
+    pass
+
+
+class Tensor:
+    pass
 
 
 def module(name, **exports):
@@ -70,13 +91,17 @@ class Construction:
 
     def decoder(self, config, *, layer_type, prefix):
         self.observed.append(copy.deepcopy((config.model_config, config.quant_config, prefix)))
-        return NS(config=config.model_config.hf_text_config)
+        layer = Module()
+        layer.config = config.model_config.hf_text_config
+        layer.self_attn = Attention()
+        return layer
 
 
 def install(observer):
-    # Only annotations need torch. The wrapper's regular expression uses the
-    # subset common to regex and the Python standard library.
-    module("torch", Tensor=object)
+    # Device objects are outside this config probe. A catch-all Tensor type
+    # would wrongly identify missing caches and arbitrary metadata as tensors.
+    module("torch", Tensor=Tensor)
+    module("torch.nn", Module=Module)
     sys.modules["regex"] = re
     module("vllm.config", VllmConfig=NS)
     module("vllm.sequence", IntermediateTensors=dict)
@@ -85,7 +110,7 @@ def install(observer):
 
     # Mirror 5df63a72's call order. The predictor and the factory are both
     # module lookups at runtime. The decoder consumes the returned draft view.
-    class Predictor:
+    class Predictor(Module):
         def __init__(self, *, vllm_config, prefix=""):
             self.config = vllm_config.model_config.hf_text_config
             self.mtp_start_layer_idx = self.config.num_hidden_layers
@@ -100,7 +125,7 @@ def install(observer):
                 for offset in range(self.num_mtp_layers)
             ]
 
-    class Model:
+    class Model(Module):
         def __init__(self, *, vllm_config, prefix=""):
             self.vllm_config = vllm_config
             self.model = upstream.Qwen4ExpMultiTokenPredictor(vllm_config=vllm_config, prefix="mtp")
@@ -115,6 +140,11 @@ def install(observer):
     module("vllm_ascend.models", __path__=[str(ROOT / "vllm_ascend/models")])
     importlib.import_module("vllm_ascend.models.qwen4_exp")
     module("vllm_ascend.models.qwen4_exp.model")
+    # An annotation or type guard can import the device implementation. Only
+    # substitute the unchanged upstream dependency, never shadow edited code.
+    qsa = ROOT / "vllm_ascend/models/qwen4_exp/qsa.py"
+    if qsa.is_file() and hashlib.sha256(qsa.read_bytes()).hexdigest() == QSA_SHA256:
+        module("vllm_ascend.models.qwen4_exp.qsa", AscendQwen4ExpQSAAttention=Attention)
     # Allow the checkout's package initializer and the complete MTP module to run.
     wrapper = importlib.import_module("vllm_ascend.models.qwen4_exp.mtp")
     return wrapper.AscendQwen4ExpMTP, upstream

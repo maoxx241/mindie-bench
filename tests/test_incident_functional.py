@@ -122,6 +122,8 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
         if task_id == "incident-83":
             edited.add(Path(targets[0]).with_name("utils.py").as_posix())
             arms.extend(("bounded_retry", "shared_protocol", "broken_protocol"))
+        if task_id == "incident-82":
+            arms.extend(("typed_attention", "invalid_attention_import"))
         originals = {workspace / name: (workspace / name).read_bytes() for name in edited}
         for arm in arms:
             for path, data in originals.items():
@@ -132,6 +134,8 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 )
                 if arm in {"shared_context", "failing_context", "shared_class", "broken_class"}:
                     patch = "runner"
+                if arm in {"typed_attention", "invalid_attention_import"}:
+                    patch = "gold_patch"
                 subprocess.run(
                     [slot.git_exe, "apply", "--no-index", str(root / "oracle" / f"{patch}.diff")],
                     cwd=workspace,
@@ -140,6 +144,17 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                     check=True,
                     **subprocess_window_kwargs(),
                 )
+            if arm in {"typed_attention", "invalid_attention_import"}:
+                path = workspace / targets[0]
+                cls = "AscendQwen4ExpQSAAttention" if arm == "typed_attention" else "MissingAttention"
+                start = b"from typing import Any"
+                assert path.read_bytes().count(start) == 1
+                path.write_bytes(path.read_bytes().replace(start, start + (
+                    f"\nfrom .qsa import {cls} as Attention\n"
+                    "from torch.nn import Module\n"
+                    "from torch import Tensor\n"
+                    "assert issubclass(Attention, Module) and not isinstance(None, Tensor)"
+                ).encode()))
             if arm.startswith("bad_"):
                 # Same dispatch, but still creates daemonic children.
                 target = workspace / targets[0]
@@ -229,6 +244,7 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 "shared_protocol",
                 "shared_context",
                 "shared_class",
+                "typed_attention",
                 *INPLACE,
             }
             assert result.reward == float(expected) and result.correctness_verified is expected, (
