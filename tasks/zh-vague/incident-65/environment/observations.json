@@ -1,0 +1,65 @@
+{
+  "service": {
+    "model": "GLM-5.2",
+    "quantization": "W8A8C8",
+    "deployment": "1P1D",
+    "stage": "decode",
+    "dtype": "bfloat16",
+    "hidden_size": 6144,
+    "num_hidden_layers": 78,
+    "first_k_dense_replace": 3,
+    "routed_scaling_factor": 2.5,
+    "shared_experts": true,
+    "graph_compilation": true
+  },
+  "capture": {
+    "scope": "One TP rank, main model, expert output combine only",
+    "method": "CPU replay of post-functionalization graphs, dispatch events, no device timings",
+    "steps": 25,
+    "rows_per_step": 2,
+    "tensor_shape": [
+      2,
+      6144
+    ]
+  },
+  "window": [
+    {
+      "layer": 3,
+      "event": 0,
+      "op": "aten.mul.Tensor",
+      "inputs": [
+        "a",
+        2.5
+      ],
+      "output": "c"
+    },
+    {
+      "layer": 3,
+      "event": 1,
+      "op": "aten._foreach_add.List",
+      "inputs": [
+        [
+          "b"
+        ],
+        [
+          "c"
+        ]
+      ],
+      "output": [
+        "d"
+      ]
+    }
+  ],
+  "current": {
+    "steps_completed": 25,
+    "output_tensors": 1875,
+    "dispatches": 3750
+  },
+  "reference": {
+    "method": "Identical CPU replay on a known-good build",
+    "steps_completed": 25,
+    "output_tensors": 1875,
+    "dispatches": 1875
+  },
+  "device_latency_ms": null
+}

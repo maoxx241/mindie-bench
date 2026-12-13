@@ -1,0 +1,35 @@
+schema_version = "1.0"
+
+[task]
+instance_id = "incident-65"
+domain_category = "compiler_fusion"
+difficulty = "hard"
+evidence = "verified"
+role = "eval"
+
+[task.source]
+repository = "vllm-project/vllm-ascend"
+fix_commit = "e205cc96198855ba917bea307ef544c9cfb1fc2d"
+issue = "https://github.com/vllm-project/vllm-ascend/pull/19778"
+groups = ["G0", "G1", "G2"]
+validation_scope = "CPU Inductor graph replay, fusion dispatch count, functional equivalence and alias safety"
+
+[mindie_knowledge]
+corpus_id = "ascend"
+knowledge_gradient = "analogical"
+same_origin_task_hashes = []
+analogical_task_hashes = []
+target_files = ["vllm_ascend/compilation/passes/muls_add_pass.py"]
+
+[budget]
+max_turns = 100
+max_npu_runs = 6
+timeout_sec = 2700
+verifier_timeout_sec = 180
+
+[edit_scope]
+prefixes = ["vllm_ascend/"]
+
+[environment.l2]
+repo_path = "../../../repositories/vllm-ascend"
+base_commit = "0875da8bc578ab4bd65fa5aa544b212349d0214d"
