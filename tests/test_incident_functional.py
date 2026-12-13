@@ -86,6 +86,34 @@ def test_incident_control_without_checkout(task_id, tmp_path):
     assert check_probe(probe.name, observed.returncode, observed.stdout, probe)["status"] == "intact"
 
 
+def test_incident_81_fresh_planner_interpreter(tmp_path):
+    """An exec'ed planner can use a sibling transport and the forked worker's CPU policy."""
+    src = tmp_path / "vllm_ascend"
+    package = src / "eplb/core"
+    package.mkdir(parents=True)
+    (src / "__init__.py").write_text("raise RuntimeError('unexpected accelerator discovery')\n", encoding="utf-8")
+    (package / "transport.py").write_text(
+        "from vllm.logger import logger\n"
+        "from vllm_ascend.eplb.core.eplb_worker import EplbWorker\n"
+        "payload = {'moe_load': 17}\n"
+        "assert EplbWorker(shared_dict=payload).do_update() == 17\n"
+        "print(payload['expert_maps'])\n", encoding="utf-8",
+    )
+    # Scope the temporary package aliases and environment to one worker.
+    setup = (
+        "import runpy, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "runpy.run_path(sys.argv[1])['planner_imports'](Path('vllm_ascend').resolve(), Path.cwd())\n"
+        "subprocess.run([sys.executable, '-m', 'vllm_ascend.eplb.core.transport'], check=True)\n"
+    )
+    replay = subprocess.run(
+        [sys.executable, "-IB", "-c", setup, str(ROOT / "tasks/zh-vague/incident-81/verifier/eplb.py")],
+        cwd=tmp_path, check=True, capture_output=True, text=True, timeout=15,
+        **subprocess_window_kwargs(),
+    )
+    assert replay.stdout.strip() == "[17, 18]"
+
+
 @pytest.mark.parametrize("task_id", BUDGETS)
 def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
     root = ROOT / "tasks/zh-vague" / task_id
@@ -117,6 +145,9 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
         if task_id == "incident-81":
             edited.add("vllm_ascend/worker/model_runner_v1.py")
             edited.add("vllm_ascend/eplb/core/eplb_worker.py")
+            edited.add("vllm_ascend/utils.py")
+            edited.add("vllm_ascend/eplb/eplb_updator.py")
+            arms.extend(("shared_utility", "broken_utility", "thread_worker", "lost_update"))
             arms.extend(("bad_method", "bad_factory", "shared_context", "failing_context",
                          "shared_class", "broken_class"))
         if task_id == "incident-83":
@@ -128,7 +159,9 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
         for arm in arms:
             for path, data in originals.items():
                 path.write_bytes(data)
-            if arm != "original":
+            if arm in {"shared_utility", "broken_utility", "thread_worker", "lost_update"}:
+                _planner_variant(originals, arm)
+            elif arm != "original":
                 patch = "gold_patch" if arm in {"bounded_retry", "shared_protocol", "broken_protocol"} else (
                     arm.removeprefix("bad_")
                 )
@@ -244,6 +277,8 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 "shared_protocol",
                 "shared_context",
                 "shared_class",
+                "shared_utility",
+                "thread_worker",
                 "typed_attention",
                 *INPLACE,
             }
@@ -253,6 +288,8 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
             )
             if not expected:
                 assert result.error_type and result.failure_reason, (arm, result)
+            if arm == "lost_update":
+                assert "lost planner response" in result.failure_reason, result
             if arm == "runner_partial":
                 assert "record=true" in result.failure_reason, result
             if arm == "late":
@@ -263,3 +300,52 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 )
     finally:
         slot.cleanup()
+
+
+def _planner_variant(originals, arm):
+    """Independent planner implementations using the same runner and updater contracts."""
+    files = {p.name: p for p in originals}
+    runner = files["model_runner_v1.py"]
+    code = originals[runner]
+    if arm in {"shared_utility", "broken_utility"}:
+        helper = files["utils.py"]
+        enable = b"False" if arm == "shared_utility" else b"True"
+        helper.write_bytes(originals[helper] + (
+            b"\nfrom multiprocessing import current_process\n"
+            b"def prepare_planner():\n"
+            b"    current_process().daemon = " + enable + b"\n"
+        ))
+        imports = b"from vllm_ascend.utils import (\n"
+        target = b"            self.manager = Manager()"
+        assert code.count(imports) == code.count(target) == 1
+        code = code.replace(imports, imports + b"    prepare_planner as configure,\n")
+        runner.write_bytes(code.replace(target, b"            configure()\n" + target))
+        return
+
+    planner = files["eplb_worker.py"]
+    answer = b"response" if arm == "thread_worker" else b"response + 1"
+    # A real queue and a thread are sufficient to preserve dynamic EPLB.
+    planner.write_bytes(originals[planner].split(b"class EplbProcess:")[0] + (
+        b"from threading import Thread\nfrom queue import Queue\n"
+        b"class PlanLoop(Thread):\n"
+        b"    def __init__(self, shared_dict, **kwargs):\n"
+        b"        super().__init__(daemon=True)\n"
+        b"        self.shared_dict = shared_dict\n"
+        b"        self.planner_q, self.block_update_q = Queue(), Queue()\n"
+        b"        self.worker = EplbWorker(shared_dict, **kwargs)\n"
+        b"    def run(self):\n"
+        b"        while self.planner_q.get():\n"
+        b"            response = self.worker.do_update()\n"
+        b"            self.block_update_q.put(" + answer + b")\n"
+        b"    def stop(self): self.planner_q.put(0)\n"
+    ))
+    update = files["eplb_updator.py"]
+    update.write_bytes(originals[update].replace(b"EplbProcess", b"PlanLoop").replace(
+        b"self.process.pid", b"self.process.ident",
+    ).replace(b"self.process.terminate()", b"self.process.stop()"))
+    code = code.replace(b"EplbProcess", b"PlanLoop").replace(
+        b"self.manager = Manager()", b"self.manager = None",
+    ).replace(b"self.manager.dict(", b"dict(")
+    runner.write_bytes(code.replace(
+        b"self.process = self.eplb_process._launch_process()", b"self.eplb_process.start()",
+    ).replace(b"self.eplb_process, self.process)", b"self.eplb_process, self.eplb_process)"))

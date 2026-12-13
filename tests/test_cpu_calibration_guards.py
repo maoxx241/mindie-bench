@@ -8,6 +8,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from cpu_judge_fixtures import JUDGES, judge_fixture
 
 from mindie_bench.evaluation.edit_scope import public_instruction
 from mindie_bench.evaluation.oracle_freezer import freeze_oracle
@@ -19,14 +20,11 @@ from mindie_bench.runner.verifier import local_verifier
 from mindie_bench.runner.worktree_slot import WorktreeSlot
 
 ROOT = Path(__file__).resolve().parents[1]
-SAMPLER = "vllm-ascend-sampler-triton-topk-unfiltered-zh"
-ACLGRAPH = "vllm-ascend-aclgraph-capture-and-replay-zh"
-DSPARK = "dspark-mrv2-drafter-crash-zh-vague"
-MTP = "mtp-draft-slot-mapping-capacity-zh-vague"
-TASKS = [SAMPLER, ACLGRAPH, DSPARK, MTP]
+BANK = ROOT / "tasks/zh-vague"
+GUARDS = ["sampler", "aclgraph", "dspark", "mtp"]
 PATCHES = ["gold_patch", "equivalent", "partial", "wrong"]
 EXTRA_MUTATIONS = {
-    SAMPLER: {
+    "sampler": {
         "probability_underflow": (
             "rank_scores = logits",
             "rank_scores = logits.softmax(dim=-1, dtype=torch.float32)",
@@ -40,13 +38,13 @@ EXTRA_MUTATIONS = {
             "return logits.masked_fill(torch.isfinite(logits), 0.)\n\n\ndef _apply_top_k_top_p_pytorch",
         ),
     },
-    ACLGRAPH: {
+    "aclgraph": {
         "full_falls_back_to_eager": (
             "if aclgraph_runtime_mode == CUDAGraphMode.NONE or",
             "if aclgraph_runtime_mode == CUDAGraphMode.FULL or",
         )
     },
-    DSPARK: {
+    "dspark": {
         "stale_residual": (
             "if self._mtp_hidden_buffer is not None:",
             'if self._mtp_hidden_buffer is not None and not getattr(self, "_copied", False):\n'
@@ -68,8 +66,13 @@ EXTRA_MUTATIONS = {
 }
 
 
+def test_cpu_guard_assets_are_not_registered_tasks():
+    for filename in ("task.toml", "instruction.md", "soundness_receipt.json"):
+        assert not list(JUDGES.rglob(filename))
+
+
 def test_dspark_support_executes_predicates_with_immutable_method_tables():
-    judge = runpy.run_path(str(ROOT / "tasks/zh-vague" / DSPARK / "verifier/verify.py"))
+    judge = runpy.run_path(str(JUDGES / "dspark/verifier/verify.py"))
     tree = ast.parse("""
 ENABLED = frozenset({"dspark", "mtp"})
 SKIP = frozenset(unknown())
@@ -88,7 +91,7 @@ class Method:
 
 
 def test_dspark_device_seam_preserves_a3_decode_inputs():
-    judge = runpy.run_path(str(ROOT / "tasks/zh-vague" / DSPARK / "verifier/verify.py"))
+    judge = runpy.run_path(str(JUDGES / "dspark/verifier/verify.py"))
     device = judge["DecodeDeviceOperator"]
     cache = {"cu_seqlens_ori_kv": object()}
     fallback, compressed = object(), object()
@@ -98,12 +101,17 @@ def test_dspark_device_seam_preserves_a3_decode_inputs():
     assert device.get_dsa_decode_cu_seqlens_cmp_kv(compressed) is compressed
 
 
-@pytest.mark.parametrize("task_id", TASKS)
-def test_cpu_controls_are_private_and_portable(task_id: str):
-    root = ROOT / "tasks/zh-vague" / task_id
+@pytest.mark.parametrize("task_id", sorted(p.name for p in BANK.glob("incident-*")) + GUARDS)
+def test_cpu_controls_are_private_and_portable(task_id: str, tmp_path: Path):
+    root = judge_fixture(tmp_path, task_id) if task_id in GUARDS else BANK / task_id
     spec = TaskSpec.load(root)
     source = tomllib.loads((root / "task.toml").read_text(encoding="utf-8"))["environment"]["l2"]
-    assert source["repo_path"] == "../../../repositories/vllm-ascend"
+    if task_id in GUARDS:
+        assert spec.task.evidence == "synthetic"
+        assert not (root / "soundness_receipt.json").exists()
+    else:
+        assert source["repo_path"] == "../../../repositories/vllm-ascend"
+    assert Path(spec.environment["l2"].repo_path) == (ROOT / "repositories/vllm-ascend").resolve()
     prompt = public_instruction(root, task=spec)
     assert "vllm_ascend/" in prompt
     assert spec.edit_scope.rejected(["tests/repro_aclgraph_runner.py"]) == ["tests/repro_aclgraph_runner.py"]
@@ -117,11 +125,11 @@ def test_cpu_controls_are_private_and_portable(task_id: str):
             assert "/Users/" not in text and "mindie-bench-cpu-runtime-" not in text
 
 
-@pytest.mark.parametrize("task_id", TASKS)
+@pytest.mark.parametrize("task_id", GUARDS)
 def test_cpu_judge_rejects_semantically_wrong_repairs(task_id: str, tmp_path: Path):
     if not os.environ.get("MINDIE_BENCH_CPU_PYTHON"):
         pytest.skip("set MINDIE_BENCH_CPU_PYTHON to the locked torch CPU interpreter")
-    root = ROOT / "tasks/zh-vague" / task_id
+    root = judge_fixture(tmp_path, task_id)
     task = TaskSpec.load(root)
     source = task.environment["l2"]
     if not Path(source.repo_path).is_dir():

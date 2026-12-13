@@ -13,7 +13,7 @@ from mindie_bench.models import TaskSpec, TerminalStatus, VerifierResult
 from mindie_bench.runner.sealed_patch import patch_status
 
 ROOT = Path(__file__).resolve().parents[1]
-TASK = ROOT / "tasks/zh-vague/vllm-ascend-kda-varlen-chunk-eval-zh"
+TASK = ROOT / "tasks/zh-vague/incident-82"
 
 
 def command(patch: Path, output: Path) -> list[str]:
@@ -45,11 +45,11 @@ def test_ambiguous_patch_has_no_business_score(changes):
 
 
 @pytest.mark.parametrize("use_gold", [False, True])
-def test_replay_pinned_kda(tmp_path, use_gold, capsys):
+def test_replay_pinned_repository_patch(tmp_path, use_gold, capsys):
     if not os.environ.get("MINDIE_BENCH_CPU_PYTHON"):
         pytest.skip("requires a pinned CPU worker")
     if not Path(TaskSpec.load(TASK).environment["l2"].repo_path).is_dir():
-        pytest.skip("run tasks/zh-vague/prepare_kda_pair.py before worker verification")
+        pytest.skip("requires the pinned vLLM-Ascend source repository")
     original = tmp_path / "empty.patch"
     original.touch()
     args = command(TASK / "oracle/gold_patch.diff" if use_gold else original, tmp_path / "proof")
@@ -57,6 +57,7 @@ def test_replay_pinned_kda(tmp_path, use_gold, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result == json.loads((tmp_path / "proof/proof.json").read_bytes())
     assert result["terminal_status"] == ("completed_pass" if use_gold else "completed_fail")
+    assert result["source_commit"] == TaskSpec.load(TASK).environment["l2"].base_commit
     assert result["verification"]["oracle"]["status"] == "intact"
     assert result["cleanup_warning"] is None
     assert not (tmp_path / "proof/workspace").exists()

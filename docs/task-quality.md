@@ -38,4 +38,4 @@ uv run mindie-bench soundness --tier l2 --task tasks/zh-vague/incident-81 \
   --config configs/example.toml --recheck --output runs/rechecks/incident-81
 ```
 
-`task-audit` 还会审计用于规则和经验迁移对照的 L2 任务。正式题量以 `task-plan` 为准。分组与指标见[验收说明](acceptance.md)。
+工程目录只收录正式清单的八道评估题。规则反例与张量回归输入单独保存在 `tests/fixtures/cpu-judges`，只在测试临时目录生成任务。对照输入不参与题量或成功率统计。分组与指标见[验收说明](acceptance.md)。

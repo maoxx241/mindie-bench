@@ -79,6 +79,15 @@ def provide(name, **symbols):
         setattr(sys.modules[parent], leaf, module)
 
 
+class UpstreamLayerState:
+    """vLLM binds one row of the model-wide maps to each registered layer."""
+
+    def set_layer_state(self, moe_layer_idx, expert_load_view, logical_to_physical_map, logical_replica_count):
+        self.expert_load_view = expert_load_view[moe_layer_idx]
+        self.logical_to_physical_map = logical_to_physical_map[moe_layer_idx]
+        self.logical_replica_count = logical_replica_count[moe_layer_idx]
+
+
 class UpstreamState:
     """vLLM's load-time tensor ownership, without a distributed worker."""
 
@@ -91,6 +100,10 @@ class UpstreamState:
 
     def add_model(self, model, model_config, model_name=None):
         counts = [torch.tensor(0, dtype=torch.int32) for _ in range(self.parallel_config.num_ubatches)]
+        loads = torch.arange(EXPERTS, dtype=torch.int32).repeat(len(model.moe_layers), 1)
+        mapping = torch.arange(EXPERTS).repeat(len(model.moe_layers), 1).unsqueeze(-1)
+        for i, layer in enumerate(model.moe_layers):
+            layer.eplb_state.set_layer_state(i, loads, mapping, torch.ones_like(loads))
         self._propagate_shared_tensors(model, counts)
         self.model_states[model_config.compute_hash()] = SimpleNamespace(
             model=model,
@@ -132,6 +145,10 @@ def imports(runtime):
         return runtime.context
 
     provide("torch_npu")
+    runtime.capturing = False
+    torch.npu = SimpleNamespace(is_current_stream_capturing=lambda: runtime.capturing)
+    runtime.config = SimpleNamespace(use_v2_model_runner=True, scheduler_config=SimpleNamespace(max_num_batched_tokens=4096))
+    provide("vllm.config", get_current_vllm_config=lambda: runtime.config)
     provide("vllm.logger", logger=logging.getLogger("replay"))
     provide(
         "vllm.forward_context",
@@ -149,7 +166,7 @@ def imports(runtime):
         get_pcp_group=None,
         in_the_same_node_as=None,
     )
-    provide("vllm.distributed.eplb.eplb_state", EplbLayerState=object, EplbState=UpstreamState, EPLB_POLICIES={})
+    provide("vllm.distributed.eplb.eplb_state", EplbLayerState=UpstreamLayerState, EplbState=UpstreamState, EPLB_POLICIES={})
     provide("vllm.distributed.eplb.policy", AbstractEplbPolicy=object)
     provide(
         "vllm.model_executor.layers.fused_moe",
@@ -170,6 +187,7 @@ def imports(runtime):
     provide(
         "vllm_ascend.ascend_forward_context",
         _EXTRA_CTX=runtime, MoECommType=runtime.methods, use_cann_megamoe=None,
+        get_forward_context=current_context,
     )
     provide("vllm_ascend.lora.fused_moe", prepare_lora_indices=None, sync_lora_context=None)
     provide("vllm_ascend.quantization.quant_type", QuantType=SimpleNamespace(NONE=0))
@@ -196,7 +214,6 @@ def imports(runtime):
 def routed_imports(rt):
     """Import the submission's whole routed-experts module, including caller-side helpers."""
     fused = "vllm.model_executor.layers.fused_moe"
-    provide("vllm.config", get_current_vllm_config=lambda: SimpleNamespace(use_v2_model_runner=True))
     provide("vllm.distributed.utils", is_weak_contiguous=None)
     provide(fused + ".config", FusedMoEConfig=SimpleNamespace)
     provide(fused + ".unquantized_fused_moe_method", UnquantizedFusedMoEMethod=object)
@@ -303,6 +320,7 @@ def replay(rt, metrics, dp, rank, *, hidden=False, sp=False):
     )
     # The communication registry is keyed by the execution shape. Homogeneous
     # layers use one prepare/finalize instance, including its bound methods.
+    rt.config.parallel_config = SimpleNamespace(world_size=TP, world_size_across_dp=TP * dp)
     prepare = rt.prepare(config)
     rt.activations = {
         rt.methods.ALLGATHER: GatherActivationTransport(prepare),
@@ -325,9 +343,6 @@ def replay(rt, metrics, dp, rank, *, hidden=False, sp=False):
     state.add_model(model, model_config)
     enabled = state.should_record_tensor
     recorded = state.allgather_record_tensor
-    for layer in layers:
-        layer.expert_load_view = torch.arange(EXPERTS, dtype=torch.int32)
-        layer._set_local_expert_range(layer.expert_load_view)
     expected = [layer.expert_load_view.clone() for layer in layers]
     rows = rt.hidden_rows if hidden else 4096 // dp
     rt.max_tokens_across_dp = rows
@@ -343,6 +358,7 @@ def replay(rt, metrics, dp, rank, *, hidden=False, sp=False):
     phases = ("dbo", "context", "draft", "draft_next", "remote", "idle", "dbo", "warmup", "capture")
     for phase in phases if hidden else ("prefill",):
         draft = phase in {"draft", "draft_next"}
+        rt.capturing = phase == "capture"
         capture = phase in {"warmup", "capture"}
         managed = not (draft or capture)
         rt.group.calls[:] = [0, 0]
@@ -434,6 +450,7 @@ def replay(rt, metrics, dp, rank, *, hidden=False, sp=False):
             state.step()
 
     # Non-AllGather dispatch uses the operator counts, including prefix sums.
+    rt.capturing = False
     for group_type in (0, 1):
         enabled.fill_(True)
         counts = torch.arange(width, dtype=torch.int64)

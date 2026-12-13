@@ -36,33 +36,39 @@ def test_interpreter_contract_preserves_venv_and_explicit_override(monkeypatch, 
         _local_interpreters()
 
 
+def transfer_audit(root, evaluation):
+    # Assign the seed role only to this in-memory control. Both registered tasks stay eval.
+    seed = TaskSpec.load(root)
+    seed.task.role = "seed"
+    return audit_tasks([root, evaluation], [seed, TaskSpec.load(evaluation)], "l2", None)
+
+
 def test_transfer_rejects_a_new_prompt_with_the_seed_solution(tmp_path):
-    root = ZH / "vllm-ascend-kda-varlen-chunk-seed-zh"
+    root = ZH / "incident-65"
     copy = tmp_path / "held-out"
     shutil.copytree(root, copy)
     path = copy / "task.toml"
-    path.write_text(path.read_text().replace(root.name, copy.name).replace('role = "seed"', 'role = "eval"'))
+    path.write_text(path.read_text().replace(root.name, copy.name))
     (copy / "instruction.md").write_text("A different trigger for the identical repair.\n")
     path = copy / "soundness_receipt.json"
     write_json(path, read_json(path) | {"task_sha256": task_hash(copy)})
-    roots = [root, copy]
-    report = audit_tasks(roots, [TaskSpec.load(r) for r in roots], "l2", None)
+    report = transfer_audit(root, copy)
     assert report["eligible_eval"] == 0
     assert report["blockers"] == {"seed_solution_overlap": 1}
     assert report["tasks"][1]["same_patch_as_seed"]
     assert not any(row["same_case_as"] for row in report["tasks"])
 
 
-def test_current_transfer_tasks_require_distinct_repairs():
-    roots = sorted(ZH.glob("vllm-ascend-kda-varlen-chunk-*-zh"))
-    report = audit_tasks(roots, [TaskSpec.load(r) for r in roots], "l2", None)
+def test_transfer_accepts_distinct_repairs():
+    report = transfer_audit(ZH / "incident-65", ZH / "incident-66")
     assert report["eligible_eval"] == 1
+    assert [row["role"] for row in report["tasks"]] == ["seed", "eval"]
     assert report["eval_same_patch_as_seed"] == 0
 
 
 def test_inventory_excludes_cross_tier_candidate_duplicate(tmp_path):
     # A copied CPU task remains ineligible even with an extra L3 declaration.
-    source = ZH / "vllm-ascend-aclgraph-capture-and-replay-zh"
+    source = ZH / "incident-65"
     candidate = tmp_path / "duplicate"
     shutil.copytree(source, candidate)
     (candidate / "soundness_receipt.json").unlink()
@@ -106,7 +112,7 @@ def test_retired_receipts_are_not_runnable_tasks():
 
 
 def test_duplicate_eval_entries_are_not_cherry_picked(tmp_path):
-    root = ZH / "mtp-draft-slot-mapping-capacity-zh-vague"
+    root = ZH / "incident-82"
     second = tmp_path / "another"
     shutil.copytree(root, second)
     path = second / "task.toml"
@@ -130,7 +136,7 @@ def test_duplicate_eval_entries_are_not_cherry_picked(tmp_path):
 )
 def test_registered_proof_requires_actual_base_tier_and_zero_calls(tmp_path, change):
     root = tmp_path / "case"
-    shutil.copytree(ZH / "mtp-draft-slot-mapping-capacity-zh-vague", root)
+    shutil.copytree(ZH / "incident-82", root)
     path = root / "soundness_receipt.json"
     write_json(path, read_json(path) | change)
     with pytest.raises(ValueError, match="stale or incomplete"):
@@ -200,20 +206,18 @@ def test_controller_rejects_out_of_scope_edit_when_dotgit_is_hidden(case):
 
 
 def test_registered_scopes_match_public_prompts_and_audit():
-    roots = sorted(path.parent for path in ZH.glob("*/task.toml"))
+    roots = sorted(path.parent for path in ZH.rglob("task.toml"))
     specs = [TaskSpec.load(root) for root in roots]
     report = audit_tasks(roots, specs, "l2", None)
     bank = tomllib.loads((ZH.parents[1] / "benchmarks/engineering/acceptance.toml").read_text(encoding="utf-8"))
     incidents = {tid for lane in bank["repository"]["lanes"] for tid in lane}
-    assert incidents == {root.name for root in roots if root.name.startswith("incident-")}
-    assert len(roots) == report["total"] == 6 + len(incidents)
-    assert report["eligible_eval"] == len(roots) - 1 and not report["blockers"]
-    assert [row["instance_id"] for row in report["tasks"] if row["role"] == "seed"] == [
-        "vllm-ascend-kda-varlen-chunk-seed-zh"
-    ]
+    assert {root.relative_to(ZH).as_posix() for root in roots} == incidents
+    assert all(root.name == spec.task.instance_id for root, spec in zip(roots, specs, strict=True))
+    assert len(roots) == report["total"] == len(incidents)
+    assert report["eligible_eval"] == len(roots) and not report["blockers"]
+    assert all(row["role"] == "eval" for row in report["tasks"])
     assert report["eval_same_patch_as_seed"] == 0
-    # Only the single-file KDA fixture exposes a target path in the public edit scope.
-    assert report["eval_filename_hints"] == report["eval_target_path_hints"] == 1
+    assert report["eval_filename_hints"] == report["eval_target_path_hints"] == 0
     assert all(row["edit_scope_enforced"] for row in report["tasks"])
     for root, spec, row in zip(roots, specs, report["tasks"], strict=True):
         text = public_instruction(root)
@@ -235,7 +239,7 @@ def test_registered_scopes_match_public_prompts_and_audit():
 def test_scope_is_independent_of_task_name_and_knowledge_hints(case):
     root = case["task"]
     path = root / "task.toml"
-    original = path.read_text().replace("synthetic-dtype", "vllm-ascend-sampler-triton-topk-unfiltered-zh")
+    original = path.read_text().replace("synthetic-dtype", "incident-82")
     original = original.replace("module.py", "private-only.py")
     path.write_text(original)
     raw = (root / "instruction.md").read_bytes().decode()

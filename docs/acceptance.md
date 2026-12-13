@@ -19,6 +19,31 @@ The total of 135 sessions is a capacity plan. A plan is private, unexecuted inpu
 - G3 requires separate seed and evaluation attempts. Bind the source revision, captured artifact, independent readback and consumer lineage. Charge seed work separately. Distinguish successful setup, retrieval, application and improved task results.
 - On a CPU-only workspace, a remote tool catalog does not imply that an accelerator was granted. Describe which operations were reachable on the trial. Report external device controls separately.
 
+## Additional physical service checks
+
+Use [site_replay](../src/mindie_bench/runner/site_replay.py) for a separately
+frozen EP2 or GDN deployment. Keep its plan, token costs and physical receipts
+outside the engineering and CPU replay denominators. Record the scenario,
+capture digest, private manifest digest and probe digest before admission.
+The controller stores the original hardware observations and review pins
+outside the participant's workspace.
+
+1. Load the public capture with `load_site`. Check baseline, partial repair and
+   reference receipts with `audit_replays` before opening any model sessions.
+   Both faulty controls must produce actual output errors on the hidden workload.
+2. Call `SiteReplay.prepare` for each fresh session. The same observations are
+   accessible through local files in all arms. For the remote tool arms, bind
+   the approved alias to that snapshot and scope all reads to its root.
+3. Stop the client before `SiteReplay.submit`. The controller sends the bound
+   service source to the private A3 verifier. Pass the control and submission
+   receipts to `audit_replays`. It checks the source, workload, unique nonce
+   and physical evidence, including dispatch and combine checksums on both
+   EP2 cards or graph state and guard regions in GDN.
+
+A new hidden seed requires new controls. Preserve client failures, timeouts and
+unverified receipts separately from completed business outcomes. Count denied
+tool requests even if a later attempt succeeds.
+
 ## Metrics
 
 Count the planned model, a pinned CLI policy and the host's reported model

@@ -37,7 +37,7 @@ output directory for each recheck.
 
 ```sh
 export MINDIE_BENCH_CPU_PYTHON=/absolute/new-owned-cpu-runtime/venv/bin/python
-id=mtp-draft-slot-mapping-capacity-zh-vague
+id=incident-81
 uv run mindie-bench soundness --task "tasks/zh-vague/$id" --tier l2 \
   --config configs/example.toml --recheck --output "reports/rechecks/$id"
 ```

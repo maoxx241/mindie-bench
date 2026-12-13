@@ -74,7 +74,9 @@ def test_incident_75_observations_match_original(tmp_path, pinned_source):
 
 
 @pytest.mark.parametrize(
-    "control", ("original", *CONTROLS, "unconditional", "ignore_overrides", *DEFERRED_ERRORS, *PASSTHROUGH),
+    "control",
+    ("original", *CONTROLS, "unconditional", "ignore_overrides", *DEFERRED_ERRORS, *PASSTHROUGH,
+     "device_adaptor", "shifted_scales"),
 )
 def test_incident_75_sealed_replay(control, tmp_path, pinned_source):
     spec = TaskSpec.load(TASK)
@@ -82,6 +84,32 @@ def test_incident_75_sealed_replay(control, tmp_path, pinned_source):
     if control == "original":
         patch = tmp_path / "base.diff"
         patch.write_bytes(b"")
+    elif control in {"device_adaptor", "shifted_scales"}:
+        # Use the real A5 device interface for AllGather. A one-row shift must
+        # still fail even if the payload, dtype and expert counts are correct.
+        content = (TASK / "oracle/gold_patch.diff").read_bytes()
+        call = (
+            b"+            hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(\n"
+            b"+                hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL\n"
+            b"+            )"
+        )
+        assert content.count(call) == 1
+        content = content.replace(
+            call,
+            b"+            hidden_states, dynamic_scale = DeviceOperator.npu_dynamic_quant(\n"
+            b"+                hidden_states, act_quant_type=torch.float8_e4m3fn, use_mxfp_quant=True\n"
+            b"+            )",
+        )
+        if control == "shifted_scales":
+            content = content.replace(b"+389,23", b"+389,24").replace(b"+416,6", b"+417,6")
+            end = b"+            )\n         # Fuse the first dynamic quant"
+            assert content.count(end) == 1
+            content = content.replace(
+                end, b"+            )\n+            dynamic_scale = dynamic_scale.roll(1, 0)\n"
+                b"         # Fuse the first dynamic quant",
+            )
+        patch = tmp_path / f"{control}.diff"
+        patch.write_bytes(content)
     elif control in DEFERRED_ERRORS or control in PASSTHROUGH:
         original = (TASK / "oracle/deferred.diff").read_text(encoding="utf-8")
         if control in PASSTHROUGH:
@@ -108,7 +136,7 @@ def test_incident_75_sealed_replay(control, tmp_path, pinned_source):
         oracle_sha256=freeze_oracle(TASK, spec.oracle).sha256, patch=patch,
         patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest(), output=tmp_path / "proof",
     )
-    passed = control in ACCEPTED or control in {"omitted_dtype", "null_dtype"}
+    passed = control in ACCEPTED or control in {"omitted_dtype", "null_dtype", "device_adaptor"}
     result = proof["result"]
     assert proof["source_commit"] == pinned_source.base_commit and proof["cleanup_warning"] is None
     assert proof["terminal_status"] == (TerminalStatus.PASS if passed else TerminalStatus.FAIL), result
@@ -132,6 +160,9 @@ def test_incident_75_sealed_replay(control, tmp_path, pinned_source):
         assert result["failure_reason"] == "MC2 explicit: AssertionError: missing compressed dispatch payload"
     if control == "wrong_transport_scale":
         assert result["failure_reason"] == "MC2 explicit: expert input, scale pairing, combine output"
+    if control == "shifted_scales":
+        assert "AllGather mixed: expert input, scale pairing, combine output" in result["failure_reason"]
+        assert "MC2" not in result["failure_reason"]
     if control == "wrong_dtype":
         assert result["failure_reason"] == "MC2 explicit: AssertionError: incompatible MC2 passthrough dtype"
     if control == "wrong":
