@@ -1,0 +1,18 @@
+{
+  "schema": "field-evidence/1",
+  "scope": "CPU trace replay with integer observability probes, no hardware measurement",
+  "sources": [
+    {
+      "ref": "mindie://vllm-ascend/optimizations/speculative-decoding/mtp-kv-state/unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop@1",
+      "sha256": "9572f82d0b6846521b1e12873efcce9e89d80c2c78f732bd5bc82f650a36b086",
+      "lines": [64, 69],
+      "check": "Compare the cursor and both post-verification recurrent checkpoints with a serial consumer. Only final prompt chunks seed MTP."
+    },
+    {
+      "ref": "mindie://vllm-ascend/runtime/idle-dp-gdn-state/unit-vllm-ascend-idle-dp-gdn-state@3",
+      "sha256": "2af8f79690dedbbe400123de29e1659c9b368aaea3ab243f7759ad7dabe670cf",
+      "lines": [74, 77],
+      "check": "An idle rank joins collective coordination and leaves every state entry untouched."
+    }
+  ]
+}

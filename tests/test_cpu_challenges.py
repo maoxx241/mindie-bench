@@ -191,7 +191,7 @@ def test_fixture_only_solution_cannot_pass_hidden_inputs(tmp_path, task):
 @pytest.mark.skipif(not ISOLATION or not CPU_PYTHON, reason="requires a sandbox with a CPU interpreter")
 @pytest.mark.parametrize("arm", ["public/solution", "gold", "equivalent", "partial", "wrong"])
 @pytest.mark.parametrize("task", [
-    "performance/rank-wait", "field/service-17", "field/service-28", "field/service-41",
+    "performance/rank-wait", "field/service-17", "field/service-28", "field/service-41", "field/service-33",
 ])
 def test_external_engineering_controls(task, arm, tmp_path):
     root = SCRIPT.parents[2] / "benchmarks/engineering" / task
