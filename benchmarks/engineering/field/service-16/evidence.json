@@ -1,14 +1,14 @@
 {
   "schema": "field-evidence/1",
   "source": "MindIE-Agent/corpora",
-  "corpus_tree": "b47e5862cb116f00d89701446f0cb5bce72cc7be",
+  "corpus_tree": "9e0088884e846510636a5604fc9865053358e6d7",
   "scope": "Synthetic profiles for a greedy recurrent model. The estimate is confined to complete observed cycles at fixed output demand, not a live accelerator measurement.",
   "tasks": {
     "service-16": [
       {
-        "ref": "mindie://vllm-ascend/optimizations/speculative-decoding/mtp-kv-state/unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop@1",
-        "sha256": "9572f82d0b6846521b1e12873efcce9e89d80c2c78f732bd5bc82f650a36b086",
-        "lines": [58, 73],
+        "ref": "mindie://vllm-ascend/optimizations/speculative-decoding/mtp-kv-state/unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop@2",
+        "sha256": "ed2381140fe10e5edc4442e3e7e1da69ee5373c41faf93fc654ad9c6dfa0ce17",
+        "lines": [77, 94],
         "anchor": "state snapshots",
         "check": "Validate disjoint per-invocation KV storage, checkpoint capacity, accepted-state restoration and separate graph callables and static buffers under the exposed runner."
       },

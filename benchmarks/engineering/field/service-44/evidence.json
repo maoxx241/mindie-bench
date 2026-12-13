@@ -1,7 +1,7 @@
 {
   "schema": "field-evidence/1",
   "source": "MindIE-Agent/corpora",
-  "corpus_tree": "b47e5862cb116f00d89701446f0cb5bce72cc7be",
+  "corpus_tree": "9e0088884e846510636a5604fc9865053358e6d7",
   "scope": "CPU admission replay. Public free_mib is total minus used on the observed A3 dies, in binary units. Model geometry, allocator windows, pressure events and loss are synthetic stress fixtures. No hardware OOM, capacity guarantee or speedup is claimed.",
   "observations": [
     {
@@ -64,11 +64,11 @@
         "check": "Check per-rank ownership, equal extra expert placement, GQA pages, communicator slab rounding, aliases, half-open lifetimes and the explicit reserve."
       },
       {
-        "ref": "mindie://vllm-ascend/optimizations/speculative-decoding/mtp-kv-state/unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop@1",
-        "sha256": "9572f82d0b6846521b1e12873efcce9e89d80c2c78f732bd5bc82f650a36b086",
+        "ref": "mindie://vllm-ascend/optimizations/speculative-decoding/mtp-kv-state/unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop@2",
+        "sha256": "ed2381140fe10e5edc4442e3e7e1da69ee5373c41faf93fc654ad9c6dfa0ce17",
         "lines": [
-          58,
-          61
+          77,
+          80
         ],
         "anchor": "distinct KV cache layer slots",
         "check": "The serving build maps repeated draft invocations to separate history slots while retaining just one physical draft weight layer."

@@ -1,7 +1,7 @@
 {
   "schema": "field-evidence/1",
   "source": "MindIE-Agent/corpora",
-  "corpus_tree": "b47e5862cb116f00d89701446f0cb5bce72cc7be",
+  "corpus_tree": "9e0088884e846510636a5604fc9865053358e6d7",
   "scope": "CPU provisioning replay. The two anonymized A3 inventory slices and model dimensions are observed. Names, tariffs, device peaks, completion timings, receipts, site policy and workloads are synthetic. No measured deployment ranking or accelerator speedup is implied.",
   "observations": [
     {

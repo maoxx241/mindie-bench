@@ -1,10 +1,12 @@
-# Design and research review
+# Evaluation design
 
-The input was `mindie_agent_benchmark_strategy.md`, reviewed on 2026-10-16.
-The product design principles, architecture, harness lifecycle, and native
-runtime reuse documents in the parent `mindie-agent` checkout are authoritative.
-This independent repository contains evaluation tooling, not a new business
-workspace manager, plugin, service, or mandatory user workflow.
+The benchmark measures whether the unified MindIE-Agent helps a native client
+complete engineering tasks under a fixed budget. The [private task
+manifest](../benchmarks/engineering/acceptance.toml) groups observations by
+functionality, performance and accuracy. The symptom is the entire user request.
+Budgets and permissions are operational constraints, independent of the
+suspected cause. The [acceptance specification](acceptance.md) defines the
+comparisons and denominators.
 
 ## Adopted scope
 
@@ -24,7 +26,7 @@ Completion and total cost are primary. Routing, retrieval, tool errors, and hook
 or schema checks are diagnostics. Fast component tests do not establish product
 usefulness or hardware correctness.
 
-## Corrections to the proposal
+## Isolation and measurement
 
 1. An isolated HOME does not isolate filesystem access. The local agent runs
    under a default-deny macOS Seatbelt profile or a Linux bubblewrap namespace.
@@ -42,11 +44,9 @@ usefulness or hardware correctness.
    access is restricted by the OS. A parent broker permits only configured model
    inference routes, replay, and the assigned remote slot. It holds real model
    credentials; the agent gets a dummy broker credential. No route to GitHub's
-   REST/GraphQL APIs is exposed. Personal hooks are never copied. G3 Codex alone
-   enables a native Stop recorder in its fresh profile; capture remains an
-   explicitly configured local adapter outside the foreground agent. It requires
-   the actual thread identity, transcript and matching Stop event. Optional
-   indexer inference has its own pinned model, call cap and provider usage ledger.
+   REST/GraphQL APIs is exposed. Personal hooks are never copied. Use the separate
+   SDK capture worker for admitted G3 seeds only.
+
 3. Replay rules never enter an agent environment variable or mounted file.
    A shim sends a command to the parent, which evaluates external rules and
    returns only test feedback. A text-pattern replay is a surrogate, not proof
@@ -70,10 +70,10 @@ usefulness or hardware correctness.
 7. G3 needs temporal evidence, not just a preloaded warm snapshot. Each
    repetition/cluster/corpus lineage starts with a new physically filtered
    corpus; all selected evaluation origins are excluded initially. Only actual
-   seed captures flow into dependent evaluations. A completed failed seed can
-   contribute failure evidence if capture completes. Unknown seed effects or
-   failed capture stop dependent trials. Held-out evaluations never advance the
-   warm corpus, even when their own capture succeeds.
+   seed captures flow into dependent evaluations. A seed must pass its business
+   checks and complete independent readback. A failed dependency blocks
+   later evaluation. Held-out evaluations never advance the warm corpus.
+
 8. Frozen baselines depend on exact harness version/binary, model identifier,
    endpoint, budget, source commit, task digest, platform, and shared component
    revisions. They are not reusable forever or across a major-version label
@@ -228,44 +228,31 @@ because it uses an assigned NPU. Local profile/oracle restrictions remain
 separate from this privileged remote execution boundary. Hardware/topology
 behavior still needs live acceptance on the intended Ascend machine.
 
-Fresh workspaces alone cannot prevent a solution leaking through granted runtime
-paths. For the RMSNorm tasks, a dedicated derived image replaces the installed
-target class and its tests with blobs from the failing revision, removes visible
-Git history and stale bytecode, and records an inspected projection manifest.
-Generic guards in other classes are reviewed separately. This task-specific
-projection does not establish that arbitrary runtime dependencies are free of
-contamination; image identity and soundness proofs must follow each change.
-The three-family A2/A3 tasks additionally project the exact failing RoPE cache
-and sampler functions while preserving modern runtime interfaces. Their source,
-bytecode, relevant archives and symlink observations have explicit adjudications;
-opaque vendor binaries remain an inspection limit. A3 canonical RMSNorm tasks
-were separately revalidated against the final image without rewriting old proofs.
+Review runtime grants for source, tests, archives, bytecode and Git history.
+Pin the visible runtime for each task. Repeat soundness whenever that
+projection changes. A clean checkout alone cannot prevent an installed
+package from exposing a fixed implementation.
 
-## Native capture and local knowledge delivery
+## Native tooling and local knowledge
 
-The first-party adapter reuses the selected native Codex transcript parser,
-knowledge admission/capture engine, deterministic redactor, native small-model
-worker with LangMem, and `MaterialStore`/ReMe retrieval. It preserves redacted
-Markdown bodies as authoritative; summaries and indexes remain derived
-navigation. It records indexing usage before reporting completion.
+The unified SDK, filtered corpus and host skill belong to one product revision.
+G1 exposes tools without knowledge. G2 adds access to the approved knowledge
+surface. The native catalog must describe only operations the client can
+execute. A denied operation produces a correlated error on its own request
+and leaves the stream usable. Observe calls and matching receipts separately.
+These measurements never award task credit.
 
-For native model aliases, the parent supplies full Codex `ModelInfo` records
-exported by an explicitly recorded native CLI. The execution CLI and metadata
-export CLI identities can differ and must both be retained. The selected Codex
-adapter projects only the unique
-summary-model record into its fresh native home as `{"models":[...]}` and sets
-top-level `model_catalog_json`. The selected bytes enter route and worker-policy
-hashes. Missing, unreadable, malformed or ambiguous supplied metadata fails
-explicitly; native warning/error events remain visible. This does not copy a
-personal profile or unrelated model records.
+For G3, a passing seed starts an isolated local distillation worker. It may
+add exactly one previously absent pinned unit. An independent SDK process
+reads it from the updated feed and checks the body digest. The runner records
+the resulting corpus hash before handing it to the evaluation lineage.
+Retention, retrieval, application and improvement require separate evidence.
 
-Each seed publishes only to its isolated local bare Git repository. An
-independent clone verifies the published commit and package hashes, rebuilds
-retrieval, and reads actual references before the material enters that lineage's
-warm corpus. This local delivery does not exercise GitHub PR creation, Grok
-review, or public merge. Consumer readback also does not establish that a later
-foreground agent consulted or benefited from the material. Those observations,
-and full G0-G3 acceptance, need their own receipts.
+The private native scorer validates each completed attempt against the fixed
+submission and judge. A replacement judge may re-evaluate the original patch
+when the harness misrepresented a dependency or rejected valid behavior.
+This keeps the initial status, time and usage available for audit. A change
+to a model, product or public workspace starts a new experiment.
 
 ## Publication boundary
 

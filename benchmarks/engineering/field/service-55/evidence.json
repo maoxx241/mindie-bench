@@ -1,7 +1,7 @@
 {
   "schema": "field-evidence/1",
   "source": "MindIE-Agent/corpora",
-  "corpus_tree": "b47e5862cb116f00d89701446f0cb5bce72cc7be",
+  "corpus_tree": "9e0088884e846510636a5604fc9865053358e6d7",
   "scope": "Synthetic two-host MoE snapshots. Stage maxima and installation viability are tested, with no hardware speedup claim.",
   "tasks": {
     "service-55": [
