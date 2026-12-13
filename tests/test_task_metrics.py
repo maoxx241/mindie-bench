@@ -1,0 +1,152 @@
+"""Check independent success, telemetry, cost and matched denominators."""
+
+import json
+
+import pytest
+
+from mindie_bench.cli import main
+from mindie_bench.io import read_json, write_json
+from mindie_bench.scorer.acceptance import acceptance, tool_counts
+
+SUCCESS, FAIL = "completed_pass", "completed_fail"
+HOST = "agy"
+
+
+def matrix(root, tasks, stamp="one"):
+    plan = {
+        "agent": "fixed", "version": {HOST: {"model": "model", "effort": "xhigh"}},
+        "bindings": {task: {"kind": "field", "budget": 30, "oracle": task, "judge": "judge"} for task in tasks},
+        "schedule": {HOST: [[task, group] for task in tasks for group in ("G0", "G2")]},
+        "seed_sha256": stamp,
+    }
+    write_json(root / "plan.json", plan)
+    return plan
+
+
+def events(rpc=1, *, tool="kb_query", **values):
+    attrs = dict(peer=1, rpc=rpc, tool=tool)
+    result = dict(kind="receipt", **attrs, op_id=f"op-{rpc}", valid_rpc=True, error=False,
+                  effect_state="completed", schema="mindie-kb-query-result/3")
+    return [dict(kind="call", **attrs), {**result, **values}]
+
+
+def record(root, task, group, status, *, time=10, calls=(), timeout=False, tokens=100):
+    plan = read_json(root / "plan.json")
+    work = root / f"{HOST}-{task}-{group}"
+    verdict = dict(terminal_status=status, result=dict(reward=float(status == SUCCESS)),
+                   judge_sha256="judge", oracle_sha256=task, source_sha256="solution",
+                   seed_sha256=plan["seed_sha256"])
+    write_json(work / "verdict.json", verdict)
+    summary = tool_counts(HOST, group, calls)
+    write_json(work / "result.json", dict(
+        host=HOST, tid=task, group=group, status=status, solution="solution", version=plan["version"],
+        budget=30, admission=plan["bindings"][task], model_started=True, seconds=time,
+        agent=plan["agent"], reasons=["wall_deadline"] if timeout else [], verifier=verdict["result"],
+        native=dict(reported_input_tokens=tokens, reported_cache_read_tokens=35, output_tokens=20),
+        tools=dict(calls=summary.total, successful=summary.successful),
+    ))
+    (work / "tools.json").write_text(json.dumps(calls))
+    return work
+
+
+def test_matched_denominators_and_telemetry_do_not_override_outcomes(tmp_path):
+    matrix(tmp_path, ["win", "loss", "tie", "missing", "partial", "infra"])
+    record(tmp_path, "win", "G0", FAIL)
+    record(tmp_path, "win", "G2", SUCCESS)
+    record(tmp_path, "loss", "G0", SUCCESS)
+    record(tmp_path, "loss", "G2", FAIL, calls=events())
+    record(tmp_path, "tie", "G0", SUCCESS, time=25)
+    record(tmp_path, "tie", "G2", SUCCESS, time=15, calls=events(2, error=True))
+    record(tmp_path, "missing", "G0", SUCCESS)
+    write_json(tmp_path / f"{HOST}-partial-G0/started.json", {})
+    t = record(tmp_path, "partial", "G2", "unknown", timeout=True, tokens=None)
+    snapshots = [{"_meta": {"antigravity": {"turnUsage": dict(totalTokens=v, outputTokens=4, cachedReadTokens=3)}}}
+                 for v in (15, 50)]
+    write_json(t / "agy.json", dict(usage_updates=snapshots))
+    record(tmp_path, "infra", "G2", "infra_failed")
+    a, b = acceptance([tmp_path])["rows"]
+    assert a["planned"] == b["planned"] == 6
+    assert a["tools"]["success_rate"] is None
+    assert a["unknown"] == 1 and a["blocked"] == 1
+    assert b["valid"] == 3 and b["success_rate"] == pytest.approx(2/3)
+    assert b["completed_pass"] == 2 and b["timeouts"] == 1 and b["infra_failed"] == b["blocked"] == 1
+    assert b["paired"]["valid"] == 3 and b["paired"]["both_passed"] == 1
+    assert [b["paired"][k] for k in ("wins", "losses", "ties", "net_success")] == [1, 1, 1, 0]
+    assert b["paired"]["treatment_seconds"]["mean"] == 15
+    assert b["tools"]["calls"] == 2 and b["tools"]["success_rate"] == 0.5
+    assert b["usage"]["input_including_cache"] == 446 and b["usage"]["output"] == 84
+    assert b["usage"]["cache_read"] == 143
+    assert b["usage"]["lower_bound"] and b["usage"]["tokens_per_success"] is None
+
+
+def test_tool_counts_require_a_unique_completed_correlated_receipt():
+    good = events()
+    all_events = [
+        good[1], *good, good[1], *events(2, error=True), *events(3, effect_state="unknown"),
+        *events(4, schema="unrecognized"), *events(5, op_id="op-1"), *events(6, valid_rpc=False),
+        *events(7, tool="remote_read_file", schema=None), events(8)[0], dict(events(8)[1], peer=9),
+    ]
+    counts = tool_counts(HOST, "G2", all_events)
+    assert (counts.total, counts.successful, counts.knowledge, counts.knowledge_successful) == (8, 2, 7, 1)
+    assert tool_counts(HOST, "G1", good).successful == 0
+    assert tool_counts(HOST, "G0", good).successful == 0
+    with pytest.raises(ValueError, match="ambiguous"):
+        tool_counts(HOST, "G2", [good[0], good[0]])
+
+
+def test_repetitions_include_all_costs_without_double_counting_cached_input(tmp_path):
+    roots = [tmp_path / str(i) for i in range(2)]
+    for i, root in enumerate(roots):
+        matrix(root, ["a"], str(i))
+        record(root, "a", "G0", SUCCESS)
+        record(root, "a", "G2", SUCCESS if i else FAIL)
+    report = tmp_path / "metrics.json"
+    assert main(["task-metrics", "--input", str(roots[0]), "--input", str(roots[1]), "--output", str(report)]) == 0
+    metrics = read_json(report)["rows"][1]
+    assert metrics["usage"]["tokens_per_success"] == 240
+    assert metrics["paired"]["losses"] == 1 and metrics["paired"]["net_success"] == -1
+    with pytest.raises(ValueError, match="duplicate"):
+        acceptance([roots[0], roots[0]])
+    write_json(roots[0] / "plan.json", dict(read_json(roots[0] / "plan.json"), feed_sha256="other"))
+    with pytest.raises(ValueError, match="different experiments"):
+        acceptance(roots)
+
+
+def test_incomplete_auxiliary_data_preserves_verified_result(tmp_path):
+    matrix(tmp_path, ["a"])
+    d = record(tmp_path, "a", "G2", SUCCESS)
+    (d / "tools.json").unlink()
+    row = acceptance([tmp_path])["rows"][1]
+    assert row["completed_pass"] == 1 and row["tools"]["missing"] == 1
+    assert row["tools"]["success_rate"] is None
+    p = d / "verdict.json"
+    write_json(p, dict(read_json(p), source_sha256="stale"))
+    with pytest.raises(ValueError, match="verdict differs"):
+        acceptance([tmp_path])
+
+
+def test_recheck_requires_every_completed_patch_and_preserves_first_cost(tmp_path):
+    plan = matrix(tmp_path, ["a"])
+    binding = dict(kind="l2", instance_id="a", base="commit", oracle="v1", oracle_sha256="old", timeout=30)
+    plan["bindings"]["a"] = binding
+    write_json(tmp_path / "plan.json", plan)
+    bundle = tmp_path / "corrected"
+    write_json(bundle / "binding.json", dict(previous=binding, sha256="v2", oracle_sha256="new"))
+    for group in ("G0", "G2"):
+        d = record(tmp_path, "a", group, FAIL)
+        initial = dict(terminal_status=FAIL, patch_sha256=group, source_commit="commit", task_sha256="v1",
+                       oracle_sha256="old", result=dict(oracle_status="intact", reward=0))
+        write_json(d / "verdict.json", {"proof": initial})
+        write_json(d / "result.json", dict(read_json(d / "result.json"), patch_sha256=group, verifier=initial["result"]))
+        if group == "G2":
+            with pytest.raises(FileNotFoundError):
+                acceptance([tmp_path], rechecks=[bundle])
+        new = dict(initial, task_sha256="v2", oracle_sha256="new", terminal_status=SUCCESS,
+                   result=dict(oracle_status="intact", reward=1))
+        write_json(bundle / (d.name + ".json"), new)
+    result = acceptance([tmp_path], rechecks=[bundle])
+    assert all(c["status"] == SUCCESS and c["initial_verdict"] == FAIL for c in result["cells"])
+    assert all(r["usage"]["tokens_per_success"] == 120 for r in result["rows"])
+    write_json(bundle / (d.name + ".json"), dict(new, patch_sha256="replacement"))
+    with pytest.raises(ValueError, match="verdict differs"):
+        acceptance([tmp_path], rechecks=[bundle])
