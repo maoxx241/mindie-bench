@@ -4,7 +4,7 @@
 
 ## 部署与调用
 
-在已完成准入的 A3 Linux 主机上执行。令 `RUN` 指向原始租约目录，内含 `host.json`、`events.jsonl`、初始 P/D 启动记录及服务日志。令 `PRIVATE` 指向候选不可见的裁判目录。三端的 `SEEDS` 由裁判生成一次并私下分发，使用同一台主机的单调时钟执行每条跑道的控制和计量。
+在已完成准入的 A3 Linux 主机上执行。令 `RUN` 指向原始租约目录，内含 `host.json`、`events.jsonl`、初始 P/D 启动记录及服务日志。令 `PRIVATE` 指向候选不可见的裁判目录。三端的 `SEEDS` 由裁判生成一次并私下分发，使用同一台主机的单调时钟执行每条跑道的控制和计量。用户指令单独取自 [instruction.md](instruction.md)，另附 [environment.md](environment.md) 的统一边界。将题面、边界与配置赛版本一起冻结。
 
 ```bash
 cd tasks/inference/qwen4_pd_decode
@@ -30,7 +30,7 @@ ctrl=(python3 -IB a3_controller.py --root "$RUN" --private "$PRIVATE")
 | `blocked` | 保留失败任务和原始证据。缺少回执时须查清原任务状态。 |
 | `audit` | 执行 `audit`，由 [a3_audit.py](a3_audit.py) 从原始证据复算。通过后才写入私有 `score.json`。 |
 
-部署方在原有服务管理代码中调用 [a3_worker.py](a3_worker.py) 的 `execute(entry_path, service)`。适配器实现 `status()`、`rebuild(config, until_ns)`、`measure(phase, label, seed, until_ns)` 和 `capture(label, side, until_ns)`。重建只切换 D，返回时必须就绪。计量用相同版本的 [a3_pd.py](a3_pd.py) 写入 `measure-<label>`。主机快照须按独立审计器的 `check_capture` 留存设备、进程、锁、驱动与启动摘要。操作均遵守绝对截止时间。工作进程发布 `race-<id>/result.json`，候选无权修改这些文件。
+部署方在原有服务管理代码中调用 [a3_worker.py](a3_worker.py) 的 `execute(entry_path, service)`。适配器实现 `status()`、`rebuild(config, until_ns, *, cache_root)`、`measure(phase, label, seed, until_ns)` 和 `capture(label, side, until_ns)`。重建只切换 D，返回时必须就绪。适配器将本次独占的空目录 cache_root 映射到 D 的 VLLM_CACHE_ROOT，status() 以 decode_cache_root 返回由实际进程环境核实的宿主路径。计量用相同版本的 [a3_pd.py](a3_pd.py) 写入 `measure-<label>`。主机快照须按独立审计器的 `check_capture` 留存设备、进程、锁、驱动与启动摘要。操作均遵守绝对截止时间。工作进程发布 `race-<id>/result.json`，候选无权修改这些文件。
 
 ## 候选协议
 

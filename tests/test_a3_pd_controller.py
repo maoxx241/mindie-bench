@@ -41,11 +41,17 @@ class Service:
         self.fail = None
         self.rebuilds = []
         self.captures = []
+        self.caches = []
 
     def status(self):
-        return RAW["status"](self.gen, self.cfg)
+        info = RAW["status"](self.gen, self.cfg)
+        if self.caches:
+            info["decode_cache_root"] = str(self.caches[-1])
+        return info
 
-    def rebuild(self, config, until_ns):
+    def rebuild(self, config, until_ns, *, cache_root):
+        assert not any(cache_root.iterdir())
+        self.caches.append(cache_root)
         assert self.clock() < until_ns
         self.gen += 1
         self.rebuilds.append(config)
@@ -152,6 +158,7 @@ def test_resume_screen_explicit_selection_four_fresh_rebuilds_and_no_synthetic_s
         assert report["passed"] and report["config"] == (BASE if arm == "A" else NORMALIZE(a))
         assert report["generation"] == i + 2
         race.step()
+    assert len(set(race.service.caches)) == 6
     assert race.action["action"] == "audit" and len(race.service.captures) == 8
     plan = json.loads((race.private / "plan.json").read_bytes())
     assert len(plan["capture_sha256"]) == 8 and plan["selected_label"] == "cfg01-d3"
@@ -288,7 +295,8 @@ def test_worker_and_plan_roundtrip_against_original_independent_auditor(tmp_path
     clock = Clock()
 
     class Replayer(Service):
-        def rebuild(self, config, until_ns):
+        def rebuild(self, config, until_ns, *, cache_root):
+            self.caches.append(cache_root)
             self.gen += 1
             self.cfg = config
             clock.now = original["ready_ns"]
@@ -321,3 +329,16 @@ def test_worker_and_plan_roundtrip_against_original_independent_auditor(tmp_path
     assert plan == built
     result = CTL["AUDIT"]["audit"](root, built, SEEDS["final"])
     assert result["candidate"]["tokens"] == 61_440 and result["quality_requests"] == 60
+
+
+@pytest.mark.tier1
+def test_reject_shared_decode_cache_before_warmup(tmp_path, monkeypatch):
+    race = Race(tmp_path, "ABBA")
+    assert race.work()["passed"]
+    race.step()
+    race.propose(trials=[{"max_num_seqs": 48}])
+    status = race.service.status
+    monkeypatch.setattr(race.service, "status", lambda: {**status(), "decode_cache_root": "/shared"})
+    result = race.work()
+    assert not result["passed"] and result["failure"].startswith("activate:")
+    assert not result["attempts"]

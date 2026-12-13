@@ -28,7 +28,7 @@ class Service(Protocol):
 
     def status(self) -> dict: ...
 
-    def rebuild(self, config: dict, until_ns: int) -> None: ...
+    def rebuild(self, config: dict, until_ns: int, *, cache_root: Path) -> None: ...
 
     def measure(self, phase: str, label: str, seed: str, until_ns: int) -> None: ...
 
@@ -93,8 +93,15 @@ def execute(entry: Path, service: Service, *, clock: Callable[[], int] = time.mo
             if act == "baseline":
                 require(generation == 0 and cfg == CONTROL["normalize"]({}), "not the initial Decode service")
             else:
-                service.rebuild(decode(encode(cfg)), min(until, clock() + 1200 * CONTROL["NS"]))
+                # A repeated config can otherwise load a stale graph for a different model head.
+                cache = race / "vllm-cache"
+                cache.mkdir(mode=0o700)
+                service.rebuild(decode(encode(cfg)), min(until, clock() + 1200 * CONTROL["NS"]),
+                                cache_root=cache)
                 current = service.status()
+                require(current["decode_cache_root"] == str(cache) and cache.resolve(strict=True) == cache,
+                        "reused Decode compiler cache")
+                report["cache_scope"] = cache.relative_to(root).as_posix()
                 generation += 1
             status = AUDIT["check_status"](current, job["run"], generation, cfg)
             require(encode(status["roles"]["p"]) == producer_state, "producer changed during rebuild")
