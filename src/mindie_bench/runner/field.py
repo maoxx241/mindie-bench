@@ -25,7 +25,7 @@ ACCESS = """<environment>
 """
 
 
-def _read(path: Path, limit: int) -> bytes:
+def read_regular(path: Path, limit: int) -> bytes:
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode):
         raise ValueError("expected a regular file")
@@ -67,7 +67,7 @@ class Incident:
     def prepare(self, workspace: Path) -> None:
         workspace.mkdir(mode=0o700, exist_ok=False)
         for name, expected in self.public:
-            raw = _read(self.root / "public" / name, 1 << 20)
+            raw = read_regular(self.root / "public" / name, 1 << 20)
             if _sha(raw) != expected:
                 raise RuntimeError("field fixture changed")
             p = workspace / name
@@ -79,9 +79,9 @@ class Incident:
         if workspace.is_symlink() or not workspace.is_dir():
             raise ValueError("replaced workspace")
         for name, expected in self.public:
-            if name != SOLVER and _sha(_read(workspace / name, 1 << 20)) != expected:
+            if name != SOLVER and _sha(read_regular(workspace / name, 1 << 20)) != expected:
                 raise ValueError("modified read-only service fixture")
-        raw = _read(workspace / SOLVER, 128 * 1024)
+        raw = read_regular(workspace / SOLVER, 128 * 1024)
         with dest.open("xb") as stream:
             stream.write(raw)
         return _sha(raw)
@@ -94,12 +94,12 @@ def load_incident(repo: Path, task: str) -> Incident:
     public = root / "public"
     if public.resolve(strict=True) != public:
         raise ValueError("invalid public fixture root")
-    records = {name: _read(public / name, 1 << 20) for name in PUBLIC}
+    records = {name: read_regular(public / name, 1 << 20) for name in PUBLIC}
     symptom = records["instruction.md"].decode("utf-8").strip()
     if len(symptom.splitlines()) != 1 or len(symptom) > 35:
         raise ValueError("expected one observable symptom")
     return Incident(
         task, root, symptom, tuple((name, _sha(body)) for name, body in records.items()),
-        _sha(_read(root / "judge.py", 1 << 20)),
-        _sha(_read(repo / "tasks/cpu_challenges/judge.py", 1 << 20)),
+        _sha(read_regular(root / "judge.py", 1 << 20)),
+        _sha(read_regular(repo / "tasks/cpu_challenges/judge.py", 1 << 20)),
     )
