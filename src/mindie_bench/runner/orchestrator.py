@@ -368,6 +368,7 @@ def run_trial(
                 consume=driver.consume,
                 gateway=gateway,
                 cancelled=cancelled,
+                harness=config.harness.name,
             )
             wall_clock = result.elapsed
             gateway.finish_inference()
@@ -377,6 +378,7 @@ def run_trial(
                 returncode=result.returncode,
                 stop_reason=result.stop_reason,
                 started_monotonic_sec=result.started_monotonic_sec,
+                resource_warnings=result.resource_warnings,
             )
             trajectory = driver.trajectory()
             trajectory.total_turns = max(trajectory.total_turns, gateway.model_calls)

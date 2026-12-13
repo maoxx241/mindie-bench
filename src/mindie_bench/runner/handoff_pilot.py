@@ -24,6 +24,7 @@ from mindie_bench.host_acceptance.source import source_acceptance
 from mindie_bench.io import digest, sha256_file, tree_hash, write_json
 from mindie_bench.models import TerminalStatus
 from mindie_bench.runner.drivers import driver_for
+from mindie_bench.runner.drivers.dsh import is_resource_warning
 from mindie_bench.runner.handoff_task import Arm, Trial, check_ledger, evidence, prompt
 from mindie_bench.runner.termination import spawn_owned_popen, terminate_process_group
 
@@ -103,6 +104,7 @@ class Native:
     permission_mode: str | None
     reported_input_tokens: int | None
     reported_cache_read_tokens: int | None
+    resource_warnings: int = 0
 
 
 def observe(host: str, path: Path) -> Native:
@@ -111,10 +113,15 @@ def observe(host: str, path: Path) -> Native:
     complete = delegated = False
     denials = 0
     tokens = inputs = cached = reported_model = permission_mode = None
-    opens = finishes = 0
+    opens = finishes = resource_warnings = 0
     with path.open("rb") as stream:
         for line in stream:
+            if host == "dsh" and is_resource_warning(line.decode("utf-8")):
+                resource_warnings += 1
+                continue
             event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError("native JSONL event is not an object")
             if driver is not None:
                 driver.consume(event, 0.0, 1)
                 opens += int(event.get("type") in {"thread.started", "session"})
@@ -172,6 +179,7 @@ def observe(host: str, path: Path) -> Native:
         permission_mode,
         inputs if type(inputs) is int and inputs >= 0 else None,
         cached if type(cached) is int and cached >= 0 else None,
+        resource_warnings,
     )
 
 

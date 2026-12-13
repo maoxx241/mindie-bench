@@ -35,6 +35,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from mindie_bench.runner.drivers.dsh import is_resource_warning
 from mindie_bench.runner.host_platform import subprocess_window_kwargs
 from mindie_bench.runner.termination import spawn_owned_popen, terminate_process_group
 
@@ -47,6 +48,7 @@ class ProcessResult:
     errors: list[dict[str, str]] = field(default_factory=list)
     started: bool = False
     started_monotonic_sec: float | None = None
+    resource_warnings: int = 0
 
 
 def stream_process(
@@ -62,6 +64,7 @@ def stream_process(
     consume,
     gateway,
     cancelled=None,
+    harness: str | None = None,
 ) -> ProcessResult:
     result = ProcessResult()
     close_owner = lambda: None  # noqa: E731
@@ -188,7 +191,8 @@ def stream_process(
                 # Flush before interpretation: malformed or unknown terminal
                 # events cannot erase already-observed native evidence.
                 text = chunk.decode("utf-8")
-                if text.startswith("Client.listResources() called"):
+                if harness == "dsh" and is_resource_warning(text):
+                    result.resource_warnings += 1
                     err.write(chunk)
                     err.flush()
                     continue
