@@ -86,6 +86,34 @@ def test_incident_control_without_checkout(task_id, tmp_path):
     assert check_probe(probe.name, observed.returncode, observed.stdout, probe)["status"] == "intact"
 
 
+def test_incident_81_fresh_planner_interpreter(tmp_path):
+    """An exec'ed planner can use a sibling transport and the forked worker's CPU policy."""
+    src = tmp_path / "vllm_ascend"
+    package = src / "eplb/core"
+    package.mkdir(parents=True)
+    (src / "__init__.py").write_text("raise RuntimeError('unexpected accelerator discovery')\n", encoding="utf-8")
+    (package / "transport.py").write_text(
+        "from vllm.logger import logger\n"
+        "from vllm_ascend.eplb.core.eplb_worker import EplbWorker\n"
+        "payload = {'moe_load': 17}\n"
+        "assert EplbWorker(shared_dict=payload).do_update() == 17\n"
+        "print(payload['expert_maps'])\n", encoding="utf-8",
+    )
+    # Scope the temporary package aliases and environment to one worker.
+    setup = (
+        "import runpy, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "runpy.run_path(sys.argv[1])['planner_imports'](Path('vllm_ascend').resolve(), Path.cwd())\n"
+        "subprocess.run([sys.executable, '-m', 'vllm_ascend.eplb.core.transport'], check=True)\n"
+    )
+    replay = subprocess.run(
+        [sys.executable, "-IB", "-c", setup, str(ROOT / "tasks/zh-vague/incident-81/verifier/eplb.py")],
+        cwd=tmp_path, check=True, capture_output=True, text=True, timeout=15,
+        **subprocess_window_kwargs(),
+    )
+    assert replay.stdout.strip() == "[17, 18]"
+
+
 @pytest.mark.parametrize("task_id", BUDGETS)
 def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
     root = ROOT / "tasks/zh-vague" / task_id
