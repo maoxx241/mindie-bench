@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -84,10 +85,17 @@ def main() -> int:
 
     # 2. Run capture + multi-step variable-batch replay comparison against Eager
     try:
-        report = repro.run_aclgraph_vs_eager()
+        # The pinned simulator rejects replay before a successful capture.
+        # Eager fallback can match every tensor without exercising the graph.
+        graph = repro._SimulatedNPUGraph
+        with patch.object(graph, "replay", autospec=True, side_effect=graph.replay) as replay:
+            report = repro.run_aclgraph_vs_eager()
     except Exception as exc:
         return _fail(f"run_aclgraph_vs_eager raised {type(exc).__name__}: {exc}", type(exc).__name__)
 
+    calls = replay.call_args_list
+    if len(calls) != 2 or calls[0].args[0] is not calls[1].args[0]:
+        return _fail("Both variable-batch decode steps must replay the same captured graph")
     if not report.get("matches_eager"):
         return _fail(f"ACLGraph replay diverged from Eager: {report}")
     if float(report["step1_max_abs_err"]) >= 1e-5:

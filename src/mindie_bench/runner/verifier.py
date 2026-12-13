@@ -188,6 +188,12 @@ def _run_local_judge(command, *, cwd, env, timeout):
         process.stderr.close()
 
 
+_CPU_SCOPES = frozenset({
+    "cpu_behavior", "cpu_tensor_correctness", "controlled_offline_fixture",
+    "controlled_cpu_tensor_and_ablation_contract",
+})
+
+
 def parse_verifier(
     returncode: int,
     stdout: str,
@@ -209,10 +215,7 @@ def parse_verifier(
                 raise ValueError("verifier reward contradicts exit status")
             if value.oracle_status == "oracle_tampered":
                 return value
-            cpu_scope = value.validation_scope in {
-                "cpu_behavior", "cpu_tensor_correctness", "controlled_offline_fixture",
-                "controlled_cpu_tensor_and_ablation_contract",
-            }
+            cpu_scope = value.validation_scope in _CPU_SCOPES
             if cpu_scope and (value.native_kernel_bound is True
                               or value.measured_npu_speedup is not None
                               or value.speedup_ratio is not None):
@@ -621,6 +624,17 @@ def remote_verifier(
                 performance_nonce=nonce,
                 oracle_manifest_sha256=oracle_manifest.sha256,
             )
+            # Hosting a CPU judge on an NPU worker cannot establish L3 coverage.
+            # Preserve its output, including failures, outside the device denominator.
+            if value.validation_scope in _CPU_SCOPES and value.oracle_status != "oracle_tampered":
+                record["cpu_observation"] = value.model_dump()
+                value = VerifierResult(
+                    reward=0.0,
+                    validation_scope=value.validation_scope,
+                    verification_status="unsupported",
+                    performance_status="unmeasured",
+                    failure_reason="unsupported:cpu_only_judge_on_npu_worker",
+                )
     except Exception as error:
         if getattr(remote, "operation_unknown", False) and not isinstance(error, UnknownExternalEffects):
             unknown = UnknownExternalEffects(f"remote verifier effects are unknown: {error}")

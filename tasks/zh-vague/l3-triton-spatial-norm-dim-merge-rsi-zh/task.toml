@@ -3,7 +3,7 @@ schema_version = "1.0"
 instance_id = "l3-triton-spatial-norm-dim-merge-rsi-zh"
 domain_category = "controlled_cpu_operator_numerical_correctness"
 difficulty = "hard"
-evidence = "verified"
+evidence = "candidate"
 role = "eval"
 [task.source]
 repository = "vllm-project/vllm-ascend"

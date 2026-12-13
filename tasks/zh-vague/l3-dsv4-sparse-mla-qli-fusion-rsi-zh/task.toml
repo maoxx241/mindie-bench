@@ -3,7 +3,7 @@ schema_version = "1.0"
 instance_id = "l3-dsv4-sparse-mla-qli-fusion-rsi-zh"
 domain_category = "runtime_schedule"
 difficulty = "hard"
-evidence = "verified"
+evidence = "candidate"
 role = "eval"
 [task.source]
 repository = "vllm-project/vllm-ascend"

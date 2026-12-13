@@ -83,6 +83,26 @@ def task(tmp_path):
     return root, trial
 
 
+@pytest.mark.parametrize("scope", [
+    "cpu_behavior", "cpu_tensor_correctness", "controlled_offline_fixture",
+    "controlled_cpu_tensor_and_ablation_contract",
+])
+@pytest.mark.parametrize("reward", [0, 1])
+def test_cpu_only_observation_is_neither_a_device_win_nor_a_device_loss(task, scope, reward):
+    root, trial = task
+    (root / "verifier/test.sh").write_text(
+        f"""printf '{{"reward":{reward},"validation_scope":"{scope}"}}\\n'\nexit {1 - reward}\n""",
+        encoding="utf-8", newline="\n",
+    )
+    contract = OracleContract()
+    value, record = remote_verifier(
+        root, LocalJudgeTransport(), trial, 10, freeze_oracle(root, contract), contract, None
+    )
+    assert value.reward == 0 and value.verification_status == "unsupported"
+    assert value.oracle_status == "intact" and value.validation_scope == scope
+    assert record["cpu_observation"]["reward"] == reward
+
+
 def test_remote_judge_binds_nonce_and_oracle_and_preserves_actual_bytes(task):
     root, trial = task
     remote, contract = LocalJudgeTransport(), OracleContract()
