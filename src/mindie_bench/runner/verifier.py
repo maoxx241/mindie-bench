@@ -477,17 +477,19 @@ def _private_remote_script(manifest: FrozenOracle, contract: OracleContract, tim
         if hashlib.sha256(raw).hexdigest() != expected:
             raise OracleTampered(f"oracle changed while staging private transport: {relative}")
         files[relative] = base64.b64encode(raw).decode("ascii")
-    payload = base64.b64encode(
-        json.dumps(
-            {
-                "files": files,
-                "expected": dict(manifest.files),
-                "probes": [probe.model_dump(mode="json") for probe in contract.probes],
-                "timeout": timeout,
-            }
-        ).encode()
-    ).decode("ascii")
-    command = shlex.join(["python3", "-I", "-c", _PRIVATE_REMOTE_JUDGE, payload])
+    # A single Linux argv entry may be limited to 128 KiB. Only the fixed
+    # program belongs in argv. The quoted here-document carries one JSON line
+    # on stdin (escaped newlines, no shell expansion or delimiter collision).
+    payload = json.dumps(
+        {
+            "files": files,
+            "expected": dict(manifest.files),
+            "probes": [probe.model_dump(mode="json") for probe in contract.probes],
+            "timeout": timeout,
+        },
+        separators=(",", ":"),
+    )
+    command = shlex.join(["python3", "-I", "-c", _PRIVATE_REMOTE_JUDGE])
     return (
         "set -u\n"
         'oracle_tmp=$(mktemp -d "${TMPDIR:?}/mindie-oracle.XXXXXX") || exit 73\n'
@@ -501,7 +503,8 @@ def _private_remote_script(manifest: FrozenOracle, contract: OracleContract, tim
         '  exit "$original_status"\n'
         "}\n"
         "trap cleanup_oracle EXIT\n"
-        'export MINDIE_BENCH_ORACLE_ROOT="$oracle_tmp"\n' + command + "\n"
+        'export MINDIE_BENCH_ORACLE_ROOT="$oracle_tmp"\n'
+        f"{command} <<'MINDIE_ORACLE_JSON'\n{payload}\nMINDIE_ORACLE_JSON\n"
     ).encode()
 
 

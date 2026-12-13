@@ -115,6 +115,28 @@ def test_remote_judge_binds_nonce_and_oracle_and_preserves_actual_bytes(task):
     assert (trial / "verifier.stdout").read_bytes() == b'{"reward":1}\r\n'
 
 
+def test_large_private_bundle_travels_on_stdin_and_is_not_shell_expanded(task):
+    root, trial = task
+    # Larger than Linux MAX_ARG_STRLEN on a 4 KiB page host. A probe argument
+    # containing shell syntax must reach the verifier byte for byte.
+    (root / "oracle/golden.py").write_bytes(b"# control\n" * 30_000)
+    literal = "$(printf expanded) `printf more` ${HOME}\nMINDIE_ORACLE_JSON\n"
+    probe = OracleProbe(
+        name="literal",
+        command=["python3", "-c", "import sys; sys.stdout.write(sys.argv[1])", literal],
+        expected_returncode=0,
+        stdout_sha256=hashlib.sha256(literal.encode()).hexdigest(),
+    )
+    remote, contract = LocalJudgeTransport(), OracleContract(probes=[probe])
+    frozen = freeze_oracle(root, contract)
+    value, record = remote_verifier(root, remote, trial, 10, frozen, contract, None)
+    program, marker, payload = remote.calls[0][0].partition(b"<<'MINDIE_ORACLE_JSON'\n")
+    assert marker and len(program) < 128 * 1024 < len(payload)
+    assert value.reward == 1 and value.oracle_status == "intact"
+    assert record["oracle"]["before"] == record["oracle"]["after"]
+    assert not list(remote.tmp.glob("mindie-oracle.*"))
+
+
 @pytest.mark.parametrize("when", ["before", "after"])
 def test_remote_judge_cannot_pass_when_local_oracle_changes(task, when):
     root, trial = task

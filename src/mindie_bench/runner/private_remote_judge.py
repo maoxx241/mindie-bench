@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 
-payload=json.loads(base64.b64decode(sys.argv[1], validate=True))
+payload=json.load(sys.stdin.buffer)
 root=pathlib.Path(os.environ["MINDIE_BENCH_ORACLE_ROOT"])
 inner_budget=max(.001, float(payload["timeout"]))
 deadline=time.monotonic()+inner_budget
