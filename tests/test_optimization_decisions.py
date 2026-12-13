@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 OPTIMIZATION = Path(__file__).resolve().parents[1] / "benchmarks/engineering/optimization"
-TASKS = ("pd-frontier", "holdout")
+TASKS = ("pd-frontier", "holdout", "search-pools")
 
 
 @pytest.mark.tier0
@@ -128,3 +128,50 @@ def test_abba_never_silently_retries_business_failures_or_drops_incomplete_pairs
     assert expected(cases("recovered"))["invalid"] == [[1, 0]]
     recovered = expected(cases("retry"))
     assert recovered["decision"] == "adopt" and recovered["retried"] == [[1, 0], [2, 0]]
+
+
+@pytest.mark.tier0
+def test_pool_deployment_needs_shared_build_reuse_and_half_open_communication():
+    judge = runpy.run_path(str(OPTIMIZATION / "search-pools/judge.py"))
+    fixture, expected = judge["_combo"], judge["_expected"]
+    result = expected(fixture())
+    assert result == {
+        "feasible": 4, "best_count": 1,
+        "plan": dict(choices=[["east", "one"], ["west", "one"]], cost_s=6, peaks=[[6, 6, 8]],
+                     tokens=[220, 220], ratio=[11, 5], limiting=[0, 1]),
+    }
+    for sample in (fixture(shift=4), fixture(shared=False), fixture(budget=5)):
+        answer = expected(sample)
+        assert answer["feasible"] == 3
+        assert answer["plan"]["choices"] == [["west", "two"]]
+    result["plan"]["limiting"][0] = False
+    assert not judge["verify"](fixture(), result)
+
+
+@pytest.mark.tier0
+def test_pool_all_optimal_plans_are_admitted_and_near_miss_is_rejected():
+    judge = runpy.run_path(str(OPTIMIZATION / "search-pools/judge.py"))
+    sample = judge["_compete"](([110, 150], 2), ([150, 110], 2), ([110, 149], 1))
+    answers = judge["_answers"](sample)
+    assert len(answers) == 2
+    assert {a["plan"]["choices"][0][1] for a in answers} == {"cfg-0", "cfg-1"}
+    assert all(a["feasible"] == 3 and a["best_count"] == 2 for a in answers)
+    assert all(judge["verify"](sample, a) for a in answers)
+    miss = answers[0]
+    miss["plan"].update(choices=[["bank", "cfg-2"]], cost_s=3, tokens=[110, 149], limiting=[0])
+    assert not judge["verify"](sample, miss)
+
+
+@pytest.mark.tier0
+def test_pool_limits_apply_per_stage_per_die_and_to_joint_rates():
+    judge = runpy.run_path(str(OPTIMIZATION / "search-pools/judge.py"))
+    expected = judge["_expected"]
+    empty = dict(plan=None, feasible=0, best_count=0)
+    assert expected(judge["_memory"]("all-fit"))["feasible"] == 1
+    for key in ("sla", "capture", "replay"):
+        assert expected(judge["_memory"](key)) == empty
+    # Each direction can carry six independently. Twelve together exceed the joint limit of ten.
+    assert expected(judge["_wire"]((0, 4, 4, 2), (3, 7, 2, 4))) == empty
+    exact = 2**55
+    case = judge["_compete"](([exact, 5], 1), ([exact + 1, 2], 2), baseline=(exact, 1))
+    assert expected(case)["plan"]["choices"] == [["bank", "cfg-1"]]
