@@ -136,11 +136,17 @@ def main() -> int:
         )
     except SourceMissing as error:
         detail["error"] = str(error)
-        payload = {"reward": 0.0, "failure_reason": str(error), "warnings": warnings}
+        payload = {
+            "reward": 0.0, "verification_status": "failed",
+            "failure_reason": str(error), "warnings": warnings,
+        }
         code = 1
     except Unsupported as error:
         detail["error"] = str(error)
-        payload = {"reward": 0.0, "failure_reason": str(error), "warnings": warnings}
+        payload = {
+            "reward": 0.0, "verification_status": "unsupported",
+            "failure_reason": str(error), "warnings": warnings,
+        }
         code = 1
     except WorkspaceUnavailable as error:
         detail["error"] = str(error)

@@ -1,0 +1,207 @@
+{
+  "snapshot": "sha256:465984e9fa532a3049d8b9be0e5c3b2321dfd0e4b04683f39d844d6ae1bbc953",
+  "tasks": [
+    {
+      "instance_id": "cpu-rope-rotary-dim-32-zh-vague",
+      "prompt_sha256": "c20ee7fa488b9d03daf5ad4154e3d3fcb2467fcf6537a98eea50673249ae12f6",
+      "scope": "unlabelled"
+    },
+    {
+      "instance_id": "dspark-mrv2-drafter-crash-zh-vague",
+      "target": "unit-vllm-ascend-llm-base-dspark-and-dflash-proposer-sop",
+      "scope": "adjacent",
+      "reason": "DSpark 的 v2 入口与场景，不能据此保证两处崩溃修复",
+      "source_sha256": "6cbccbe64b5ecd8dd7c66233cbff3ea6a96640fdbf68a9fd1530a5438abfe3ff",
+      "prompt_sha256": "ee7a7c02291b3d040298c09cd27054fa496c81a88892ff3056cdc7c127d75e31"
+    },
+    {
+      "instance_id": "dsv4-sparse-mla-qli-fusion-rsi-zh",
+      "target": "unit-vllm-ascend-dsv4-v41-qli-v2-compressor-and-engram-axioms",
+      "scope": "adjacent",
+      "reason": "QLI 输出的压缩块索引与有效性",
+      "source_sha256": "7909e322e2eec8411c344512c59aab2402c65e099c85c9d15c5e45d02fbbff49",
+      "prompt_sha256": "b2bf7e4b61145df9829011a08a44a011efa543443e546e0f398c61d56482ee04"
+    },
+    {
+      "instance_id": "k3-idle-dp-gdn-state-zh-vague",
+      "target": "unit-vllm-ascend-idle-dp-gdn-state",
+      "scope": "direct",
+      "reason": "保持 idle rank 的卷积和状态空间状态不变，活跃 rank 继续更新",
+      "source_sha256": "2af8f79690dedbbe400123de29e1659c9b368aaea3ab243f7759ad7dabe670cf",
+      "prompt_sha256": "1ff0908527005bca993950374e59001e0138a48fa7a819ca4d1b4e091ff33e97",
+      "conditions": {
+        "dp": 2,
+        "npu_count": 2,
+        "npu_model": "Ascend910_93",
+        "model": "Kimi K3",
+        "idle_rank_state": "no_scheduled_requests",
+        "peer_rank_state": "active",
+        "affected_state": [
+          "conv_state",
+          "ssm_state"
+        ],
+        "repository": "vllm-ascend"
+      },
+      "conflict": {
+        "dp": 1
+      }
+    },
+    {
+      "instance_id": "mrv2-dsa-prefill-metadata-zh-vague",
+      "target": "unit-vllm-ascend-attention-v1-mla-dsa-sfa-fa3-routing-sop",
+      "scope": "adjacent",
+      "reason": "定位 DSA 后端和执行阶段，缺完整缓存接口修复证据",
+      "source_sha256": "19a1da0681a9963bc304f76f029b3ca3da7a51cbec096e6dade21dc82af6ea21",
+      "prompt_sha256": "a0d0daa0fd8bded82272f58715c1f85c4d0325f68af7f534de9c02f08c2a541d"
+    },
+    {
+      "instance_id": "mtp-draft-slot-mapping-capacity-zh-vague",
+      "target": "unit-vllm-ascend-mtp-draft-kv-allocation-and-recurrent-state-sop",
+      "scope": "adjacent",
+      "reason": "MTP 深度与 KV/slot 分配，缺本题 DCP 公式实证",
+      "source_sha256": "9572f82d0b6846521b1e12873efcce9e89d80c2c78f732bd5bc82f650a36b086",
+      "prompt_sha256": "64d466c3006efc1e53efb6c2e7efdb0eac03922eae40d812ab2616aba682846d",
+      "conditions": {
+        "npu_model": "Ascend910_93",
+        "soc": "Ascend910_93",
+        "framework": "vllm-ascend",
+        "repository": "vllm-ascend"
+      },
+      "conflict": {
+        "npu_model": "Ascend950DT"
+      }
+    },
+    {
+      "instance_id": "sfa-mtp-seq-lens-eval-zh-vague",
+      "prompt_sha256": "f8b49ff988b84601678ae1ce3712198e794b663de60782cff096258d1deb117b",
+      "scope": "unlabelled"
+    },
+    {
+      "instance_id": "triton-spatial-norm-dim-merge-rsi-zh",
+      "prompt_sha256": "99356e4f0d411e5e3a38e1b9bb314ca027fa66ede85ab406c46af541a40036ae",
+      "scope": "unlabelled"
+    },
+    {
+      "instance_id": "vllm-ascend-aclgraph-capture-and-replay-zh",
+      "target": "unit-vllm-ascend-aclgraph-capture-invalidation-triage-sop",
+      "scope": "direct",
+      "reason": "捕获同步错误与动态桶回放排查",
+      "source_sha256": "c4863b2b1f2704bd79512fcfa81376150f9f4ffbe55adeae09418df567e2e876",
+      "prompt_sha256": "9e3267059893c9006e0acf49fff1f0321f35e6614de499c55f2bf7a0c9a97c71",
+      "conditions": {
+        "npu_model": "Ascend910_93",
+        "soc": "Ascend910_93",
+        "framework": "vllm-ascend",
+        "repository": "vllm-ascend",
+        "graph_mode": "aclgraph"
+      },
+      "conflict": {
+        "graph_mode": "eager"
+      }
+    },
+    {
+      "instance_id": "vllm-ascend-async-scheduling-kv-vram-budget-zh",
+      "prompt_sha256": "06f4fd957e2c8757c4b274bfbe526a62be2c0792f02712ca76f27c99a5fdc025",
+      "scope": "unlabelled"
+    },
+    {
+      "instance_id": "vllm-ascend-dspark-mtp-aclgraph-d2h-rsi-zh",
+      "target": "unit-vllm-ascend-dspark-mtp-aclgraph-d2h-elimination-mutator",
+      "scope": "direct",
+      "reason": "DSpark ACLGraph 对齐和消除 D2H 的组合约束",
+      "source_sha256": "1181f0a4838d4498d908beba22f4419a572d9832df57f5dc8c422783d6f3d102",
+      "prompt_sha256": "47dc260801e917a7933138ec01b0b674c00fd35591028c5c227f3b4ff2746960"
+    },
+    {
+      "instance_id": "vllm-ascend-eplb-and-chunked-prefill-skew-zh",
+      "target": "unit-vllm-ascend-eplb-swift-balancer-and-dyntra-lb-workflow",
+      "scope": "adjacent",
+      "reason": "DP/EP 负载迁移和倾斜验证，缺当前回归的完整方案",
+      "source_sha256": "359f9371224de159c09152afc41ac1c2b56479183bff8d93fbf0998d62a51982",
+      "prompt_sha256": "6846c8ae7328eca85daaa4591ed8c63ab61c7e40c7368b20abc7983b63f63a7d"
+    },
+    {
+      "instance_id": "vllm-ascend-fia-mtp-plog-cascade-triage-zh",
+      "prompt_sha256": "1a7c3cb7f6711e568edc7a10bffa8ae47242c7ab4b9598d9acc3c3ff67db02ab",
+      "scope": "unlabelled"
+    },
+    {
+      "instance_id": "vllm-ascend-fused-moe-w8a8-heal-diff-zh",
+      "target": "unit-vllm-ascend-moe-ep-all2all-and-w4a8-w8a8-quantization-workflow",
+      "scope": "adjacent",
+      "reason": "MoE 动态量化合同和 EP 选路",
+      "source_sha256": "ac4b79763cc0b830d1b472bce76b12d2ab929becdb98488d1e256ea878bf1eaf",
+      "prompt_sha256": "fbbf0b6eb2c3ccd628a061011eb519d11c70e6ad5febf8f51ac7598d10e04fff"
+    },
+    {
+      "instance_id": "vllm-ascend-gdn-dspark-inplace-stomp-watch-zh",
+      "prompt_sha256": "bb44b36c12721439b6234262ed02ed8455523646740c602ab84063d818247fcc",
+      "scope": "unlabelled"
+    },
+    {
+      "instance_id": "vllm-ascend-graph-fusion-pass-ub-roofline-zh",
+      "prompt_sha256": "f484cd50bb7bf14a3644fa7742013d337a175c4d3e039347a8e308123ef399b2",
+      "scope": "unlabelled"
+    },
+    {
+      "instance_id": "vllm-ascend-kda-varlen-chunk-eval-zh",
+      "target": "unit-vllm-ascend-triton-fla-gdn-kimi-kda-dsa-and-rope-dsv4-ops",
+      "scope": "adjacent",
+      "reason": "KDA 混合分块 prefill 与递归单步 decode 的状态管理",
+      "source_sha256": "e60425f2c5e1cde9ee1af5ec8ff1982aa6a67cd4702736571ba3a363649bf4c0",
+      "prompt_sha256": "255df92f24284affd0a1a4866b3e00b5391b31aaa71996b903ee56875611e919"
+    },
+    {
+      "instance_id": "vllm-ascend-mla-decode-profiler-sim-structure-zh",
+      "prompt_sha256": "71a4e68eefcb9b962c19d11b7dedecf1c99372c6ee80ae902800cd5e6ef53085",
+      "scope": "unlabelled"
+    },
+    {
+      "instance_id": "vllm-ascend-mla-prolog-rope-kvcache-fusion-rsi-zh",
+      "target": "unit-vllm-ascend-mla-prolog-qkv-rope-kvcache-coalesce-mutator",
+      "scope": "direct",
+      "reason": "融合 Q/KV 投影、RoPE 和 KV scatter",
+      "source_sha256": "6a0dae0731d9a4b539498eee7c33d8c52f5092d63264be3e1edf76f92a35438f",
+      "prompt_sha256": "c84e5a430a85b2813a4cf2771e3a1bd32a342f979b951ccc51b7bfd02d10daac"
+    },
+    {
+      "instance_id": "vllm-ascend-modelslim-quant-header-preflight-zh",
+      "target": "unit-vllm-ascend-modelslim-w8a8-w4a16-w4a8-c8-and-quarot-sop",
+      "scope": "adjacent",
+      "reason": "按量化配置核对实际 scale 与存储布局",
+      "source_sha256": "c0e13341491f2452c948690b9b5ce81f8137a63d535cdb706ceca2cfd6b3cb44",
+      "prompt_sha256": "3d7c9ad0000c28d8af7a693fbb33f685fae105bb4b214f16d594424cd5dc31ad"
+    },
+    {
+      "instance_id": "vllm-ascend-mooncake-kv-p2p-asymmetric-tp-zh",
+      "target": "unit-pd-disaggregated-kv-connector-and-asymmetric-tp-sop",
+      "scope": "direct",
+      "reason": "PD 不对称 TP 下 KV head 分片与拉取",
+      "source_sha256": "968f1057d948012c6b4ab87b5f38a0f5012188b797d1d18c0a1cd959a5ce09b1",
+      "prompt_sha256": "35e595850bc8ce95e288fa616f1979c9f643d3bba05d09a57aeb245df2195581"
+    },
+    {
+      "instance_id": "vllm-ascend-multi-die-topology-and-cpu-binding-zh",
+      "target": "unit-vllm-ascend-numa-cpu-binding-and-irq-isolation-sop",
+      "scope": "adjacent",
+      "reason": "可见卡和 NUMA 绑核的输入与排查流程",
+      "source_sha256": "09ffc28ccd78d09d62e232da55c4bced793fff16443228f5c609cc2a7da36171",
+      "prompt_sha256": "3b0e67ea0579a97581ed26ebf7eca559b975580bdbdc987122c4b0df599da54c"
+    },
+    {
+      "instance_id": "vllm-ascend-observability-crash-redaction-and-outbox-zh",
+      "prompt_sha256": "c46ac5b0640a47ae7dbb949da16352eb09aee807f2e724e8c68a30bba293cb8e",
+      "scope": "unlabelled"
+    },
+    {
+      "instance_id": "vllm-ascend-profiler-straggler-and-hbm-reconcile-zh",
+      "prompt_sha256": "c337938f75c912c86908246b79e3fb6633eb9630d5390083f1108c44f0c7ac30",
+      "scope": "unlabelled"
+    },
+    {
+      "instance_id": "vllm-ascend-sampler-triton-topk-unfiltered-zh",
+      "prompt_sha256": "67e8f6e0948e517540d2041802fc70751cd59a813be2760a0312251eac81b6c2",
+      "scope": "unlabelled"
+    }
+  ]
+}

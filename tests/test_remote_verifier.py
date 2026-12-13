@@ -83,6 +83,26 @@ def task(tmp_path):
     return root, trial
 
 
+@pytest.mark.parametrize("scope", [
+    "cpu_behavior", "cpu_tensor_correctness", "controlled_offline_fixture",
+    "controlled_cpu_tensor_and_ablation_contract",
+])
+@pytest.mark.parametrize("reward", [0, 1])
+def test_cpu_only_observation_is_neither_a_device_win_nor_a_device_loss(task, scope, reward):
+    root, trial = task
+    (root / "verifier/test.sh").write_text(
+        f"""printf '{{"reward":{reward},"validation_scope":"{scope}"}}\\n'\nexit {1 - reward}\n""",
+        encoding="utf-8", newline="\n",
+    )
+    contract = OracleContract()
+    value, record = remote_verifier(
+        root, LocalJudgeTransport(), trial, 10, freeze_oracle(root, contract), contract, None
+    )
+    assert value.reward == 0 and value.verification_status == "unsupported"
+    assert value.oracle_status == "intact" and value.validation_scope == scope
+    assert record["cpu_observation"]["reward"] == reward
+
+
 def test_remote_judge_binds_nonce_and_oracle_and_preserves_actual_bytes(task):
     root, trial = task
     remote, contract = LocalJudgeTransport(), OracleContract()
@@ -93,6 +113,28 @@ def test_remote_judge_binds_nonce_and_oracle_and_preserves_actual_bytes(task):
     assert remote.calls[0][1]["MINDIE_BENCH_ORACLE_SHA256"] == frozen.sha256
     assert len(remote.calls[0][1]["MINDIE_BENCH_PERFORMANCE_NONCE"]) == 64
     assert (trial / "verifier.stdout").read_bytes() == b'{"reward":1}\r\n'
+
+
+def test_large_private_bundle_travels_on_stdin_and_is_not_shell_expanded(task):
+    root, trial = task
+    # Larger than Linux MAX_ARG_STRLEN on a 4 KiB page host. A probe argument
+    # containing shell syntax must reach the verifier byte for byte.
+    (root / "oracle/golden.py").write_bytes(b"# control\n" * 30_000)
+    literal = "$(printf expanded) `printf more` ${HOME}\nMINDIE_ORACLE_JSON\n"
+    probe = OracleProbe(
+        name="literal",
+        command=["python3", "-c", "import sys; sys.stdout.buffer.write(sys.argv[1].encode())", literal],
+        expected_returncode=0,
+        stdout_sha256=hashlib.sha256(literal.encode()).hexdigest(),
+    )
+    remote, contract = LocalJudgeTransport(), OracleContract(probes=[probe])
+    frozen = freeze_oracle(root, contract)
+    value, record = remote_verifier(root, remote, trial, 10, frozen, contract, None)
+    program, marker, payload = remote.calls[0][0].partition(b"<<'MINDIE_ORACLE_JSON'\n")
+    assert marker and len(program) < 128 * 1024 < len(payload)
+    assert value.reward == 1 and value.oracle_status == "intact", value.failure_reason
+    assert record["oracle"]["before"] == record["oracle"]["after"]
+    assert not list(remote.tmp.glob("mindie-oracle.*"))
 
 
 @pytest.mark.parametrize("when", ["before", "after"])

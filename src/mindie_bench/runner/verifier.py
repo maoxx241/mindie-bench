@@ -188,6 +188,12 @@ def _run_local_judge(command, *, cwd, env, timeout):
         process.stderr.close()
 
 
+_CPU_SCOPES = frozenset({
+    "cpu_behavior", "cpu_tensor_correctness", "controlled_offline_fixture",
+    "controlled_cpu_tensor_and_ablation_contract",
+})
+
+
 def parse_verifier(
     returncode: int,
     stdout: str,
@@ -209,10 +215,7 @@ def parse_verifier(
                 raise ValueError("verifier reward contradicts exit status")
             if value.oracle_status == "oracle_tampered":
                 return value
-            cpu_scope = value.validation_scope in {
-                "cpu_behavior", "cpu_tensor_correctness", "controlled_offline_fixture",
-                "controlled_cpu_tensor_and_ablation_contract",
-            }
+            cpu_scope = value.validation_scope in _CPU_SCOPES
             if cpu_scope and (value.native_kernel_bound is True
                               or value.measured_npu_speedup is not None
                               or value.speedup_ratio is not None):
@@ -474,17 +477,19 @@ def _private_remote_script(manifest: FrozenOracle, contract: OracleContract, tim
         if hashlib.sha256(raw).hexdigest() != expected:
             raise OracleTampered(f"oracle changed while staging private transport: {relative}")
         files[relative] = base64.b64encode(raw).decode("ascii")
-    payload = base64.b64encode(
-        json.dumps(
-            {
-                "files": files,
-                "expected": dict(manifest.files),
-                "probes": [probe.model_dump(mode="json") for probe in contract.probes],
-                "timeout": timeout,
-            }
-        ).encode()
-    ).decode("ascii")
-    command = shlex.join(["python3", "-I", "-c", _PRIVATE_REMOTE_JUDGE, payload])
+    # A single Linux argv entry may be limited to 128 KiB. Only the fixed
+    # program belongs in argv. The quoted here-document carries one JSON line
+    # on stdin (escaped newlines, no shell expansion or delimiter collision).
+    payload = json.dumps(
+        {
+            "files": files,
+            "expected": dict(manifest.files),
+            "probes": [probe.model_dump(mode="json") for probe in contract.probes],
+            "timeout": timeout,
+        },
+        separators=(",", ":"),
+    )
+    command = shlex.join(["python3", "-I", "-c", _PRIVATE_REMOTE_JUDGE])
     return (
         "set -u\n"
         'oracle_tmp=$(mktemp -d "${TMPDIR:?}/mindie-oracle.XXXXXX") || exit 73\n'
@@ -498,7 +503,8 @@ def _private_remote_script(manifest: FrozenOracle, contract: OracleContract, tim
         '  exit "$original_status"\n'
         "}\n"
         "trap cleanup_oracle EXIT\n"
-        'export MINDIE_BENCH_ORACLE_ROOT="$oracle_tmp"\n' + command + "\n"
+        'export MINDIE_BENCH_ORACLE_ROOT="$oracle_tmp"\n'
+        f"{command} <<'MINDIE_ORACLE_JSON'\n{payload}\nMINDIE_ORACLE_JSON\n"
     ).encode()
 
 
@@ -621,6 +627,17 @@ def remote_verifier(
                 performance_nonce=nonce,
                 oracle_manifest_sha256=oracle_manifest.sha256,
             )
+            # Hosting a CPU judge on an NPU worker cannot establish L3 coverage.
+            # Preserve its output, including failures, outside the device denominator.
+            if value.validation_scope in _CPU_SCOPES and value.oracle_status != "oracle_tampered":
+                record["cpu_observation"] = value.model_dump()
+                value = VerifierResult(
+                    reward=0.0,
+                    validation_scope=value.validation_scope,
+                    verification_status="unsupported",
+                    performance_status="unmeasured",
+                    failure_reason="unsupported:cpu_only_judge_on_npu_worker",
+                )
     except Exception as error:
         if getattr(remote, "operation_unknown", False) and not isinstance(error, UnknownExternalEffects):
             unknown = UnknownExternalEffects(f"remote verifier effects are unknown: {error}")

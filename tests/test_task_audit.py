@@ -40,8 +40,21 @@ def test_inventory_separates_seed_overlap_from_cross_tier_duplicate():
     assert report["eligible_eval"] == 2
     assert report["eval_difficulty"] == {"medium": 1, "hard": 1}
     assert report["eval_same_patch_as_seed"] == 1
-    assert report["blockers"] == {"receipt_tier_mismatch": 1}
+    assert report["blockers"] == {"not_verified": 1}
     assert sum(bool(row["same_case_as"]) for row in report["tasks"]) == 2
+
+
+def test_cpu_only_remote_cases_stay_out_of_device_evaluation():
+    roots = sorted(ZH.glob("l3-*"))
+    tasks = [TaskSpec.load(root) for root in roots]
+    report = audit_tasks(roots, tasks, "l3", None)
+    archived = ZH.parents[1] / "docs/archive/cpu-only-l3"
+    by_name = {row["instance_id"]: row for row in report["tasks"]}
+    receipts = sorted(archived.glob("*.json"))
+    assert len(receipts) == 5
+    for receipt in receipts:
+        assert read_json(receipt)["tier"] == "l3"
+        assert by_name[receipt.stem]["blockers"] == ["not_verified"]
 
 
 def test_duplicate_eval_entries_are_not_cherry_picked(tmp_path):

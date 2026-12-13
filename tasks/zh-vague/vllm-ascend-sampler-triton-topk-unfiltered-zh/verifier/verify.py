@@ -52,7 +52,10 @@ def load_sampler_functions():
 
         @staticmethod
         def all_gather(t: torch.Tensor, dim: int = -1) -> torch.Tensor:
-            return torch.cat([t, t - 0.5], dim=dim)
+            # This probe requests the entire local vocabulary (top_k=0).
+            # The remote rank has the same ordering but distinct global IDs.
+            remote = t - 0.5 if t.is_floating_point() else t + t.size(dim)
+            return torch.cat([t, remote], dim=dim)
 
     ns: dict[str, Any] = {
         "torch": torch,
@@ -96,13 +99,22 @@ def verify_non_reduce_mode(apply_fn, state) -> None:
     finite_1 = torch.isfinite(out[1]).nonzero(as_tuple=False).squeeze(-1).tolist()
     assert finite_1 == [0, 1, 2, 3, 4, 5], f"Row 1 expected all tokens kept, got {finite_1}"
 
-    # Row 2: k=100 (>6, disabled), p=0.95; tokens 0 and 1 together exceed 0.95
+    # Row 2: cumulative probability is 0.9474 after two tokens and 0.9768 after three.
     finite_2 = torch.isfinite(out[2]).nonzero(as_tuple=False).squeeze(-1).tolist()
-    assert 0 in finite_2 and len(finite_2) >= 2, f"Row 2 expected top tokens kept, got {finite_2}"
+    assert finite_2 == [0, 1, 2], f"Row 2 expected three tokens, got {finite_2}"
 
     # Row 3: k=2 first restricts to tokens {0, 1}, then p=0.3 keeps at least token 0
     finite_3 = torch.isfinite(out[3]).nonzero(as_tuple=False).squeeze(-1).tolist()
     assert finite_3 == [0], f"Row 3 expected top-1 token [0] kept under k=2, p=0.3, got {finite_3}"
+
+    # Unsorted rows separate the effects of k and p. Row 1 needs two tokens
+    # after restricting to three and re-normalizing, but four without k.
+    logits = torch.tensor([[1., 4., 2., 0., 3., 5.], [0., 3., 2.7, 2.8, 2.9, 2.6]])
+    out = apply_fn(logits.clone(), torch.tensor([2, 3]), torch.tensor([1., 0.68]))
+    expected = torch.full_like(logits, -torch.inf)
+    expected[0, [1, 5]] = logits[0, [1, 5]]
+    expected[1, [1, 4]] = logits[1, [1, 4]]
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 def verify_reduce_sample_mode(apply_fn, state) -> None:
@@ -111,19 +123,25 @@ def verify_reduce_sample_mode(apply_fn, state) -> None:
         [
             [12.0, 1.0, 0.0, -1.0, -2.0, -3.0],
             [4.0, 3.9, 3.8, 1.0, 0.0, -1.0],
+            [2.0, 9.0, -3.0, 5.0, 0.0, 1.0],
         ],
         dtype=torch.float32,
     )
-    k = torch.tensor([0, 2], dtype=torch.int64)
-    p = torch.tensor([0.4, 0.99], dtype=torch.float32)
+    k = torch.tensor([0, 2, 2], dtype=torch.int64)
+    p = torch.tensor([0.4, 0.99, 0.99], dtype=torch.float32)
 
     gathered_vals, gathered_idx = apply_fn(logits.clone(), k, p, top_k=0)
     probs = gathered_vals.softmax(dim=-1, dtype=torch.float32)
     assert not torch.isnan(probs).any(), f"Reduce sample softmax produced NaN: {probs}"
-    assert torch.isfinite(gathered_vals[0]).sum().item() >= 1, "Row 0 in reduce mode must retain at least 1 token"
-    assert torch.isfinite(gathered_vals[1]).sum().item() == 2, (
-        f"Row 1 in reduce mode with k=2, p=0.99 must retain 2 tokens, got {torch.isfinite(gathered_vals[1]).sum().item()}"
-    )
+    assert gathered_idx.shape == gathered_vals.shape and gathered_vals.size(0) == len(logits)
+    assert gathered_idx.dtype in (torch.int32, torch.int64)
+    global_logits = torch.cat([logits, logits - 0.5], dim=1)
+    for row, kept in enumerate(([0], [0, 1], [1, 7])):
+        # Check the token associated with each retained value, independent of TP ordering.
+        mask = torch.isfinite(gathered_vals[row])
+        indices = gathered_idx[row, mask].long()
+        assert sorted(indices.tolist()) == kept, f"Row {row} expected global tokens {kept}, got {indices}"
+        torch.testing.assert_close(gathered_vals[row, mask], global_logits[row, indices], rtol=0, atol=0)
 
 
 def main() -> None:

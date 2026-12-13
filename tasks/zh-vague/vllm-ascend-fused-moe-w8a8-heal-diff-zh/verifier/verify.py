@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -92,9 +93,9 @@ def main() -> int:
 
     cos_sim = float(report["final_cosine_similarity"])
     cos_sim_fp32_router = float(report["fp32_router_cosine_similarity"])
-    if cos_sim < 0.99:
+    if not math.isfinite(cos_sim) or cos_sim < 0.99:
         return _fail(f"End-to-end W8A8 vs FP32 cosine similarity too low: {cos_sim:.6f} (expected >= 0.99)")
-    if cos_sim_fp32_router < 0.999:
+    if not math.isfinite(cos_sim_fp32_router) or cos_sim_fp32_router < 0.999:
         return _fail(
             f"W8A8 vs FP32 cosine similarity with FP32 router too low: {cos_sim_fp32_router:.6f} (expected >= 0.999)"
         )
@@ -140,7 +141,7 @@ def main() -> int:
     direct_cos = float(
         F.cosine_similarity(ref_out.to(torch.float32).reshape(1, -1), quant_out.to(torch.float32).reshape(1, -1)).item()
     )
-    if direct_cos < 0.998:
+    if not math.isfinite(direct_cos) or direct_cos < 0.998:
         return _fail(
             f"Direct quant_apply_mlp(fusion=True, dynamic_scale=...) cosine similarity too low: {direct_cos:.6f}"
         )
@@ -169,7 +170,8 @@ def main() -> int:
 
         for m in rep["metrics"]:
             if m.get("module_path") == "layers.4.mlp" and m.get("tree_path") == "outputs":
-                if float(m.get("rel_l2_err", 1.0)) > 0.05:
+                rel_l2_err = float(m.get("rel_l2_err", 1.0))
+                if not math.isfinite(rel_l2_err) or rel_l2_err > 0.05:
                     return _fail(f"Healed layers.4.mlp rel_l2_err still too high: {m.get('rel_l2_err')}")
     except ImportError:
         pass

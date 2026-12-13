@@ -21,9 +21,9 @@ recompute every gate from the workload's raw per-iteration samples.
 - Missing NPU/runtime/topology prerequisites are reported as `unsupported:*`
   with reward 0. A failed or partial run is never converted into a pass. The
   observed CANN fused-op capability error is classified as unsupported only
-  after the candidate guard accepted, cleanup was observed on both ranks, and
-  no negative-control guard accepted the cross-package pair; the raw ACLNN
-  error and full workload receipt remain visible.
+  after both arms report the same capability gap, the guard accepts the
+  candidate and rejects the cross-package control, and all four rank runs
+  clean up. The raw ACLNN error and full workload receipt remain visible.
 
 [Timeouts & Locks]
 - `npu-smi` probe: 15 s. Workload: 450 s outer, with a 210 s per-pair child
@@ -73,7 +73,7 @@ _CHIP_WITH_PHY = re.compile(
 )
 _PARENT = re.compile(r"^\|\s*(\d+)\s+([A-Za-z0-9][^|]*?)\s*\|\s*([A-Za-z]+)\s*\|")
 _PROCESS = re.compile(r"^\|\s*(\d+)(?:\s+(\d+))?\s*\|\s*(\d+)\s*\|")
-_NO_PROCESS = re.compile(r"No running processes found in NPU\s+(\d+)")
+_NO_PROCESS = re.compile(r"\|\s*No running processes found in NPU\s+(\d+)\s*\|")
 _MATMUL_ALL_REDUCE_UNSUPPORTED = re.compile(
     r"aclnnMatmulAllReduce.*?does not support opType \[MatmulAllReduce\]",
     re.DOTALL,
@@ -225,18 +225,25 @@ def parse_npu_smi(text: str) -> dict[int, dict[str, Any]]:
         None,
     )
     busy_npus: set[int] = set()
+    idle_npus: set[int] = set()
     if process_header is not None:
         for line in text.splitlines()[process_header + 1 :]:
-            match = _NO_PROCESS.search(line)
+            match = _NO_PROCESS.fullmatch(line.strip())
             if match:
+                idle_npus.add(int(match.group(1)))
                 continue
             row = _PROCESS.match(line)
             if row:
                 busy_npus.add(int(row.group(1)))
     for die in dies.values():
-        if die["npu_id"] in busy_npus and not die["busy"]:
-            die["busy"] = True
-            die["busy_reason"] = "npu-process"
+        if die["busy"]:
+            continue
+        # The A3 process table explicitly reports empty packages. A missing
+        # header, partial capture or unrecognized row cannot prove idleness.
+        if die["npu_id"] in busy_npus:
+            die.update(busy=True, busy_reason="npu-process")
+        elif die["npu_id"] not in idle_npus:
+            die.update(busy=True, busy_reason="process-table-unobserved")
     return dies
 
 
@@ -301,11 +308,15 @@ def select_pairs(
         die = dies.get(phy)
         if die is None:
             raise Unsupported(f"unsupported:visible_die_not_in_npu_smi:{phy}")
+        if die["busy_reason"] == "process-table-unobserved":
+            raise Unsupported(f"unsupported:leased_die_process_state_unknown:{phy}")
         if die["busy"] or die["health"] != "OK":
             raise Unsupported(
                 f"unsupported:leased_die_busy:{phy}:{die.get('busy_reason') or die['health']}"
             )
-        by_package.setdefault(phy // 2, []).append(phy)
+        if (die["npu_id"], die["chip_id"]) != divmod(phy, 2):
+            raise Unsupported(f"unsupported:inconsistent_a3_die_mapping:{phy}")
+        by_package.setdefault(die["npu_id"], []).append(phy)
     sibling: tuple[int, int] | None = None
     sibling_package: int | None = None
     for package in sorted(by_package):
@@ -374,52 +385,45 @@ def runtime_unsupported_reason(receipt: dict[str, Any]) -> str | None:
     the fused operator itself. A guard, HCCL, cleanup or sample failure is never
     relabelled as an environment limitation.
     """
-    candidate = receipt.get("measurements", {}).get("candidate")
-    if not isinstance(candidate, dict):
+    measurements = receipt.get("measurements")
+    shm = receipt.get("shm")
+    if receipt.get("status") != "failed" or not isinstance(measurements, dict):
         return None
-    if candidate.get("role") != "candidate" or candidate.get("production_path") is not True:
-        return None
-    if candidate.get("status") != "failed":
-        return None
-    ranks = candidate.get("rank_outputs")
-    if not isinstance(ranks, list) or len(ranks) != 2:
+    if not isinstance(shm, dict) or shm.get("available") is not True or shm.get("residuals") != []:
         return None
     raw_errors: list[str] = []
-    kernel_gap = True
-    for row in ranks:
-        if not isinstance(row, dict) or row.get("role") != "candidate":
+    # Both arms launch the same fused operator. A measured control, missing
+    # rank or a different failure cannot establish a common runtime gap.
+    for role, expected_guard in (("candidate", "accepted"), ("negative_control", "rejected")):
+        arm = measurements.get(role)
+        if not isinstance(arm, dict) or arm.get("role") != role or arm.get("status") != "failed":
             return None
-        guard = row.get("guard")
-        if not isinstance(guard, dict) or guard.get("observed") != "accepted":
+        if arm.get("production_path") is not (role == "candidate"):
             return None
-        cleanup = row.get("cleanup")
-        if not isinstance(cleanup, dict) or cleanup.get("status") != "ok":
+        ranks = arm.get("rank_outputs")
+        if not isinstance(ranks, list) or len(ranks) != 2:
             return None
-        error = str(row.get("error") or "")
-        if _MATMUL_ALL_REDUCE_UNSUPPORTED.search(error):
-            pass
-        elif _NPU_OP_UNAVAILABLE.search(error):
-            kernel_gap = False
-        else:
-            return None
-        raw_errors.append(error.strip())
-    negative = receipt.get("measurements", {}).get("negative_control")
-    if isinstance(negative, dict):
-        negative_ranks = negative.get("rank_outputs")
-        if isinstance(negative_ranks, list):
-            for row in negative_ranks:
-                if isinstance(row, dict) and row.get("guard", {}).get("observed") != "rejected":
-                    # A negative-control guard that accepted the cross-package
-                    # placement is a candidate defect, not an environment gap.
-                    return None
+        for rank, row in enumerate(ranks):
+            if not isinstance(row, dict) or row.get("role") != role or row.get("rank") != rank:
+                return None
+            guard = row.get("guard")
+            if not isinstance(guard, dict) or guard.get("observed") != expected_guard:
+                return None
+            cleanup = row.get("cleanup")
+            if not isinstance(cleanup, dict) or cleanup.get("status") != "ok":
+                return None
+            if row.get("status") != "failed":
+                return None
+            raw_errors.append(str(row.get("error") or "").strip())
+    if all(_MATMUL_ALL_REDUCE_UNSUPPORTED.search(error) for error in raw_errors):
+        reason = "matmul_all_reduce_kernel_unavailable"
+    elif all(_NPU_OP_UNAVAILABLE.search(error) for error in raw_errors):
+        reason = "matmul_all_reduce_operator_unavailable"
+    else:
+        return None
     detail = raw_errors[0]
     if len(detail) > 1600:
         detail = detail[:1600] + "...(truncated)"
-    reason = (
-        "matmul_all_reduce_kernel_unavailable"
-        if kernel_gap
-        else "matmul_all_reduce_operator_unavailable"
-    )
     return (
         reason + ": candidate guard accepted and "
         "process groups cleaned up on both ranks; raw runtime error: " + detail
@@ -487,7 +491,12 @@ def run_workload(
     if recorded_workspace and Path(str(recorded_workspace)).resolve() != workspace.resolve():
         raise WorkloadFailed("workload workspace identity mismatch")
     if completed.returncode == 3 or receipt.get("status") == "unsupported":
-        raise Unsupported(str(receipt.get("reason") or "unsupported:workload"))
+        if completed.returncode != 3 or receipt.get("status") != "unsupported":
+            raise WorkloadFailed("inconsistent unsupported workload status")
+        reason = receipt.get("reason")
+        if isinstance(reason, str) and reason.startswith("unsupported:npu_runtime_unavailable:"):
+            raise Unsupported(reason)
+        raise WorkloadFailed("invalid unsupported workload reason")
     if completed.returncode != 0 or receipt.get("status") != "measured":
         print(json.dumps({"failed_workload_receipt": receipt}, sort_keys=True), file=sys.stderr)
         unsupported = runtime_unsupported_reason(receipt)
@@ -683,12 +692,14 @@ def main(argv: list[str] | None = None) -> int:
     except SourceMissing as error:
         detail["error"] = {"type": type(error).__name__, "message": str(error)}
         payload = _summary(0.0, str(error), warnings)
+        payload["verification_status"] = "failed"
         code = 1
     except Unsupported as error:
         detail["error"] = {"type": type(error).__name__, "message": str(error)}
         if error.workload_receipt is not None:
             detail["workload"] = error.workload_receipt
         payload = _summary(0.0, str(error), warnings)
+        payload["verification_status"] = "unsupported"
         code = 1
     except (WorkspaceUnavailable, WorkloadFailed) as error:
         detail["error"] = {"type": type(error).__name__, "message": str(error)}

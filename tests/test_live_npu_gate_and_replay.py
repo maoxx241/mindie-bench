@@ -104,16 +104,18 @@ def _discover_container(host: str, env_name: str) -> str:
 
 
 @pytest.fixture(scope="session")
-def live_targets():
-    return {
-        "A2": LiveTarget(A2_HOST, _discover_container(A2_HOST, A2_CONTAINER_ENV)),
-        "A3": LiveTarget(A3_HOST, _discover_container(A3_HOST, A3_CONTAINER_ENV)),
-    }
+def a2_target() -> LiveTarget:
+    return LiveTarget(A2_HOST, _discover_container(A2_HOST, A2_CONTAINER_ENV))
+
+
+@pytest.fixture(scope="session")
+def a3_target() -> LiveTarget:
+    return LiveTarget(A3_HOST, _discover_container(A3_HOST, A3_CONTAINER_ENV))
 
 
 @pytest.fixture
-def sandbox(live_targets):
-    target = live_targets["A2"]
+def sandbox(a2_target: LiveTarget):
+    target = a2_target
     root = f"/tmp/mindie-npu-test-bench-{uuid.uuid4().hex}"
     assert root.startswith("/tmp/mindie-npu-test-bench-")
     created = _remote_sh(target, f"mkdir -p {shlex.quote(root)}/build {shlex.quote(root)}/config")
@@ -331,14 +333,19 @@ def test_live_a2_preflight_g0_artifacts_and_g1_lock_and_parallelism(sandbox):
     }
 
 
-def test_live_a3_dual_die_preflight_and_g0_artifacts(live_targets):
-    target = live_targets["A3"]
-    preflight = _remote_sh(target, "npu-smi info -l; npu-smi info | head -8")
+def _assert_a3_topology(output: str) -> None:
+    assert re.findall(r"Total Count\s*:\s*(\d+)", output) == ["8"]
+    packages = re.findall(r"NPU ID\s*:\s*(\d+)\s+Chip Count\s*:\s*(\d+)", output)
+    assert len(packages) == 8 and len({int(card) for card, _ in packages}) == 8
+    assert all(count == "2" for _, count in packages)
+    assert "Ascend910" in output
+
+
+def test_live_a3_dual_die_preflight_and_g0_artifacts(a3_target: LiveTarget):
+    target = a3_target
+    preflight = _remote_sh(target, "npu-smi info -l && npu-smi info")
     assert preflight.returncode == 0, preflight.stderr
-    total = int(re.search(r"Total Count\s*:\s*(\d+)", preflight.stdout).group(1))
-    chips = [int(value) for value in re.findall(r"Chip Count\s*:\s*(\d+)", preflight.stdout)]
-    assert total == 8 and len(chips) == 8 and sum(chips) == 16
-    assert "Ascend910" in preflight.stdout
+    _assert_a3_topology(preflight.stdout)
     root = f"/tmp/mindie-npu-test-bench-{uuid.uuid4().hex}"
     assert root.startswith("/tmp/mindie-npu-test-bench-")
     try:
@@ -542,15 +549,15 @@ def test_live_a2_end_to_end_mechanism_replay_and_graded_repository(sandbox, tmp_
     assert result["state"] == "completed", result
 
 
-def test_live_a2_and_a3_strategy_selection_navigation_and_abc_cells(live_targets):
+def test_live_a2_and_a3_strategy_selection_navigation_and_abc_cells(
+    a2_target: LiveTarget, a3_target: LiveTarget,
+):
     from mindie_bench.evaluation.strategy_selection import (
         load_combined_routing_index,
         prepare_strategy_selector_view,
         run_strategy_selection_pilot,
     )
 
-    a2_target = live_targets["A2"]
-    a3_target = live_targets["A3"]
     a2_root = f"/tmp/mindie-npu-test-bench-{uuid.uuid4().hex}"
     a3_root = f"/tmp/mindie-npu-test-bench-{uuid.uuid4().hex}"
     try:

@@ -21,3 +21,7 @@ need stable private workloads and hardware-specific acceptance calibration.
 See [native usage, contracts and limits](../../docs/rsi-inference.md) for commands.
 Use a fresh output directory. The materializer never clones an external repo,
 installs a model, starts a remote job or modifies an existing task collection.
+
+The [four-hour Qwen4 Decode challenge](qwen4_pd_decode/README.md) specifies
+a separate single-node PD service protocol and an offline throughput calculator.
+It is outside the synthetic materializer and awaits real PD qualification.
