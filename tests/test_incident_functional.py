@@ -20,12 +20,20 @@ from mindie_bench.runner.verifier import local_verifier
 from mindie_bench.runner.worktree_slot import WorktreeSlot
 
 ROOT = Path(__file__).resolve().parents[1]
-BUDGETS = {"incident-81": 1800}
+BUDGETS = {"incident-81": 1800, "incident-82": 2700, "incident-83": 3600}
 # SHA-256s of production files at each upstream fix. Only the historical gold
 # patch must reproduce these bytes. Candidate verdicts always use behavior.
 UPSTREAM = {
     "incident-81": {
         "patch_multiproc_executor.py": "f68332c28260ad2d4e12294e61db48eba8f20f72058e7cbbb405fb404c500605",
+    },
+    "incident-82": {
+        "mtp.py": "f73f73530077af9901982366f4e8b58656973dec5bbef60a1b98b991858ea7a4",
+    },
+    "incident-83": {
+        "base_scheduler.py": "97fe8469fdcd3933225e5c05414d86bbd9310d5db77171479779e068680d35a3",
+        "connector.py": "8e556d1b2b98f11f3aa6146c709eb23cf4e60a793fdd2e6fe4c96a055a64f7dd",
+        "pull_scheduler.py": "6a7ec2389bead3307400120f1635bc2e85c9e71b1e623a327c1c21387f59b8ff",
     },
 }
 PATCHES = ("gold_patch", "equivalent", "partial", "wrong")

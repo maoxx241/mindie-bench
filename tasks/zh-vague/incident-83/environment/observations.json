@@ -1,0 +1,30 @@
+{
+  "service": "vLLM-Ascend",
+  "deployment": "separate prefill and decode engines",
+  "kv_transfer_config": {"kv_connector": "MooncakeConnectorV2"},
+  "runs": [
+    {
+      "workload": "repeat short requests, drain the queue between windows",
+      "host": "prefill",
+      "active_requests_after_drain": 0,
+      "device_cache_after_drain": "back to baseline",
+      "host_live_objects_after_drain": "increases with completed requests"
+    },
+    {
+      "workload": "same traffic, one producer temporarily unavailable",
+      "host": "decode",
+      "events": ["completion notification failed", "unrelated requests completed"],
+      "after_clients_disconnect": "traffic to the unavailable endpoint continues"
+    },
+    {
+      "workload": "retire and recreate engines inside the same process",
+      "host": "both",
+      "after_retirement": "more background threads than before engine creation"
+    },
+    {
+      "workload": "same prompts on a single engine without transfer",
+      "host": "combined",
+      "host_live_objects_after_drain": "stable"
+    }
+  ]
+}

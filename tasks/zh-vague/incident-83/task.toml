@@ -1,0 +1,47 @@
+schema_version = "1.0"
+
+[task]
+instance_id = "incident-83"
+domain_category = "runtime_correctness"
+difficulty = "hard"
+evidence = "verified"
+role = "eval"
+
+[task.source]
+repository = "vllm-project/vllm-ascend"
+issue = "https://github.com/vllm-project/vllm-ascend/pull/18956"
+fix_commit = "22730f46da2d821dc3955f47d56d16284eb2de81"
+vllm_protocol_commit = "c4df37dfcc7f72ca41cd43801a468526ecf99a2b"
+groups = ["G0", "G1", "G2"]
+fixture = "Whole parent checkout with reconstructed load and retirement observations. The positive control contains only the three upstream production files."
+validation_scope = "CPU Mooncake V2 scheduler and facade lifecycle with real threads, weak-reference retention checks and a bounded, in-process message transport. No cross-host transfer or NPU memory measurement."
+
+[mindie_knowledge]
+corpus_id = "ascend"
+knowledge_gradient = "compositional"
+same_origin_task_hashes = []
+analogical_task_hashes = []
+target_files = [
+  "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_scheduler.py",
+  "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/connector.py",
+  "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_scheduler.py"
+]
+
+[budget]
+max_turns = 200
+max_npu_runs = 1
+timeout_sec = 3600
+verifier_timeout_sec = 150
+
+[edit_scope]
+prefixes = ["vllm_ascend/"]
+
+[environment.l2]
+repo_path = "../../../repositories/vllm-ascend"
+base_commit = "7d3840e4396bc49ff91e3c36fa1037f352e0a70c"
+
+[[oracle.probes]]
+name = "scheduler-runtime-boundary"
+command = ["bash", "{oracle}/verifier/test.sh", "--control"]
+expected_returncode = 0
+stdout_sha256 = "9eba00c39aa1860f24a6d398dc4fe5e95bd40e9ed81285fd0a756da45eafb078"
