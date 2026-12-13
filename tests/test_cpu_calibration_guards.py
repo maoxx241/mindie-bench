@@ -1,6 +1,8 @@
 """Calibrate sealed CPU judges with independent controls against the pinned source trees."""
 
+import ast
 import os
+import runpy
 import subprocess
 import tomllib
 from pathlib import Path
@@ -41,6 +43,25 @@ EXTRA_MUTATIONS = {
         )
     },
 }
+
+
+def test_dspark_support_executes_predicates_with_immutable_method_tables():
+    judge = runpy.run_path(str(ROOT / "tasks/zh-vague" / DSPARK / "verifier/verify.py"))
+    tree = ast.parse("""
+ENABLED = frozenset({"dspark", "mtp"})
+SKIP = frozenset(unknown())
+class Method:
+    disabled = frozenset(("ngram",))
+    def needs_state(self, spec):
+        return spec.method in ENABLED and spec.method not in self.disabled and spec.use_dspark()
+""")
+    namespace = {}
+    cls = judge["load_class"](tree, "Method", namespace, "candidate.py")
+    assert "SKIP" not in namespace
+    assert isinstance(namespace["ENABLED"], frozenset)
+    assert cls().needs_state(judge["Speculative"]("dspark", True, False))
+    assert not cls().needs_state(judge["Speculative"]("mtp", True, False))
+    assert not cls().needs_state(judge["Speculative"]("ngram", False, False))
 
 
 @pytest.mark.parametrize("task_id", TASKS)

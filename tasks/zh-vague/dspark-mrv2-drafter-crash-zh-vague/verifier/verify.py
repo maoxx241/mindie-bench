@@ -67,6 +67,14 @@ def candidate_namespace(values):
     return module.__dict__
 
 
+def literal_constant(node):
+    """Retain immutable method tables without executing top-level initialization."""
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "frozenset" and not node.keywords and len(node.args) <= 1):
+        return frozenset(ast.literal_eval(node.args[0])) if node.args else frozenset()
+    return ast.literal_eval(node)
+
+
 def load_support(tree, namespace, filename):
     """Load candidate helpers, including classes, without module imports/initialization.
 
@@ -100,7 +108,7 @@ def load_support(tree, namespace, filename):
                 pending.append(node)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             try:
-                value = ast.literal_eval(node.value)
+                value = literal_constant(node.value)
             except (ValueError, TypeError):
                 continue
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -128,7 +136,7 @@ def load_class(tree, name, namespace, filename):
     for item in find_class(tree, name).body:
         if isinstance(item, (ast.Assign, ast.AnnAssign)) and item.value is not None:
             try:
-                value = ast.literal_eval(item.value)
+                value = literal_constant(item.value)
             except (ValueError, TypeError):
                 continue
             targets = item.targets if isinstance(item, ast.Assign) else [item.target]
@@ -224,6 +232,13 @@ class Speculative:
 
     def use_eagle(self):
         return self._eagle
+
+    def use_dspark(self):
+        # The pinned V2 speculator checks the dedicated predicate before EAGLE.
+        return self.method == "dspark"
+
+    def use_dflash(self):
+        return self.method == "dflash"
 
     def uses_draft_model(self):
         return self._draft_model
