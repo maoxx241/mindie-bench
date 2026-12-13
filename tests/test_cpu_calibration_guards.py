@@ -27,6 +27,10 @@ TASKS = [SAMPLER, ACLGRAPH, DSPARK, MTP]
 PATCHES = ["gold_patch", "equivalent", "partial", "wrong"]
 EXTRA_MUTATIONS = {
     SAMPLER: {
+        "probability_underflow": (
+            "rank_scores = logits",
+            "rank_scores = logits.softmax(dim=-1, dtype=torch.float32)",
+        ),
         "ignored_k": (
             "return _filter_logits_top_k_top_p(logits, k, p)",
             "return _filter_logits_top_k_top_p(logits, None, p)",
@@ -170,5 +174,7 @@ def test_cpu_judge_rejects_semantically_wrong_repairs(task_id: str, tmp_path: Pa
                 if name in {"stale_pages", "stale_lengths"}:
                     step = 1 if name == "stale_pages" else 2
                     assert f"DSpark storage slots differ on step {step}" in result.failure_reason
+                if name == "probability_underflow":
+                    assert "local scores for k=[2, 2, 2], p=None" in result.failure_reason
     finally:
         slot.cleanup()

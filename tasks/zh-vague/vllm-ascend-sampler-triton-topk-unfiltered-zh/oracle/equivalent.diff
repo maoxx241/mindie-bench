@@ -12,15 +12,15 @@ diff --git a/vllm_ascend/sample/sampler.py b/vllm_ascend/sample/sampler.py
 +) -> torch.Tensor:
 +    width = logits.size(1)
 +    if k is not None:
-+        probs = logits.softmax(dim=-1, dtype=torch.float32)
-+        probs_sort, _ = probs.sort(dim=-1, descending=False)
++        rank_scores = logits  # Softmax can round distinct low scores to the same probability.
++        scores_sort, _ = rank_scores.sort(dim=-1, descending=True)
 +        k_long = k.to(device=logits.device, dtype=torch.long)
 +        no_top_k_mask = (k_long <= 0) | (k_long >= width)
 +        safe_k = torch.where(no_top_k_mask, torch.full_like(k_long, width), k_long).clamp(min=1, max=width)
-+        top_k_count = (width - safe_k).unsqueeze(1)
-+        top_k_cutoff = probs_sort.gather(-1, top_k_count)
++        top_k_count = (safe_k - 1).unsqueeze(1)
++        top_k_cutoff = scores_sort.gather(-1, top_k_count)
 +        top_k_cutoff.masked_fill_(no_top_k_mask.unsqueeze(1), -float("inf"))
-+        elements_to_discard = probs < top_k_cutoff
++        elements_to_discard = rank_scores < top_k_cutoff
 +        logits.masked_fill_(elements_to_discard, -float("inf"))
 +
 +    if p is not None:

@@ -64,6 +64,12 @@ def cases():
     yield logits, [5, 7, 10], None, None
     yield logits, [1, 3, 2], [0.7, 0.67, 1.0], 3
     yield logits, [2, 3, 4], [1.0, 0.75, 0.99], 10
+    # Top-k orders original scores. Underflow must not introduce ties within or across shards.
+    yield torch.tensor([
+        [120., 3., 2., 1.],
+        [0., -120., -120., -121.],
+        [2., 1., 3., 120.],
+    ]), [2, 2, 2], None, None
     yield torch.tensor([
         [4., 4., 3., 2., 1., 1., 0., -1., -2., -3.],
         [1., 5., 3., 4., 0., 4., 3., 3., -3., -2.],
@@ -111,7 +117,8 @@ def verify_non_reduce_mode():
     apply = load_sampler_functions()
     for logits, k, p, _ in cases():
         output = apply(*inputs(logits, k, p))
-        torch.testing.assert_close(output, reference(logits, k, p), rtol=0, atol=0)
+        torch.testing.assert_close(output, reference(logits, k, p), rtol=0, atol=0,
+                                   msg=lambda reason: f"local scores for k={k}, p={p}: {reason}")
 
 
 class TwoRanks:
