@@ -5,7 +5,68 @@ import json
 import pytest
 
 from mindie_bench.corpus import units
+from mindie_bench.io import tree_hash
 from mindie_bench.runner.profile_builder import filtered_corpus
+
+
+@pytest.fixture
+def vocabulary(corpus):
+    root, _ = corpus
+    directory = root / "vocab"
+    directory.mkdir(exist_ok=True)
+    files = {
+        "ascend_compounds.yaml": b"compounds: [aclgraph]\n",
+        "cjk_en_aliases.yaml": "groups: [[显存, hbm]]\n".encode(),
+        "stopwords.yaml": b"[a, the]\n",
+    }
+    files["vocab-manifest.json"] = json.dumps(
+        dict(schema="mindie-vocab/1", version="1.0.0", files=list(files))
+    ).encode()
+    for name, data in files.items():
+        (directory / name).write_bytes(data)
+    return directory, files
+
+
+def test_projection_preserves_only_tokenizer_members_and_binds_their_bytes(corpus, tmp_path, vocabulary):
+    source, _ = corpus
+    directory, files = vocabulary
+    (directory / "unpublished.md").write_bytes(b"private")
+    (directory / "history").mkdir()
+    (directory / "history" / "secret").write_bytes(b"private")
+    view = tmp_path / "view"
+    original = filtered_corpus(source, view, {"unit-origin"})
+    assert "unit-origin" not in units(view)
+    assert {p.name: p.read_bytes() for p in (view / "vocab").iterdir()} == files
+    assert tree_hash(view) == original
+    (directory / "stopwords.yaml").write_bytes(b"[a, the, is]\n")
+    assert filtered_corpus(source, tmp_path / "other", {"unit-origin"}) != original
+
+
+@pytest.mark.parametrize("bad", ["link", "directory", "missing", "oversize", "schema", "path", "duplicate"])
+def test_projection_rejects_incomplete_or_untrusted_vocabulary(corpus, tmp_path, vocabulary, bad):
+    source, _ = corpus
+    directory, files = vocabulary
+    member = directory / "stopwords.yaml"
+    manifest = directory / "vocab-manifest.json"
+    if bad == "directory":
+        directory.rename(tmp_path / "elsewhere")
+        directory.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    elif bad in ("link", "missing"):
+        member.unlink()
+        if bad == "link":
+            member.symlink_to(directory / "ascend_compounds.yaml")
+    elif bad == "oversize":
+        member.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+    else:
+        spec = json.loads(files[manifest.name])
+        if bad == "schema":
+            spec["schema"] = "unknown"
+        else:
+            spec["files"][0] = "../secret" if bad == "path" else spec["files"][1]
+        manifest.write_bytes(json.dumps(spec).encode())
+    with pytest.raises(ValueError, match="vocabulary"):
+        filtered_corpus(source, tmp_path / "blocked", set())
+    assert not (tmp_path / "blocked").exists()
 
 
 @pytest.mark.parametrize("label", ["unit-origin", "0" * 64])

@@ -59,6 +59,8 @@ def test_unified_sdk_catalog_and_projected_corpus(case, group, monkeypatch):
             assert observed["knowledge"]["tool_names"] == ["kb_explain", "kb_query"]
             assert not list(profile.corpus.rglob("unit-superpowers-claim-evidence-scope.md"))
             assert len(list(profile.corpus.rglob("unit-*.md"))) > 0
+            for name in ("vocab-manifest.json", "ascend_compounds.yaml", "cjk_en_aliases.yaml", "stopwords.yaml"):
+                assert (profile.corpus / "vocab" / name).read_bytes() == (agent / "corpora" / "vocab" / name).read_bytes()
         assert gateway.model_calls == 0
 
 

@@ -2,11 +2,45 @@
 
 from __future__ import annotations
 
+import json
 import re
+import stat
 from pathlib import Path
 
 from mindie_bench.corpus import manifest, units
 from mindie_bench.io import tree_hash, write_json
+
+VOCAB_FILES = ("ascend_compounds.yaml", "cjk_en_aliases.yaml", "stopwords.yaml")
+
+
+def _vocabulary(source: Path) -> dict[str, bytes]:
+    """Use the SDK's public tokenizer data. Never traverse a path supplied by a manifest."""
+    root = source / "vocab"
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ValueError("expected a regular vocabulary directory")
+    if not root.exists():
+        return {}
+    entries = {item.name: item for item in root.iterdir()}
+    if not entries:
+        return {}
+    assets = {}
+    for name in ("vocab-manifest.json", *VOCAB_FILES):
+        path = entries.get(name)
+        if path is None or not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"expected regular vocabulary member {name}")
+        limit = 65536 if name == "vocab-manifest.json" else 2 * 1024 * 1024
+        with path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(f"vocabulary member exceeds SDK limit: {name}")
+        assets[name] = raw
+    spec = json.loads(assets["vocab-manifest.json"].decode("utf-8"))
+    if (not isinstance(spec, dict) or spec.get("schema") != "mindie-vocab/1"
+            or not isinstance(spec.get("version"), str) or not spec["version"].strip()
+            or not isinstance(spec.get("files"), list) or len(spec["files"]) != len(VOCAB_FILES)
+            or not all(name in spec["files"] for name in VOCAB_FILES)):
+        raise ValueError("invalid public vocabulary manifest")
+    return assets
 
 
 def _identities(uid: str, meta: dict) -> set[str]:
@@ -22,8 +56,9 @@ def identifiers(source: Path) -> set[str]:
 
 
 def project(source: Path, destination: Path, excluded: set[str]) -> str:
-    """Copy authoritative units only. Never copy private raw evidence, docs, indexes or history."""
+    """Project authoritative units and public tokenizer data without evidence, indexes or history."""
     selected = units(source)
+    vocabulary = _vocabulary(source)
     removed = {
         uid for uid, (_, meta) in selected.items()
         if excluded.intersection(_identities(uid, meta))
@@ -39,6 +74,8 @@ def project(source: Path, destination: Path, excluded: set[str]) -> str:
     for name in ("nodes", "vocab", "evidence"):
         (destination / name).mkdir()
     write_json(destination / "corpus-manifest.json", manifest(source), exclusive=True)
+    for name, raw in vocabulary.items():
+        (destination / "vocab" / name).write_bytes(raw)
     for identity, (path, _) in selected.items():
         if identity not in removed:
             target = destination / path.relative_to(source)
