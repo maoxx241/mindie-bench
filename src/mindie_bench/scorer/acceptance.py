@@ -41,6 +41,11 @@ class Calls:
     successful: int
     knowledge: int
     knowledge_successful: int
+    explain_calls: int
+    explain_successful: int
+    inline_bodies: int
+    spills: int
+    metadata_only: int
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,7 @@ def tool_counts(host: str, group: str, events: list[dict]) -> Calls:
     pending: dict[tuple, str] = {}
     completed: set[str] = set()
     total = successful = knowledge = kb_ok = 0
+    explains = explain_ok = inline = spills = metadata = 0
     for event in events:
         kind = event["kind"]
         if kind not in ("call", "receipt"):
@@ -97,6 +103,7 @@ def tool_counts(host: str, group: str, events: list[dict]) -> Calls:
         if kind == "call":
             total += 1
             knowledge += int(name in UNIFIED_TOOLS)
+            explains += int(name == "kb_explain")
             if key in pending:
                 raise ValueError("ambiguous in-flight RPC")
             pending[key] = name
@@ -111,7 +118,14 @@ def tool_counts(host: str, group: str, events: list[dict]) -> Calls:
             successful += 1
             kb_ok += int(name in UNIFIED_TOOLS)
             completed.add(op)
-    return Calls(total, successful, knowledge, kb_ok)
+            if name == "kb_explain":
+                explain_ok += 1
+                if event.get("spill") is True:
+                    spills += 1
+                elif event.get("spill") is False:
+                    inline += int(event.get("has_body") is True)
+                    metadata += int(event.get("has_body") is False)
+    return Calls(total, successful, knowledge, kb_ok, explains, explain_ok, inline, spills, metadata)
 
 
 def _auxiliary(folder: Path, rec: dict) -> tuple[Usage | None, Calls | None, tuple[str, ...]]:
@@ -234,6 +248,14 @@ def summarize(cells: list[Cell]) -> dict:
                  tokens_per_success=_ratio(inputs + outputs, n) if complete == started else None)
     tools = [c.tools for c in cells if c.tools is not None]
     calls, ok = sum(r.total for r in tools), sum(r.successful for r in tools)
+    explains = sum(r.explain_calls for r in tools)
+    explain_ok = sum(r.explain_successful for r in tools)
+    bodies = sum(r.inline_bodies for r in tools)
+    spills = sum(r.spills for r in tools)
+    metadata = sum(r.metadata_only for r in tools)
+    missing = explain_ok - bodies - spills - metadata
+    delivery = dict(calls=explains, successful=explain_ok, inline=bodies, spills=spills, metadata_only=metadata,
+                    missing=missing, inline_rate=_ratio(bodies, explains) if not missing else None)
     tasks = {c.tid for c in cells}
     missed = {c.tid for c in cells if c.status != TerminalStatus.PASS}
     return dict(planned=len(cells), distinct_tasks=len(tasks), all_repetitions_passed=len(tasks - missed),
@@ -243,7 +265,7 @@ def summarize(cells: list[Cell]) -> dict:
                 tools=dict(observed=len(tools), missing=started - len(tools), sessions=sum(r.total > 0 for r in tools),
                            calls=calls, successful=ok, success_rate=_ratio(ok, calls),
                            knowledge=sum(r.knowledge for r in tools),
-                           knowledge_successful=sum(r.knowledge_successful for r in tools)))
+                           knowledge_successful=sum(r.knowledge_successful for r in tools), explain=delivery))
 
 
 def _paired(cells: list[Cell], group: str) -> dict:

@@ -36,3 +36,10 @@ The total of 135 sessions is a capacity plan. A plan is private, unexecuted inpu
 Use a single terminal business verdict per attempt. A post-verification metrics or cleanup exception adds an auxiliary warning. Only a demonstrated judge error permits a new verdict on the identical submission. Regrade every valid submission to the affected task under one new oracle and retain both verdicts. A fresh model attempt belongs to a new run. Avoid pooling different candidate, host, seed-policy or judge versions as repetitions.
 
 Use `task-metrics` on frozen client receipts. The scorer checks each result against the schedule and sealed verdict. See [usage](usage.md) for the receipt layout and commands.
+
+For a knowledge explanation, a successful RPC can deliver only metadata or an
+artifact pointer. The `tools.explain` breakdown counts a body only on a correlated
+successful reply with `has_body=true` and `spill=false`. Its denominator includes
+every explanation request, including errors and unanswered calls. Missing
+delivery telemetry makes this rate unavailable. An inline body cannot establish
+that the model used the right knowledge or solved the problem.

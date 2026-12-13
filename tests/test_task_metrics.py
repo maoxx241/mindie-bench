@@ -113,6 +113,26 @@ def test_repetitions_include_all_costs_without_double_counting_cached_input(tmp_
         acceptance(roots)
 
 
+def test_explanation_transport_success_is_distinct_from_receiving_a_body(tmp_path):
+    def explain(rpc, **values):
+        return events(rpc, tool="kb_explain", schema="mindie-kb-explain-result/3", **values)
+
+    matrix(tmp_path, ["a"])
+    calls = (explain(1, spill=False, has_body=True) + explain(2, spill=True, has_body=True)
+             + explain(3, spill=False, has_body=False) + explain(4, error=True, has_body=True)
+             + explain(5)[:1] + events(6, has_body=True))
+    d = record(tmp_path, "a", "G2", SUCCESS, calls=calls)
+    tools = acceptance([tmp_path])["rows"][1]["tools"]
+    assert tools["successful"] == 4 and tools["calls"] == 6
+    assert tools["explain"] == dict(calls=5, successful=3, inline=1, spills=1, metadata_only=1,
+                                    missing=0, inline_rate=0.2)
+    write_json(d / "tools.json", calls + explain(7))
+    result = acceptance([tmp_path])["rows"][1]
+    assert result["completed_pass"] == 1
+    assert result["tools"]["explain"]["missing"] == 1
+    assert result["tools"]["explain"]["inline_rate"] is None
+
+
 def test_incomplete_auxiliary_data_preserves_verified_result(tmp_path):
     matrix(tmp_path, ["a"])
     d = record(tmp_path, "a", "G2", SUCCESS)
