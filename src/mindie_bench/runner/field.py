@@ -26,12 +26,14 @@ ACCESS = """<environment>
 
 
 def _read(path: Path, limit: int) -> bytes:
-    if not stat.S_ISREG(path.lstat().st_mode):
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
         raise ValueError("expected a regular file")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    flags = os.O_RDONLY | (os.O_BINARY if os.name == "nt" else os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(path, flags)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if not os.path.samestat(before, info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("expected a single regular file")
         body = stream.read(limit + 1)
     if not body or len(body) > limit:

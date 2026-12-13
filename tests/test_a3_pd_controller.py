@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("fcntl", reason="the A3 service controller requires POSIX advisory locks")
+
 HERE = Path(__file__).resolve().parent
 TASK = HERE.parent / "tasks/inference/qwen4_pd_decode"
 CTL = runpy.run_path(str(TASK / "a3_controller.py"))

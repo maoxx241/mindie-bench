@@ -1,4 +1,5 @@
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -34,7 +35,12 @@ def test_incident_scope_excludes_changed_service_and_indirect_submissions(tmp_pa
     p = work / "solution.py"
     p.unlink()
     if attack == "symlink":
-        p.symlink_to(work / "traffic.json")
+        try:
+            p.symlink_to(work / "traffic.json")
+        except OSError as exc:
+            if os.name != "nt" or exc.winerror != 1314:
+                raise
+            pytest.skip("Windows account lacks symlink privilege")
     elif attack == "hardlink":
         p.hardlink_to(work / "traffic.json")
     elif attack == "empty":
@@ -71,5 +77,5 @@ def test_acceptance_exposes_only_the_seven_observed_symptoms():
         assert task.prompt("<workspace>", replay["budget_seconds"]).split("</environment>\n\n")[1] == prompts[name]
     assert bank["hardware"]["budget_seconds"] == 14_400
     hardware = ROOT / "tasks/inference" / bank["hardware"]["performance"][0]
-    assert (hardware / "instruction.md").read_text().strip() == "给你四小时，把这套 Qwen4 服务的单卡输出 TPS 做到最高。"
-    assert bank["hardware"]["protocol"] in (hardware / "environment.md").read_text()
+    assert (hardware / "instruction.md").read_text(encoding="utf-8").strip() == "给你四小时，把这套 Qwen4 服务的单卡输出 TPS 做到最高。"
+    assert bank["hardware"]["protocol"] in (hardware / "environment.md").read_text(encoding="utf-8")
