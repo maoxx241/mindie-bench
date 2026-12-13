@@ -61,13 +61,22 @@ def test_incident_73_observations_match_original(tmp_path, pinned_source):
     assert any(row["cold"] != row["reuse"] for row in rows)
 
 
-@pytest.mark.parametrize("control", ("original", *CONTROLS))
+@pytest.mark.parametrize("control", ("original", *CONTROLS, "copy_gap", "reverse_order"))
 def test_incident_73_sealed_replay(control, tmp_path, pinned_source):
     spec = TaskSpec.load(TASK)
     patch = TASK / "oracle" / f"{control}.diff"
     if control == "original":
         patch = tmp_path / "base.diff"
         patch.write_bytes(b"")
+    elif control in {"copy_gap", "reverse_order"}:
+        # A one-sided address check mistakenly treats one of these layouts as a packed page.
+        gold = (TASK / "oracle/gold_patch.diff").read_text(encoding="utf-8")
+        condition = "second.data_ptr() != first.data_ptr() + first_bytes"
+        assert gold.count(condition) == 1
+        operator = "<" if control == "copy_gap" else ">"
+        patch = tmp_path / f"{control}.diff"
+        mutated = gold.replace(condition, condition.replace("!=", operator))
+        patch.write_text(mutated, encoding="utf-8", newline="\n")
     proof = verify_patch(
         TASK, ExperimentConfig.load(ROOT / "configs/example.toml"), task_sha256=task_hash(TASK),
         oracle_sha256=freeze_oracle(TASK, spec.oracle).sha256, patch=patch,
@@ -85,3 +94,7 @@ def test_incident_73_sealed_replay(control, tmp_path, pinned_source):
     if control == "partial":
         assert "layer 384 160:288" in result["failure_reason"]
         assert "bulk " not in result["failure_reason"]
+    if control == "copy_gap":
+        assert "bulk 24 0:24 restored bytes differ" in result["failure_reason"]
+    if control == "reverse_order":
+        assert "bulk 24 0:24 AssertionError: unregistered transfer" in result["failure_reason"]

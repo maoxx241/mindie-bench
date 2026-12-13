@@ -46,6 +46,8 @@ class Case:
     padding: tuple[int, int] = (0, 0)
     slots: tuple[int, int] = (0, 0)
     dtype: torch.dtype = torch.bfloat16
+    gap: int = 0
+    reversed_storage: bool = False
 
     @property
     def block(self):
@@ -67,6 +69,9 @@ PUBLIC = (
 def holdout():
     # Distinct allocation and padding at each end. A compact bulk object is valid too.
     yield Case("bulk", 45, slots=(1, 0), padding=(8, 0))
+    # Sharing allocation and stride does not imply adjacency in tuple order.
+    yield Case("bulk", 3, page=8, widths=(16, 4), padding=(5, 6), slots=(1, 0), gap=2)
+    yield Case("bulk", 3, page=8, widths=(16, 4), padding=(7, 8), slots=(1, 0), reversed_storage=True)
     for mode in ("bulk", "layer", "gva", "block_key"):
         yield Case(mode, 3, page=16, widths=(24, 8), padding=(0, 7), slots=(0, 1))
         yield Case(mode, 1, page=32, widths=(16, 4), padding=(5, 9), slots=(1, 1))
@@ -87,18 +92,18 @@ class Cache:
         self.registered = []
         padding = case.padding[0 if writing else 1]
         rows = 2 * case.scale
+        first, second = (case.page * width for width in case.widths)
+        offsets = (second + case.gap, 0) if case.reversed_storage else (0, first + case.gap)
         for layer, packed in enumerate(case.packed):
             views = []
-            offset = 11
             for col, width in enumerate(case.widths):
                 if not packed or not col:
-                    stride = case.page * (sum(case.widths) if packed else width) + (padding if packed else 0)
+                    stride = first + second + case.gap + padding if packed else case.page * width
                     backing = torch.full((rows * stride + 22,), -11 if writing else -23, dtype=case.dtype)
                     self.storages.append(backing)
-                    offset = 11
+                offset = 11 + (offsets[col] if packed else 0)
                 shape = (rows, case.page, 1, width)
                 view = torch.as_strided(backing, shape, (stride, width, width, 1), offset)
-                offset += case.page * width
                 if writing:
                     # Nonconstant bytes in every component catch row, layer and component swaps.
                     data = torch.arange(view.numel(), dtype=torch.int32).remainder_(71) + 1 + col * 80 + layer * 24
