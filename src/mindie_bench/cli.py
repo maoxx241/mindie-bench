@@ -71,6 +71,11 @@ def parser():
     proof_mode = soundness.add_mutually_exclusive_group()
     proof_mode.add_argument("--promote", action="store_true")
     proof_mode.add_argument("--recheck", action="store_true", help="save proof only under a new output root")
+    repair = commands.add_parser("verify-patch", help="replay one sealed L2 submission on a CPU worker")
+    for name in ("task", "config", "patch", "output"):
+        repair.add_argument(f"--{name}", type=Path, required=True)
+    for name in ("task", "oracle", "patch"):
+        repair.add_argument(f"--{name}-sha256", required=True)
     demo = commands.add_parser(
         "demo", help="run a fully synthetic end-to-end example with zero model calls"
     )
@@ -288,6 +293,16 @@ def main(argv=None):
             from mindie_bench.synthetic import demo
 
             result = demo(args.output.resolve())
+        elif args.command == "verify-patch":
+            from mindie_bench.runner.sealed_patch import verify_patch
+
+            result = verify_patch(
+                args.task, ExperimentConfig.load(args.config),
+                task_sha256=args.task_sha256, oracle_sha256=args.oracle_sha256,
+                patch=args.patch, patch_sha256=args.patch_sha256, output=args.output,
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return {"completed_pass": 0, "completed_fail": 1}.get(result["terminal_status"], 2)
         elif args.command == "soundness":
             from mindie_bench.runner.soundness import check_soundness
 
