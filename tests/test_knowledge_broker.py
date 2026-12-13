@@ -78,7 +78,7 @@ def setup_profile(case, corpus):
             "remote": MCPServer(command=str(noop_true()), component="remote-dev"),
             "knowledge": MCPServer(
                 command=sys.executable,
-                args=["-I", "-X", "utf8", str(server), "{corpus}/tasks/analogy/materials/0001.md"],
+                args=["-I", "-X", "utf8", str(server), "{corpus}/nodes/fixture/unit-analogy.md"],
                 env={"STATE": "{profile}/knowledge-store"},
                 component="knowledge",
             ),
@@ -168,7 +168,7 @@ def test_profile_does_not_disclose_or_grant_private_knowledge(case, corpus):
     _, _, profile = setup_profile(case, corpus)
     assert not profile.corpus.is_relative_to(profile.root)
     assert profile.corpus == profile.private_root / "corpus"
-    assert (profile.private_root / "local_knowledge.git/HEAD").is_file()
+    assert profile.private_env["MINDIE_KB_FEEDS_ROOT"] == str(profile.corpus)
     public = (profile.root / "mcp.json").read_text(encoding="utf-8") + json.dumps(profile.env)
     assert str(profile.corpus) not in public
     assert json.dumps(str(profile.corpus))[1:-1] not in public
@@ -178,7 +178,7 @@ def test_profile_does_not_disclose_or_grant_private_knowledge(case, corpus):
     assert "knowledge-store" not in public
     assert json.dumps(str(profile.private_root))[1:-1] in json.dumps(profile.knowledge_servers)
     assert profile.fingerprint["knowledge_backend_config_sha256"]["knowledge"]
-    assert profile.fingerprint["retained_analogical_task_hashes"] == ["analogy"]
+    assert profile.fingerprint["retained_analogical_task_hashes"] == ["unit-analogy"]
     assert Path(sys.executable).absolute() not in profile.runtime_paths
 
 
@@ -234,7 +234,7 @@ def test_declared_analogy_must_survive_the_actual_warm_projection(case, corpus):
     config, _, _ = setup_profile(case, corpus)
     source, _ = corpus
     warm = case["root"] / "warm-with-missing-analogy"
-    filtered_corpus(source, warm, {"analogy"})
+    filtered_corpus(source, warm, {"unit-analogy"})
     trial = case["root"] / "missing-warm-analogy"
     trial.mkdir()
     with pytest.raises(ValueError, match="must remain in the filtered corpus"):
@@ -253,7 +253,7 @@ def test_actual_os_boundary_denies_direct_corpus_and_state_but_relays_mcp(case, 
     state = profile.private_root / "knowledge-store"
     state.mkdir()
     (state / "index.sqlite").write_text("private cache contents")
-    material = profile.corpus / "tasks/analogy/materials/0001.md"
+    material = profile.corpus / "nodes/fixture/unit-analogy.md"
     expected = material.read_text()
     alias = profile.root / "knowledge-alias"
     alias.symlink_to(profile.private_root, target_is_directory=True)
@@ -294,7 +294,7 @@ def test_actual_os_boundary_denies_direct_corpus_and_state_but_relays_mcp(case, 
             [
                 str(material),
                 str(state / "index.sqlite"),
-                str(alias / "corpus/tasks/analogy/materials/0001.md"),
+                str(alias / "corpus/nodes/fixture/unit-analogy.md"),
             ],
         )
         stdout, stderr = direct.communicate(timeout=10)

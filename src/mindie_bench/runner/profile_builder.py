@@ -18,7 +18,7 @@ for `G0`..`G3` ablation groups.
 
 [Side-Effect Policy]
 - Writes only inside `trial_dir / "profile"` and `trial_dir / "knowledge-private"` (`0o700`),
-  including a bare local Git remote (`local_knowledge.git`) with `publication_policy="local-only"`.
+  with private, offline knowledge sessions.
 """
 
 from __future__ import annotations
@@ -26,15 +26,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import platform
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from mindie_bench.corpus import read_package
-from mindie_bench.io import sha256_file, tree_hash, write_json
+from mindie_bench.io import tree_hash, write_json
 from mindie_bench.models import ExperimentConfig, Group, TaskSpec
 from mindie_bench.runner.dsh_catalog import (
     assert_catalog_policy as assert_catalog_policy,
@@ -69,43 +67,6 @@ class Profile:
     knowledge_servers: dict = field(default_factory=dict)
 
 
-def capture_git_runtime(env: dict[str, str]) -> dict:
-    """Resolve Apple's launcher before sandboxing, and bind local Git helpers."""
-
-    def inspect(command):
-        try:
-            return subprocess.run(
-                command,
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                env=env,
-                timeout=30,
-                **subprocess_window_kwargs(),
-            ).stdout.strip()
-        except subprocess.CalledProcessError as error:
-            error.add_note("Git discovery stderr (at most 16 KiB): " + (error.stderr or "")[:16_384])
-            raise
-
-    executable = which_native("git", path=env["PATH"]) or which_native("git")
-    if executable is None:
-        raise FileNotFoundError("Git is required for local capture publication")
-    if platform.system() == "Darwin" and Path(executable).resolve() == Path("/usr/bin/git"):
-        executable = inspect(["/usr/bin/xcrun", "--find", "git"])
-        if Path(executable).resolve() == Path("/usr/bin/git"):
-            raise ValueError("xcrun did not resolve the actual Git executable")
-    binary = Path(executable).resolve(strict=True)
-    helpers = Path(inspect([str(binary), "--exec-path"])).resolve(strict=True)
-    if not binary.is_file() or not os.access(binary, os.X_OK) or not helpers.is_dir():
-        raise ValueError("capture requires an executable Git and its actual helper directory")
-    return dict(
-        executable=str(binary),
-        executable_sha256=sha256_file(binary),
-        exec_path=str(helpers),
-    )
-
-
 def bind_mcp_transport(profile: Profile):
     # Native hosts filter the environment inherited by MCP subprocesses.
     path = profile.root / "mcp.json"
@@ -120,28 +81,9 @@ def bind_mcp_transport(profile: Profile):
 
 
 def filtered_corpus(source: Path, destination: Path, excluded: set[str]) -> str:
-    from mindie_bench.runner import graded_view
+    from mindie_bench.runner.graded_view import project
 
-    if graded_view.is_graded(source):
-        return graded_view.project(source, destination, excluded)
-    if not (source / "tasks").is_dir():
-        raise ValueError("corpus must contain tasks/")
-    destination.mkdir()
-    for package in sorted((source / "tasks").iterdir()):
-        if not package.is_dir():
-            raise ValueError(f"unexpected corpus entry: {package.name}")
-        if package.name in excluded:
-            continue
-        read_package(package)
-        for path in package.rglob("*"):
-            if path.is_file() and path.suffix != ".md":
-                raise ValueError("corpus views only accept authoritative Markdown, not cached indexes")
-        shutil.copytree(package, destination / "tasks" / package.name)
-    (destination / "tasks").mkdir(exist_ok=True)
-    contract = source / "publication-contract.json"
-    if contract.is_file():
-        shutil.copy2(contract, destination / contract.name)
-    return tree_hash(destination)
+    return project(source, destination, excluded)
 
 
 def build_profile(
@@ -219,27 +161,9 @@ def build_profile(
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
     )
     group_config = config.groups.get(group)
-    native_dsh = group_config.native_dsh_plugin if group_config else None
-    native_codex = group_config.native_codex_plugin if group_config else None
-    if native_dsh and native_codex:
-        raise ValueError("one trial can select only its own native host plugin")
-    native_plugin = native_dsh or native_codex
-    native_harness = "dsh" if native_dsh else "codex"
-    if native_plugin and (
-        config.harness.name != native_harness or group not in {Group.G2, Group.G3, Group.G4}
-    ):
-        raise ValueError("the native product requires its matching knowledge-enabled host profile")
     knowledge_mode = group_config.knowledge_mode if group_config else "advisory"
     servers = group_config.mcp_servers if group_config else {}
     components = {server.component for server in servers.values()}
-    if native_plugin:
-        if "knowledge" in components:
-            raise ValueError(
-                "the native product host owns knowledge tools; do not register a duplicate MCP"
-            )
-        components.add("knowledge")
-        if native_dsh:
-            components.add("remote-dev")
     if group == Group.G0 and (servers or (group_config and group_config.skills_path)):
         raise ValueError("G0 must contain no MindIE tools or skills")
     if config.remote and group != Group.G0:
@@ -256,9 +180,9 @@ def build_profile(
         raise ValueError("G1 must contain no knowledge or skills")
     if group in {Group.G0, Group.G1} and knowledge_mode != "advisory":
         raise ValueError("explicit and oracle knowledge conditions require G2 or G3")
-    if knowledge_mode == "explicit" and not (group_config.skills_path or native_plugin):
+    if knowledge_mode == "explicit" and not group_config.skills_path:
         raise ValueError("explicit knowledge condition requires the installed domain skill")
-    if group in {Group.G2, Group.G3, Group.G4} and "knowledge" not in components:
+    if group in {Group.G2, Group.G3} and "knowledge" not in components:
         raise ValueError(f"{group} requires the real knowledge MCP component")
     git_exe = which_native("git", path=env.get("PATH")) or which_native("git") or "git"
     excluded = set()
@@ -266,7 +190,7 @@ def build_profile(
     corpus_fingerprint = None
     corpus_commit = None
     retained_analogies = []
-    if group in {Group.G2, Group.G3, Group.G4}:
+    if group in {Group.G2, Group.G3}:
         corpus_id = task.mindie_knowledge.corpus_id
         if corpus_id not in config.corpora:
             raise ValueError(f"missing explicitly selected corpus: {corpus_id}")
@@ -292,66 +216,25 @@ def build_profile(
         ).stdout
         if actual != declared.commit or dirty:
             raise ValueError("corpus must be clean at its exact declared commit")
-        from mindie_bench.runner.graded_view import identifiers, is_graded
+        from mindie_bench.runner.graded_view import identifiers
 
-        graded_source = is_graded(source)
-        same_origin = [
-            item
-            for item in task.mindie_knowledge.same_origin_task_hashes
-            if not (graded_source and len(item) == 64 and all(c in "0123456789abcdef" for c in item))
-        ]
-        analogical = [
-            item
-            for item in task.mindie_knowledge.analogical_task_hashes
-            if not (graded_source and len(item) == 64 and all(c in "0123456789abcdef" for c in item))
-        ]
+        same_origin = task.mindie_knowledge.same_origin_task_hashes
+        analogical = task.mindie_knowledge.analogical_task_hashes
         declared_tasks = {*same_origin, *analogical}
         missing = sorted(declared_tasks - identifiers(source))
         if missing:
             raise ValueError(f"declared knowledge task IDs are absent from the source corpus: {missing}")
-        if (
-            (group == Group.G2 and corpus_override is None and not graded_source)
-            or task.task.role == "seed"
-            or task.mindie_knowledge.knowledge_gradient != "near_exact"
-        ):
-            excluded.update(same_origin)
+        excluded.update(same_origin)
         corpus = private_root / "corpus"
         corpus_fingerprint = filtered_corpus(corpus_override or source, corpus, excluded)
-        retained_analogies = sorted(
-            identity
-            for identity in analogical
-            if identity in identifiers(corpus)
-        )
+        retained_analogies = sorted(set(analogical).intersection(identifiers(corpus)))
         if retained_analogies != sorted(analogical):
             raise ValueError("declared analogical knowledge must remain in the filtered corpus")
         corpus_commit = declared.commit
-    local_bare = private_root / "local_knowledge.git"
-    subprocess.run(
-        [git_exe, "init", "--bare", "-q", str(local_bare)],
-        check=True,
-        env=env,
-        capture_output=True,
-        timeout=30,
-        **subprocess_window_kwargs(),
-    )
-    env["MINDIE_BENCH_PUBLICATION_POLICY"] = "local-only"
-    private_env = {
-        "MINDIE_BENCH_KNOWLEDGE_PRIVATE_ROOT": str(private_root),
-        "MINDIE_BENCH_LOCAL_KNOWLEDGE_REMOTE": str(local_bare),
-    }
-    if group == Group.G2 and corpus_override is None:
-        env["MINDIE_DISABLE_RSI_EXPLORE"] = "1"
-        private_env["MINDIE_DISABLE_RSI_EXPLORE"] = "1"
+    private_env = {"MINDIE_OFFLINE": "1"}
     if corpus is not None:
-        private_env["MINDIE_BENCH_CORPUS"] = str(corpus)
+        private_env["MINDIE_KB_FEEDS_ROOT"] = str(corpus)
     runtime_paths = []
-    git_runtime = None
-    if group in {Group.G3, Group.G4}:
-        git_runtime = capture_git_runtime(env)
-        private_env.update(
-            MINDIE_BENCH_GIT=git_runtime["executable"], GIT_EXEC_PATH=git_runtime["exec_path"]
-        )
-        runtime_paths.extend([Path(git_runtime["executable"]), Path(git_runtime["exec_path"])])
     model_catalog_sha256 = None
     if config.harness.model_catalog_path:
         catalog = Path(config.harness.model_catalog_path).resolve(strict=True)
@@ -369,32 +252,47 @@ def build_profile(
             raise ValueError("native model catalog does not contain the explicitly selected model")
         model_catalog_sha256 = hashlib.sha256(content).hexdigest()
         (root / "model-catalog.json").write_bytes(content)
+    sdk_root = None
+    if config.agent_root and group != Group.G0:
+        sdk_root = Path(config.agent_root).resolve(strict=True)
+        sdk_package = sdk_root / "mindie_agent"
+        if sdk_package.is_symlink() or not (sdk_package / "__init__.py").is_file():
+            raise ValueError("invalid MindIE-Agent source package")
+        revision = subprocess.run(
+            [git_exe, "-C", str(sdk_root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True, timeout=30, **subprocess_window_kwargs(),
+        ).stdout.strip()
+        dirty = subprocess.run(
+            [git_exe, "-C", str(sdk_root), "status", "--porcelain"],
+            check=True, capture_output=True, timeout=30, **subprocess_window_kwargs(),
+        ).stdout
+        if dirty or any(config.component_revisions.get(c) != revision for c in components):
+            raise ValueError("MindIE-Agent source must be clean and match the component revisions")
+        # Import through a trial-local package link. Python otherwise needs a directory
+        # listing grant on the whole checkout, exposing its full corpora and Git history.
+        runtime_paths.append(sdk_package)
+        for owner in (root, private_root):
+            sdk_mount = owner / "sdk"
+            sdk_mount.mkdir()
+            (sdk_mount / "mindie_agent").symlink_to(sdk_package, target_is_directory=True)
     mcp = {}
     knowledge_servers = {}
     for name, server in servers.items():
         # Python discovers its virtual environment from the invoked executable
         # path. Resolving that symlink here silently selects the base runtime.
         command = Path(server.command).absolute()
-        resolved_cmd = command.resolve(strict=True)
+        command.resolve(strict=True)
         if server.component != "knowledge":
             runtime_paths.append(command)
             if any(
-                (command.parent / cli).is_file() or (command.parent / f"{cli}.exe").is_file()
-                for cli in ("mindie-profiler", "mindie-debugger", "mindie-sim", "mindie-coordinator")
-            ) or any(
-                c in (getattr(config, "components", None) or {})
-                for c in ("profiler", "debugger", "sim", "coordinator")
+                token in value
+                for value in (*server.args, *server.env.values())
+                for token in ("{corpus}", "{local_remote}")
             ):
-                runtime_paths.extend([command.parent.parent, resolved_cmd.parent.parent])
-                if (
-                    group in {Group.G2, Group.G3, Group.G4}
-                    and str(command.parent) not in env["PATH"].split(os.pathsep)
-                ):
-                    env["PATH"] = f"{command.parent}{os.pathsep}{env['PATH']}"
+                raise ValueError("only the private knowledge backend may reference the corpus")
         replacements = {
             "{corpus}": str(corpus or ""),
             "{profile}": str(private_root if server.component == "knowledge" else root),
-            "{local_remote}": str(local_bare),
         }
 
         def expand(value: str) -> str:
@@ -407,9 +305,20 @@ def build_profile(
             "args": [expand(arg) for arg in server.args],
             "env": {key: expand(value) for key, value in server.env.items()},
         }
-        if server.component == "knowledge" and group == Group.G2 and corpus_override is None:
-            configured["env"]["MINDIE_DISABLE_RSI_EXPLORE"] = "1"
+        if sdk_root and server.component in {"remote-dev", "knowledge"}:
+            surface = "kb" if server.component == "knowledge" else "remote"
+            host = config.harness.name
+            if server.args or server.env:
+                raise ValueError("the selected SDK source owns MCP arguments and environment")
+            sdk_mount = (private_root if surface == "kb" else root) / "sdk"
+            configured["args"] = [
+                "-B", "-P", "-m", "mindie_agent", "mcp", "serve", "--host", host, "--surface", surface,
+            ]
+            configured["env"] = {"PYTHONPATH": str(sdk_mount), "MINDIE_OFFLINE": "1"}
         if server.component == "knowledge":
+            if "MINDIE_KB_HOME" in configured["env"]:
+                raise ValueError("knowledge storage must be owned by the private trial")
+            configured["env"].update(private_env)
             knowledge_servers[name] = configured
             mcp[name] = {
                 "command": str(Path(sys.executable).absolute()),
@@ -439,72 +348,10 @@ def build_profile(
         (root / "oracle-context.md").write_text(oracle_text, encoding="utf-8")
     write_json(root / "settings.json", {"disableAllHooks": True, "autoUpdatesChannel": "stable"})
     dsh_profile = None
-    native_product = None
-    if native_plugin:
-        from mindie_bench.runner.native_product import prepare
-
-        domain_corpora_paths = {}
-        for dom_name, dom_cid in sorted((native_plugin.domain_corpora or {}).items()):
-            if dom_cid not in config.corpora:
-                raise ValueError(f"missing explicitly selected domain corpus: {dom_cid}")
-            dom_decl = config.corpora[dom_cid]
-            dom_src = Path(dom_decl.path).resolve()
-            dom_head = subprocess.run(
-                [git_exe, "-C", str(dom_src), "rev-parse", "HEAD"],
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-                **subprocess_window_kwargs(),
-            ).stdout.strip()
-            dom_dirty = subprocess.run(
-                [git_exe, "-C", str(dom_src), "status", "--porcelain"],
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-                **subprocess_window_kwargs(),
-            ).stdout
-            if dom_head != dom_decl.commit or dom_dirty:
-                raise ValueError("domain corpus must be clean at its exact declared commit")
-            dom_dest = private_root / f"corpus-{dom_name}"
-            dom_effective_src = (
-                (corpus_override or dom_src)
-                if dom_cid == task.mindie_knowledge.corpus_id
-                else dom_src
-            )
-            filtered_corpus(dom_effective_src, dom_dest, excluded)
-            domain_corpora_paths[dom_name] = dom_dest
-        active_domain = (
-            "operators"
-            if (
-                task.task.domain_category == "native_operator_performance"
-                or task.mindie_knowledge.corpus_id == "operators"
-            )
-            and ("operators" in domain_corpora_paths or native_plugin.domain == "operators")
-            else native_plugin.domain
-        )
-        native_product = prepare(
-            root, env, native_plugin, corpus, domain_corpora=domain_corpora_paths or None,
-            active_domain=active_domain, harness=native_harness,
-        )
-        runtime_paths.extend(
-            [
-                Path(native_plugin.package_path),
-                Path(native_plugin.runtime_python).absolute().parent.parent,
-                Path(native_product["initialization"]["python_base_prefix"]),
-                Path(native_plugin.redactor_executable),
-            ]
-        )
-        runtime_bin = str(Path(native_plugin.runtime_python).absolute().parent)
-        if runtime_bin not in env["PATH"].split(os.pathsep):
-            env["PATH"] = runtime_bin + os.pathsep + env["PATH"]
     if config.harness.name == "dsh":
         dsh_profile = build_dsh_profile(
             root, env, config, mcp, servers,
-            native_product=native_product, catalog_checkpoint=product_experiment or bool(native_dsh),
+            catalog_checkpoint=product_experiment,
         )
         runtime_root = Path(config.harness.executable).resolve(strict=True)
         node = which_native("node", path=env["PATH"]) or which_native("node")
@@ -536,7 +383,6 @@ def build_profile(
         },
         "model_catalog_sha256": model_catalog_sha256,
         "dsh_profile": dsh_profile,
-        "native_product": native_product,
         "skills_sha256": skills_fingerprint,
         "corpus_commit": corpus_commit,
         "corpus_view_sha256": corpus_fingerprint,
@@ -544,18 +390,12 @@ def build_profile(
         "retained_analogical_task_hashes": retained_analogies,
         "components": sorted(components),
         "server_components": {
-            **({"remote-dev": "remote-dev"} if native_dsh else {}),
             **{name: server.component for name, server in servers.items()},
         },
         "publication_policy": "local-only",
-        "capture_git_runtime": git_runtime,
-        "corpus_projection": "task Markdown and format contract; no feedback, docs, or cached indexes",
+        "corpus_projection": "mindie-corpus/3 units without same-origin descendants or raw evidence",
         "mcp_config": json.loads((root / "mcp.json").read_text(encoding="utf-8")),
-        "knowledge_access": (
-            "native product Store contains only the filtered trial corpus; original corpus remains private"
-            if native_product
-            else "parent-owned MCP stdio; no foreground corpus or state file grant"
-        ),
+        "knowledge_access": "parent-owned MCP stdio; no foreground corpus or state file grant",
         "knowledge_backend_config_sha256": {
             name: hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
             for name, spec in knowledge_servers.items()
@@ -580,7 +420,6 @@ def build_dsh_profile(
     mcp: dict,
     servers: dict,
     *,
-    native_product=None,
     catalog_checkpoint: bool = False,
 ) -> dict:
     """Create an owned headless DSH profile with the benchmark MCP/model row."""
@@ -649,23 +488,6 @@ def build_dsh_profile(
         "    mode: native",
     ]
     insert_rows = []
-    if native_product:
-        package = Path(native_product["package_path"])
-        insert_rows += [
-            "    - id: mindie-agent-host",
-            "      name: " + json.dumps(str(package / "host.mjs")),
-            "      config:",
-            "        mcpPluginUrl: !!js process.getBuiltinModule('node:url').pathToFileURL(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-mcp-client')).href",
-            "      inject: [tools, agents, llm]",
-            "    - id: mindie-agent-skill",
-            "      name: '@deepseek-ai/dsh-skill-filesystem'",
-            "      config:",
-            "        providerName: mindie",
-            "        includeDefaultRoots: false",
-            "        watch: false",
-            "        customSkillDirs:",
-            "          - " + json.dumps(str(package / "skills")),
-        ]
     if catalog_checkpoint:
         checkpoint = Path(__file__).resolve().parent / "catalog_checkpoint.mjs"
         insert_rows += [

@@ -9,7 +9,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
-from conftest import noop_false, noop_true
+from conftest import noop_true
 
 from mindie_bench.models import CorpusConfig, Group, GroupConfig, MCPServer, RemoteConfig, VerifierResult
 from mindie_bench.runner import orchestrator
@@ -226,6 +226,10 @@ def test_partial_http_body_cannot_admit_a_remote_write_after_seal(case):
 
 
 def configure_g3(case, corpus):
+    manifest = case["task"] / "task.toml"
+    manifest.write_text(manifest.read_text().replace(
+        'evidence = "synthetic"', 'evidence = "synthetic"\nrole = "seed"\ncluster = "remote"'
+    ))
     source, commit = corpus
     case["config"].corpora["fixture"] = CorpusConfig(path=str(source), commit=commit)
     case["config"].groups[Group.G3] = GroupConfig(
@@ -233,7 +237,6 @@ def configure_g3(case, corpus):
             "remote": MCPServer(command=str(noop_true()), component="remote-dev"),
             "knowledge": MCPServer(command=str(noop_true()), component="knowledge"),
         },
-        capture_command=[str(noop_false())],
     )
 
 
@@ -378,12 +381,15 @@ def test_late_unknown_and_original_capture_failure_are_both_saved(case, corpus, 
         original_exit(self, *args)
         if not foreground:
             foreground.append(self)
-        elif self is not foreground[0]:
-            foreground[0].unknown = True
-            foreground[0].record(
-                "remote_unknown", action="exchange", error="BrokenPipeError", message="late ack"
-            )
 
+    def fail_capture(**kwargs):
+        foreground[0].unknown = True
+        foreground[0].record(
+            "remote_unknown", action="exchange", error="BrokenPipeError", message="late ack"
+        )
+        raise ValueError("capture failed after verifier pass")
+
+    monkeypatch.setattr("mindie_bench.runner.trial_finalize.capture_seed", fail_capture)
     monkeypatch.setattr(Gateway, "__exit__", late_unknown)
     output = case["root"] / "run"
     output.mkdir()
@@ -392,7 +398,7 @@ def test_late_unknown_and_original_capture_failure_are_both_saved(case, corpus, 
     )
     assert receipt.terminal_status.value == "unknown", receipt.model_dump_json(indent=2)
     assert receipt.auxiliary_metrics["business_terminal_status"] == "completed_pass"
-    assert receipt.auxiliary_metrics["capture_process"]["returncode"] == 1
+    assert receipt.auxiliary_metrics["capture"]["status"] == "failed"
     assert {error["stage"] for error in receipt.errors} >= {"capture", "remote_settlement"}
     assert receipt.auxiliary_metrics["status_before_remote_unknown"]["terminal_status"] == "completed_pass"
 

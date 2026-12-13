@@ -29,7 +29,6 @@ class Group(StrEnum):
     G1 = "G1"
     G2 = "G2"
     G3 = "G3"
-    G4 = "G4"
 
 
 class TerminalStatus(StrEnum):
@@ -270,30 +269,10 @@ class RemotePreStartError(RuntimeError):
     """The remote worker refused a command before creating a process."""
 
 
-class NativeDSHPlugin(StrictModel):
-    package_path: str
-    runtime_python: str
-    redactor_executable: str
-    domain: str = "vllm-ascend"
-    domain_corpora: dict[str, str] = Field(default_factory=dict)
-    contribution_enabled: Literal[False] = False
-
-
-class NativeCodexPlugin(NativeDSHPlugin):
-    """Selected native Codex package and independently installed runtime."""
-
-
 class GroupConfig(StrictModel):
     mcp_servers: dict[str, MCPServer] = Field(default_factory=dict)
     skills_path: str | None = None
-    capture_command: list[str] = Field(default_factory=list)
-    capture_model: str | None = None
-    capture_max_model_calls: int = Field(default=1, gt=0)
-    capture_protocol: Literal["material-package", "graded-c6"] = "material-package"
     capture_timeout_sec: float = Field(default=1200, gt=0)
-    dsh_summary_plugin: str | None = None
-    native_dsh_plugin: NativeDSHPlugin | None = None
-    native_codex_plugin: NativeCodexPlugin | None = None
     knowledge_mode: Literal["advisory", "explicit", "oracle"] = "advisory"
     oracle_context_files: list[str] = Field(default_factory=list)
 
@@ -303,8 +282,8 @@ class GroupConfig(StrictModel):
         if len(values) != len(set(values)):
             raise ValueError("oracle context paths must be unique")
         for value in values:
-            if not safe_relative(value).startswith("tasks/") or not value.endswith(".md"):
-                raise ValueError("oracle context must select task Markdown in the filtered corpus")
+            if not safe_relative(value).startswith("nodes/") or not value.endswith(".md"):
+                raise ValueError("oracle context must select unit Markdown in the filtered corpus")
         return values
 
     @model_validator(mode="after")
@@ -375,6 +354,7 @@ class ExperimentConfig(StrictModel):
     groups: dict[Group, GroupConfig] = Field(default_factory=dict)
     corpora: dict[str, CorpusConfig] = Field(default_factory=dict)
     component_revisions: dict[str, str] = Field(default_factory=dict)
+    agent_root: str | None = None
     runtime_read_paths: list[str] = Field(default_factory=list)
     knowledge_runtime_read_paths: list[str] = Field(default_factory=list)
     backend: Literal["native", "fixture"] = "native"

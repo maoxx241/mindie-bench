@@ -1,25 +1,4 @@
-"""Four-harness (`codex`, `claude-code`, `kimi`, `dsh`) G1-G4 and Kimi capture contracts.
-
-[Role]
-Verifies that all 4 native harnesses (`codex`, `claude-code`, `kimi`, `dsh`) support
-`G1`, `G2`, `G3`, and `G4` profile materialization, driver command generation,
-native capture binding (`native_capture_payload`, `first_party`, `graded_capture`),
-`QualificationGateRunner` (`G0`-`G3`), and `G4` RSI reuse-to-explore transitions.
-
-[Invariants]
-- Every harness isolates its native home directory (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
-  `KIMI_CODE_HOME`, `DSH_HOME`) inside the per-trial profile root.
-- `G3` and `G4` enable native Stop capture hooks in `codex` and `claude-code`,
-  bind owned `wire.jsonl` and `state.json` in `kimi`, and bind `.jsonl.zst` in `dsh`.
-- `G4` RSI trajectories record `reuse -> explore` transitions and campaign qualification
-  gates (`G0`-`G3`) without silent fallbacks.
-
-[Timeouts & Locks]
-- Pure Tier 0 and Tier 1 local contract tests (`< 15s` total); no external network waits.
-
-[Side-Effect Policy]
-- Writes only inside pytest `tmp_path`.
-"""
+"""Four harnesses bind owned profiles, sessions and verified G1 through G3 behavior."""
 
 from __future__ import annotations
 
@@ -34,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 import zstandard
 
-from mindie_bench.integrations import first_party, graded_capture
 from mindie_bench.models import (
     CorpusConfig,
     ExperimentConfig,
@@ -43,7 +21,6 @@ from mindie_bench.models import (
     HarnessConfig,
     MCPServer,
     TerminalStatus,
-    ToolCall,
     Trajectory,
 )
 from mindie_bench.runner import orchestrator, verifier
@@ -69,8 +46,6 @@ from mindie_bench.runner.qualification_gate import (
 )
 from mindie_bench.runner.rsi_campaign import run_rsi_gate_campaign
 from mindie_bench.scorer.target_access import trajectory_metrics
-
-KIMI_SCRIPTS = Path(__file__).resolve().parents[2] / "mindie-agent-kimi" / "scripts"
 
 
 def _write_model_catalog(path: Path, slug: str) -> Path:
@@ -121,8 +96,8 @@ def _make_harness_executable(tmp_path: Path, harness_name: str) -> Path:
 
 
 @pytest.mark.parametrize("harness_name", ["codex", "claude-code", "kimi", "dsh"])
-@pytest.mark.parametrize("group", [Group.G1, Group.G2, Group.G3, Group.G4])
-def test_all_four_harnesses_build_profile_and_driver_command_across_g1_to_g4(
+@pytest.mark.parametrize("group", [Group.G1, Group.G2, Group.G3])
+def test_all_four_harnesses_build_profile_and_driver_command_across_g1_to_g3(
     tmp_path, case, corpus, harness_name, group
 ):
     corpus_root, corpus_commit = corpus
@@ -141,7 +116,7 @@ def test_all_four_harnesses_build_profile_and_driver_command_across_g1_to_g4(
     knowledge_server = MCPServer(
         component="knowledge",
         command=sys.executable,
-        args=["-I", "-c", "pass", "{corpus}", "{profile}", "{local_remote}"],
+        args=["-I", "-c", "pass", "{corpus}", "{profile}"],
     )
     group_configs = {
         Group.G1: GroupConfig(mcp_servers={"remote": remote_server}),
@@ -152,12 +127,6 @@ def test_all_four_harnesses_build_profile_and_driver_command_across_g1_to_g4(
         Group.G3: GroupConfig(
             mcp_servers={"remote": remote_server, "knowledge": knowledge_server},
             skills_path=str(skills_dir),
-            capture_command=[sys.executable, "-I", "-c", "pass"],
-        ),
-        Group.G4: GroupConfig(
-            mcp_servers={"remote": remote_server, "knowledge": knowledge_server},
-            skills_path=str(skills_dir),
-            capture_command=[sys.executable, "-I", "-c", "pass"],
         ),
     }
     config = ExperimentConfig(
@@ -189,9 +158,8 @@ def test_all_four_harnesses_build_profile_and_driver_command_across_g1_to_g4(
     else:
         assert profile.fingerprint["components"] == ["knowledge", "remote-dev"]
         assert profile.corpus is not None and profile.corpus.is_dir()
-    if group in {Group.G3, Group.G4}:
-        assert "MINDIE_BENCH_GIT" in profile.private_env
-        assert "GIT_EXEC_PATH" in profile.private_env
+    if group == Group.G3:
+        assert profile.private_env["MINDIE_OFFLINE"] == "1"
 
     driver = driver_for(harness_name)
     argv = driver.command(profile, config.harness)
@@ -199,14 +167,14 @@ def test_all_four_harnesses_build_profile_and_driver_command_across_g1_to_g4(
 
     if harness_name == "codex":
         hooks_path = Path(profile.env["CODEX_HOME"]) / "hooks.json"
-        if group in {Group.G3, Group.G4}:
+        if group in {Group.G3}:
             assert hooks_path.is_file()
             assert "--dangerously-bypass-hook-trust" in argv
         else:
             assert not hooks_path.exists()
     elif harness_name == "claude-code":
         settings = json.loads((profile.root / "settings.json").read_text())
-        if group in {Group.G3, Group.G4}:
+        if group in {Group.G3}:
             assert settings["disableAllHooks"] is False
             assert "Stop" in settings["hooks"]
             assert "--no-session-persistence" not in argv
@@ -338,27 +306,6 @@ def test_native_capture_payload_and_adapters_across_all_four_harnesses(tmp_path,
     assert kimi_payload["turn_id"] == "session_kimi_1"
     assert Path(kimi_payload["transcript_path"]) == kimi_wire.resolve()
 
-    if KIMI_SCRIPTS.is_dir():
-        kimi_bin = _make_harness_executable(tmp_path, "kimi")
-        monkeypatch.setenv("KIMI_CODE_HOME", str(root / "kimi"))
-        args = SimpleNamespace(kimi_scripts=str(KIMI_SCRIPTS), kimi_bin=str(kimi_bin))
-        event, source, adapter, scripts, worker = first_party.native_capture_inputs(
-            args, kimi_payload, root
-        )
-        assert event["session_id"] == "session_kimi_1"
-        assert source["project_root"] == str(workspace.resolve())
-        assert worker == "organizer.py"
-        material = adapter.read_material(kimi_wire, 0, session_id="session_kimi_1")
-        assert material["status"] == "ok"
-        assert "Updated module.py to use float16" in material["text"]
-        assert "private reasoning must never be exported" not in material["text"]
-
-        graded_text, graded_binding = graded_capture.select_transcript(kimi_payload, KIMI_SCRIPTS)
-        assert "Updated module.py to use float16" in graded_text
-        assert "private reasoning must never be exported" not in graded_text
-        assert graded_binding["session_id"] == "session_kimi_1"
-        assert graded_binding["artifact_unchanged"] is True
-
     # Verify Kimi security checks reject cross-workspace state.json
     state_file = kimi_wire.parents[2] / "state.json"
     state_file.write_text(json.dumps({"session_id": "session_kimi_1", "cwd": str(tmp_path)}))
@@ -419,7 +366,7 @@ def test_native_capture_payload_and_adapters_across_all_four_harnesses(tmp_path,
     assert dsh_payload["session_id"] == "session_dsh_1"
 
 
-def test_g1_through_g4_trial_and_matrix_execution_with_rsi_and_qualification_gates(
+def test_g1_through_g3_trial_and_matrix_execution_with_rsi_and_qualification_gates(
     tmp_path, case, corpus, monkeypatch
 ):
     if os.name == "nt":
@@ -439,25 +386,14 @@ def test_g1_through_g4_trial_and_matrix_execution_with_rsi_and_qualification_gat
         )
         (root / "task.toml").write_text(text)
 
-    capture_script = tmp_path / "capture_adapter.py"
-    capture_script.write_text(
-        "import hashlib, json, pathlib, sys\n"
-        "payload = json.load(sys.stdin)\n"
-        "dest = pathlib.Path(payload['destination'])\n"
-        "pkg = dest / 'tasks' / f\"captured-{payload['instance_id']}\"\n"
-        "(pkg / 'materials').mkdir(parents=True, exist_ok=True)\n"
-        "(pkg / 'PACKAGE.md').write_text('# Captured experience\\n')\n"
-        "(pkg / 'materials/0001.md').write_text('Captured trace for cluster-a.\\n')\n"
-        "digest = hashlib.sha256(b'captured').hexdigest()\n"
-        "print(json.dumps({\n"
-        "    'status': 'completed',\n"
-        "    'tokens': {'total': 12, 'complete': True},\n"
-        "    'corpus_lint': {'status': 'passed', 'findings': []},\n"
-        "    'packages': [{'task_id': pkg.name, 'package_hash': digest}],\n"
-        "    'publication': {'kind': 'local-git', 'revision': digest[:12]},\n"
-        "    'consumer': {'revision': digest[:12], 'reads': [{'ref': pkg.name}]},\n"
-        "}))\n"
-    )
+    def synthetic_distillation(*, profile, **kwargs):
+        original = profile.corpus / "nodes/fixture/unit-analogy.md"
+        (original.parent / "unit-captured.md").write_text(
+            original.read_text().replace("unit-analogy", "unit-captured")
+        )
+        return {"status": "completed", "corpus_lint": {"status": "passed"}}
+
+    monkeypatch.setattr("mindie_bench.runner.trial_finalize.capture_seed", synthetic_distillation)
     skills_dir = tmp_path / "skills"
     skills_dir.mkdir()
     (skills_dir / "SKILL.md").write_text("# MindIE Skill\n")
@@ -470,21 +406,11 @@ def test_g1_through_g4_trial_and_matrix_execution_with_rsi_and_qualification_gat
     knowledge_server = MCPServer(
         component="knowledge",
         command=sys.executable,
-        args=[
-            "-I",
-            "-m",
-            "mindie_bench.integrations.first_party",
-            "knowledge-mcp",
-            "--corpus",
-            "{corpus}",
-            "--state",
-            "{profile}/knowledge-state",
-        ],
+        args=["-m", "mindie_agent", "mcp", "serve", "--surface", "kb"],
     )
     config = case["config"].model_copy(
         update={
             "corpora": {"fixture": CorpusConfig(path=str(corpus_root), commit=corpus_commit)},
-            "runtime_read_paths": [str(capture_script)],
             "groups": {
                 Group.G1: GroupConfig(mcp_servers={"remote": remote_server}),
                 Group.G2: GroupConfig(
@@ -494,90 +420,62 @@ def test_g1_through_g4_trial_and_matrix_execution_with_rsi_and_qualification_gat
                 Group.G3: GroupConfig(
                     mcp_servers={"remote": remote_server, "knowledge": knowledge_server},
                     skills_path=str(skills_dir),
-                    capture_command=[sys.executable, "-I", str(capture_script)],
-                ),
-                Group.G4: GroupConfig(
-                    mcp_servers={"remote": remote_server, "knowledge": knowledge_server},
-                    skills_path=str(skills_dir),
-                    capture_command=[sys.executable, "-I", str(capture_script)],
                 ),
             },
         }
     )
 
-    output = tmp_path / "matrix-g1-g4"
+    output = tmp_path / "matrix-g1-g3"
     receipts = run_matrix(
         [seed_root, eval_root],
         config,
         tier="l2",
-        groups=[Group.G1, Group.G2, Group.G3, Group.G4],
+        groups=[Group.G1, Group.G2, Group.G3],
         repetitions=1,
         concurrency=2,
         output=output,
     )
-    assert len(receipts) == 8
+    assert len(receipts) == 6
     assert all(r.terminal_status == TerminalStatus.PASS for r in receipts)
     by_group = {
         g.value: [r for r in receipts if r.ablation_group == g]
-        for g in [Group.G1, Group.G2, Group.G3, Group.G4]
+        for g in [Group.G1, Group.G2, Group.G3]
     }
-    for g_name in ("G1", "G2", "G3", "G4"):
+    for g_name in ("G1", "G2", "G3"):
         assert len(by_group[g_name]) == 2
-    for g_name in ("G3", "G4"):
+    for g_name in ("G3",):
         seed_receipt = next(r for r in by_group[g_name] if r.instance_id == "task-seed")
         assert seed_receipt.auxiliary_metrics["capture"]["status"] == "completed"
         assert "captured_corpus" in seed_receipt.artifacts
 
     summary = json.loads((output / "summary.json").read_text())
-    assert {"l2/synthetic/G1", "l2/synthetic/G2", "l2/synthetic/G3", "l2/synthetic/G4"} <= set(summary)
+    assert {"l2/synthetic/G1", "l2/synthetic/G2", "l2/synthetic/G3"} <= set(summary)
     assert summary["l2/synthetic/G3"]["seed_setup_attempts"] == 1
-    assert summary["l2/synthetic/G4"]["seed_setup_attempts"] == 1
     accounting = json.loads((output / "matrix_accounting.json").read_text())
     assert accounting["all_cells_accounted_for"] is True
     assert accounting["all_planned_cells_passed"] is True
     assert accounting["missing_count"] == 0
 
-    # Verify G4 RSI reuse -> explore trajectory observations
-    rsi_traj = Trajectory(
-        native_completed=True,
-        total_turns=2,
-        calls=[
-            ToolCall(
-                id="k1",
-                name="kb_query",
-                component="knowledge",
-                arguments={"query": "Ascend ACLGraph", "mode": "reuse"},
-                turn=1,
-                started_sec=0.1,
-                ended_sec=0.2,
-                is_error=False,
-            ),
-            ToolCall(
-                id="k2",
-                name="kb_query",
-                component="knowledge",
-                arguments={
-                    "query": "Ascend ACLGraph",
-                    "mode": "explore",
-                    "goal": "Reduce dispatch latency",
-                    "bottleneck_summary": {"stage": "dispatch", "share": 0.62},
-                    "ledger_entries": [{"candidate_id": "cand-0", "verdict": "discard"}],
-                    "native_subcontext": True,
-                },
-                turn=2,
-                started_sec=0.3,
-                ended_sec=0.5,
-                is_error=False,
-            ),
-        ],
-    )
-    _, aux = trajectory_metrics(rsi_traj, case["spec"], config.harness, 1.0, tier="l2")
+    # Only SDK-verified mode requests contribute to the exploration observations.
+    from mindie_bench.runner.drivers.codex import CodexDriver
+
+    driver = CodexDriver()
+    driver.server_components = {"knowledge": "knowledge"}
+    for index, mode in enumerate(("reuse", "explore")):
+        body = {"schema": "mindie-kb-query-result/3", "effect_state": "completed",
+                "op_id": f"op_{index}", "cards": []}
+        driver.consume({"type": "item.completed", "item": {
+            "id": str(index), "type": "mcp_tool_call", "server": "knowledge",
+            "tool": "kb_query", "arguments": {"query": "Ascend ACLGraph", "mode": mode},
+            "status": "completed",
+            "result": {"isError": False, "content": [{"type": "text", "text": json.dumps(body)}]},
+        }}, index, 1)
+    _, aux = trajectory_metrics(driver.trajectory(), case["spec"], config.harness, 2.0, tier="l2")
     rsi_obs = aux["rsi_exploration"]
     assert rsi_obs["reuse_calls_count"] == 1
     assert rsi_obs["explore_calls_count"] == 1
     assert rsi_obs["mode_sequence"] == ["reuse", "explore"]
     assert rsi_obs["transitioned_reuse_to_explore"] is True
-    assert rsi_obs["explore_calls"][0]["native_subcontext"] is True
 
 
 @pytest.mark.parametrize("harness_name", ["codex", "claude-code", "kimi", "dsh"])

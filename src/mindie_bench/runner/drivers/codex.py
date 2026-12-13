@@ -89,7 +89,7 @@ class CodexDriver:
         (Path(profile.env["CODEX_HOME"]) / "config.toml").write_text(
             "\n".join(lines) + "\n", encoding="utf-8"
         )
-        capture_hook = profile.fingerprint.get("group") in {"G3", "G4"}
+        capture_hook = profile.fingerprint.get("group") == "G3"
         hooks = {}
         if capture_hook:
             hook = [

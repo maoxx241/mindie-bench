@@ -157,7 +157,7 @@ def test_g3_lineages_run_concurrently_without_sharing_warm_views(
         view = arguments["corpus_override"]
         if spec.task.role == "seed":
             assert not list(view.glob("captured-*"))
-            assert not (view / "tasks/origin").exists()
+            assert not (view / "nodes/fixture/unit-origin.md").exists()
             with lock:
                 initial_views.append(view)
             rendezvous.wait(timeout=5)
@@ -312,11 +312,11 @@ def test_g3_rejected_or_missing_quality_gate_blocks_held_out_eval(case, corpus, 
     assert calls == [seed]
 
 
-def test_failed_experience_is_captured_without_eval_to_eval_leakage(case, corpus, monkeypatch):
+def test_passed_seed_is_captured_without_eval_to_eval_leakage(case, corpus, monkeypatch):
     seed = make_task(case, "seed", "seed")
     first = make_task(case, "eval-one", "eval")
     second = make_task(case, "eval-two", "eval")
-    statuses = [TerminalStatus.FAIL, TerminalStatus.FAIL, TerminalStatus.PASS]
+    statuses = [TerminalStatus.PASS, TerminalStatus.FAIL, TerminalStatus.PASS]
     calls = []
 
     def run_trial(path, config, **arguments):

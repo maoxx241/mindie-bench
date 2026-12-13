@@ -4,7 +4,7 @@ verifier and cleanup branch; preparation spends the execution allowance; a
 measured overrun is reported without hiding time. The same predeclared total is
 consumed by every arm and is never recomputed from the arm's actual services.
 [Timeouts & Locks] Pure arithmetic over process, gateway, remote_slot,
-component_runtime, knowledge_broker and native_product bounds; no waits.
+component_runtime and knowledge_broker bounds; no waits.
 [Side-Effect Policy] No I/O. Callers persist the returned terms.
 """
 
@@ -39,10 +39,6 @@ REMOTE_VERIFIER_OBSERVE_CALLS = 3
 # knowledge_broker: at most 8 sessions, each 5s EOF drain + 5s reap + 0.05s exchange.
 KNOWLEDGE_SESSION_CAP = 8
 KNOWLEDGE_SESSION_CLOSE_SEC = 10.05
-# native_product.py: SIGTERM 5s + SIGKILL/reap 5s.
-NATIVE_SERVICE_STOP_SEC = 10.0
-# Capture gateway: finish_inference plus __exit__ finish_remote.
-CAPTURE_SETTLEMENT_SEC = MODEL_SETTLEMENT_GRACE_SEC + MODEL_SETTLEMENT_DRAIN_SEC + MODEL_SETTLEMENT_GRACE_SEC
 CONTRACT = "phase-budget/2"
 
 
@@ -51,7 +47,6 @@ def product_phase_budget(
     verifier_sec: float,
     *,
     remote: bool,
-    native_product: bool,
     knowledge_sessions: int = 0,
     capture_timeout_sec: float | None = None,
 ) -> dict:
@@ -90,8 +85,6 @@ def product_phase_budget(
         terms["verifier_local_host_grace"] = VERIFIER_LOCAL_HOST_GRACE_SEC
     if knowledge_sessions:
         terms["knowledge_close"] = knowledge_sessions * KNOWLEDGE_SESSION_CLOSE_SEC
-    if native_product:
-        terms["native_service_stop"] = NATIVE_SERVICE_STOP_SEC
     if capture_timeout_sec is not None:
         if (
             isinstance(capture_timeout_sec, bool)
@@ -100,7 +93,6 @@ def product_phase_budget(
         ):
             raise ValueError("capture_timeout_sec must be positive when provided")
         terms["capture"] = float(capture_timeout_sec)
-        terms["capture_settlement"] = CAPTURE_SETTLEMENT_SEC
     post_agent = sum(value for name, value in terms.items() if name != "execution_including_preparation")
     return {
         "contract": CONTRACT,

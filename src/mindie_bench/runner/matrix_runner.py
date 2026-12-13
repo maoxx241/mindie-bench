@@ -53,16 +53,7 @@ def run_matrix(
         raise ValueError("matrix task paths must be nonempty and unique")
     if len({spec.task.instance_id for spec in specs.values()}) != len(specs):
         raise ValueError("matrix task instance IDs must be unique")
-    lineage_groups = [
-        g
-        for g in groups
-        if g == Group.G3
-        or (
-            g == Group.G4
-            and bool(config.groups.get(g) and config.groups[g].capture_command)
-            and any(spec.task.role == "seed" for spec in specs.values())
-        )
-    ]
+    lineage_groups = [group for group in groups if group == Group.G3]
     lineages = {}
     if lineage_groups:
         if not any(spec.task.role == "seed" for spec in specs.values()):
@@ -173,15 +164,14 @@ def run_matrix(
 
     def execute_lineage(group, key, paths, repetition):
         cluster, corpus_id = key
-        prefix = "warm-initial" if group == Group.G3 else f"warm-initial-{group.value.lower()}"
-        warm = output / prefix / str(repetition) / cluster / corpus_id
+        warm = output / "warm-initial" / str(repetition) / cluster / corpus_id
         warm.parent.mkdir(parents=True, exist_ok=True)
         filtered_corpus(Path(config.corpora[corpus_id].path), warm, excluded)
         for index, path in enumerate(paths):
             receipt = execute_cell(path, group, repetition, corpus_override=warm)
             if specs[path].task.role == "seed":
                 if (
-                    receipt.terminal_status not in {TerminalStatus.PASS, TerminalStatus.FAIL}
+                    receipt.terminal_status != TerminalStatus.PASS
                     or receipt.auxiliary_metrics.get("capture", {}).get("status") != "completed"
                     or receipt.auxiliary_metrics.get("capture", {}).get("corpus_lint", {}).get("status")
                     != "passed"
@@ -207,7 +197,6 @@ def run_matrix(
                         f"status={receipt.terminal_status.value}, "
                         f"capture={receipt.auxiliary_metrics.get('capture', {}).get('status')})"
                     )
-                # Failed engineering attempts are still valid reference experience.
                 # Held-out evaluations never become input to later evaluations.
                 warm = Path(receipt.artifacts["captured_corpus"])
                 if tree_hash(warm) != receipt.auxiliary_metrics["captured_corpus_sha256"]:

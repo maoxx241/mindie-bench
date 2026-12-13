@@ -60,12 +60,9 @@ from mindie_bench.models import TaskSpec as TaskSpec  # noqa: F401
 from mindie_bench.models import Trajectory as Trajectory  # noqa: F401
 from mindie_bench.models import UnknownExternalEffects as UnknownExternalEffects  # noqa: F401
 from mindie_bench.runner.drivers import driver_for as driver_for  # noqa: F401
-from mindie_bench.runner.dsh_summary import SummaryHost
-from mindie_bench.runner.dsh_summary import optional_host as optional_host  # noqa: F401
 from mindie_bench.runner.gateway import Gateway
 from mindie_bench.runner.matrix_runner import run_matrix as run_matrix
 from mindie_bench.runner.mcp_probe import probe_servers
-from mindie_bench.runner.native_product import optional_service
 from mindie_bench.runner.phase_budget import lifecycle_overrun as lifecycle_overrun  # noqa: F401
 from mindie_bench.runner.process import stream_process
 from mindie_bench.runner.profile_builder import bind_mcp_transport, build_profile
@@ -94,7 +91,6 @@ from mindie_bench.runner.trial_preflight import (
     failure_status,
     preflight_trial_admission,
     prepare_trial,
-    probe_capture_git,
     probe_harness_version,
     probe_runtime_import,
     product_execution_window,
@@ -146,8 +142,6 @@ def run_trial(
 
     trial_preflight.native_command = native_command
     trial_preflight.time = time
-    trial_finalize.native_command = native_command
-    trial_finalize.stream_process = stream_process
     trial_finalize.time = time
 
     state = prepare_trial(
@@ -164,7 +158,7 @@ def run_trial(
         task_root, run_root, trial_started, task, task_digest, trial_id, trial_dir,
         fingerprint, environment, driver, trajectory, status, reason, errors, auxiliary,
         primary, profile, slot, workspace, remote, result, gateway,
-        native_service_instance, agent_phase_budget, phase, wall_clock,
+        agent_phase_budget, phase, wall_clock,
         verifier_record, verifier_seconds, capture_started, primary_verdict,
     ) = state.values()
     try:
@@ -178,6 +172,8 @@ def run_trial(
             auxiliary=auxiliary,
             expected_oracle_sha256=expected_oracle_sha256,
         )
+        if group == Group.G3 and task.task.role == "eval" and corpus_override is None:
+            raise ValueError("G3 evaluation requires the verified seed lineage from run_matrix")
         profile = build_profile(
             trial_dir,
             task,
@@ -243,37 +239,7 @@ def run_trial(
                     runtime_import_cache[cache_key] = observed_runtime
         harness_probe = probe_harness_version(config, profile, paths, trial_dir)
         fingerprint["harness_binary_sha256"] = harness_probe["binary_sha256"]
-        capture_enabled = group == Group.G3 or (
-            group == Group.G4
-            and bool(config.groups.get(group) and config.groups[group].capture_command)
-        )
-        if capture_enabled and config.harness.name == "dsh":
-            from mindie_bench.runner import dsh_summary, graded_view
-
-            capture_config = config.groups[group]
-            if (
-                capture_config.capture_protocol != "graded-c6"
-                or not capture_config.dsh_summary_plugin
-                or not graded_view.is_graded(profile.corpus)
-            ):
-                raise ValueError(
-                    "DSH G3 requires a configured native summary host and graded C6 corpus"
-                )
-            if capture_config.capture_timeout_sec < 1200:
-                raise ValueError(
-                    "graded capture requires 1200s for scanner/model/Git/feed budgets and cleanup"
-                )
-            capture_harness = config.harness.model_copy(
-                update={"model": capture_config.capture_model or config.harness.model}
-            )
-            fingerprint["dsh_summary_profile"] = dsh_summary.prepare(
-                profile, capture_harness, capture_config.dsh_summary_plugin
-            )
-            profile.env["MINDIE_BENCH_GATEWAY"] = "http://127.0.0.1:9"
-            with SummaryHost(profile, read_paths=paths) as summary:
-                fingerprint["capture_sdk_preflight"] = summary.receipt
-        if capture_enabled:
-            fingerprint["capture_git_preflight"] = probe_capture_git(profile, paths, trial_dir)
+        capture_enabled = group == Group.G3 and task.task.role == "seed"
         if tier == "l3":
             if config.remote is None or not devices or len(devices) != environment.npu_count:
                 raise ValueError(
@@ -342,8 +308,6 @@ def run_trial(
                     profile, config.groups.get(group), paths, trial_dir, gateway
                 )
                 fingerprint["mcp_preflight_finished_monotonic_sec"] = time.monotonic()
-            native_service = optional_service(profile, paths, trial_dir, gateway)
-            native_service_instance = native_service.__enter__()
             native_grants = dict(
                 read=paths,
                 write=[workspace, profile.root],
@@ -352,12 +316,6 @@ def run_trial(
                 gateway_socket=gateway.unix_socket,
                 directory_watchers=config.harness.name == "kimi",
                 codex_managed_preferences=config.harness.name == "codex",
-                loopback_client_ports=(
-                    getattr(native_service_instance, "ports", None) or (native_service_instance.port,)
-                    if native_service_instance
-                    else ()
-                ),
-                ephemeral_loopback_listener=native_service_instance is not None,
             )
 
             def sandboxed(arguments, policy_name):
@@ -366,9 +324,7 @@ def run_trial(
                 )
 
             phase = "preparation"
-            if config.harness.name == "dsh" and (
-                experiment_context is not None or profile.fingerprint.get("native_product")
-            ):
+            if config.harness.name == "dsh" and experiment_context is not None:
                 from mindie_bench.runner.profile_builder import (
                     assert_catalog_policy,
                     probe_dsh_catalog,
@@ -383,10 +339,6 @@ def run_trial(
                 )
                 product_group = ((experiment_context or {}).get("cell") or {}).get("group")
                 assert_catalog_policy(mounted_catalog["identity"], product_group)
-                if profile.fingerprint.get("native_product"):
-                    required = {"mindie_entry", "knowledge_query", "knowledge_explain"}
-                    if not required <= set(mounted_catalog["identity"]["tool_names"]):
-                        raise ValueError("native DSH product did not register its knowledge tools")
                 fingerprint["preflight_catalog"] = mounted_catalog
                 auxiliary["preflight_catalog"] = mounted_catalog
             command = sandboxed(driver.command(profile, config.harness), "agent.sb")
@@ -536,9 +488,12 @@ def run_trial(
                 if status != TerminalStatus.INFRA:
                     primary_verdict = status
         phase = "postflight"
+        if capture_enabled and status != TerminalStatus.PASS:
+            auxiliary["capture"] = {"status": "blocked", "reason": "seed_did_not_pass"}
+            auxiliary["capture_model_calls"] = 0
         if (
             capture_enabled
-            and status in {TerminalStatus.PASS, TerminalStatus.FAIL}
+            and status == TerminalStatus.PASS
             and primary.get("performance_metrics", {}).get("oracle_status") != "oracle_tampered"
         ):
             phase = "capture"
@@ -595,18 +550,6 @@ def run_trial(
             status if status in {TerminalStatus.PASS, TerminalStatus.FAIL} else None
         )
         cleanup_warnings: list[str] = []
-        if native_service_instance is not None:
-            try:
-                native_service_instance.close()
-                auxiliary["native_knowledge_service_cleanup"] = "completed"
-            except Exception as exc:
-                errors.append(
-                    dict(stage="native_service_cleanup", type=type(exc).__name__, message=str(exc))
-                )
-                auxiliary["native_knowledge_service_cleanup"] = "failed"
-                cleanup_warnings.append(f"native_service_cleanup: {type(exc).__name__}: {exc}")
-                if settled_verdict is not None:
-                    auxiliary.setdefault("business_terminal_status", settled_verdict.value)
         auxiliary["capture_wall_clock_sec"] = (
             time.monotonic() - capture_started if capture_started is not None else None
         )

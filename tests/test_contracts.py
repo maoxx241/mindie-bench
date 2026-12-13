@@ -249,19 +249,19 @@ def test_direntry_stat_failure_does_not_emit_a_partial_tree_hash(tmp_path, monke
 def test_filter_physically_excludes_origin_and_indexes(corpus, tmp_path):
     source, _ = corpus
     destination = tmp_path / "filtered"
-    fingerprint = filtered_corpus(source, destination, {"origin"})
-    assert not (destination / "tasks/origin").exists()
-    assert (destination / "tasks/analogy/materials/0001.md").is_file()
+    fingerprint = filtered_corpus(source, destination, {"unit-origin"})
+    assert not (destination / "nodes/fixture/unit-origin.md").exists()
+    assert (destination / "nodes/fixture/unit-analogy.md").is_file()
     assert not (destination / ".git").exists()
     assert fingerprint == tree_hash(destination)
-    assert (source / "tasks/origin").exists()
+    assert (source / "nodes/fixture/unit-origin.md").exists()
 
 
 def test_cached_indexes_cannot_leak_excluded_material(corpus, tmp_path):
     source, _ = corpus
-    (source / "tasks/analogy/index.sqlite").write_bytes(b"origin answer")
+    (source / "nodes/fixture/index.sqlite").write_bytes(b"origin answer")
     with pytest.raises(ValueError, match="cached indexes"):
-        filtered_corpus(source, tmp_path / "filtered", {"origin"})
+        filtered_corpus(source, tmp_path / "filtered", {"unit-origin"})
 
 
 def test_g0_profile_is_fresh_and_drops_personal_credentials(case, monkeypatch):
@@ -277,8 +277,8 @@ def test_g0_profile_is_fresh_and_drops_personal_credentials(case, monkeypatch):
     assert profile.env["HOME"].startswith(str(trial))
     assert profile.env["CODEX_HOME"].startswith(str(trial))
     assert profile.fingerprint["publication_policy"] == "local-only"
-    assert (profile.private_root / "local_knowledge.git/HEAD").is_file()
-    assert "MINDIE_BENCH_LOCAL_KNOWLEDGE_REMOTE" not in profile.env
+    assert profile.corpus is None and not profile.knowledge_servers
+    assert "MINDIE_KB_FEEDS_ROOT" not in profile.private_env
 
 
 def test_no_fake_g1_component_acceptance(case):
@@ -305,9 +305,9 @@ def test_g2_filters_and_preserves_stale_knowledge(case, corpus):
     spec = case["spec"]
     spec.mindie_knowledge.knowledge_gradient = "stale"
     profile = build_profile(trial, spec, Group.G2, config)
-    assert not (profile.corpus / "tasks/origin").exists()
-    assert (profile.corpus / "tasks/stale").exists()
-    assert profile.fingerprint["excluded_task_hashes"] == ["origin"]
+    assert not (profile.corpus / "nodes/fixture/unit-origin.md").exists()
+    assert (profile.corpus / "nodes/fixture/unit-stale.md").exists()
+    assert profile.fingerprint["excluded_task_hashes"] == ["unit-origin"]
 
 
 def test_corrupt_config_is_not_first_use(case):

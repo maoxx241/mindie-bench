@@ -39,7 +39,6 @@ from mindie_bench.evaluation.oracle_freezer import freeze_oracle
 from mindie_bench.io import digest, read_json, sha256_file, task_hash, write_json
 from mindie_bench.models import (
     ExperimentConfig,
-    Group,
     TaskSpec,
     TerminalStatus,
     Trajectory,
@@ -126,9 +125,7 @@ RUNTIME_HELPER_MODULES = (
     "mindie_bench.runner.knowledge_stdio",
     "mindie_bench.integrations.codex_stop",
     "mindie_bench.integrations.claude_stop",
-    "mindie_bench.integrations.first_party",
-    "mindie_bench.integrations.graded_capture",
-    "mindie_bench.runner.dsh_summary",
+    "mindie_bench.integrations.unified_capture",
 )
 
 
@@ -228,57 +225,6 @@ def native_capture_payload(harness, trajectory, profile, workspace, *, native_de
 def require_corpus_lint(capture_receipt):
     if capture_receipt.get("corpus_lint", {}).get("status") != "passed":
         raise ValueError("G3 corpus quality gate did not pass; dependent evaluation is blocked")
-
-
-def probe_capture_git(profile, paths: list[Path], trial_dir: Path) -> dict:
-    code = (
-        "import json\n"
-        "from pathlib import Path\n"
-        "from mindie_bench.integrations.first_party import preflight_git\n"
-        "print(json.dumps(preflight_git(Path('capture-git-preflight'))))\n"
-    )
-    command = native_command(
-        [sys.executable, "-I", "-X", "utf8", "-c", code],
-        read=paths,
-        write=[profile.root],
-        cwd=profile.root,
-        policy_path=trial_dir / "capture-git-preflight.sb",
-    )
-    try:
-        result = subprocess.run(
-            command,
-            env=dict(profile.env, **profile.private_env),
-            cwd=profile.root,
-            timeout=30,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            **subprocess_window_kwargs(),
-        )
-    except subprocess.TimeoutExpired as error:
-        for name, value in [("stdout", error.stdout), ("stderr", error.stderr)]:
-            raw = value.encode() if isinstance(value, str) else value or b""
-            (trial_dir / f"capture-git-preflight.{name}").write_bytes(raw)
-        raise RuntimeError(
-            "capture Git preflight timed out; inspect capture-git-preflight.stderr"
-        ) from error
-    (trial_dir / "capture-git-preflight.stdout").write_text(result.stdout, encoding="utf-8")
-    (trial_dir / "capture-git-preflight.stderr").write_text(result.stderr, encoding="utf-8")
-    if result.returncode:
-        raise RuntimeError(
-            f"capture Git preflight failed (exit={result.returncode}); "
-            "inspect capture-git-preflight.stderr"
-        )
-    observed = json.loads(result.stdout)
-    if (
-        observed.get("status") != "completed"
-        or observed.get("executable") != profile.private_env["MINDIE_BENCH_GIT"]
-        or observed.get("exec_path") != profile.private_env["GIT_EXEC_PATH"]
-        or observed.get("model_calls") != 0
-    ):
-        raise ValueError("capture Git preflight returned an invalid runtime identity")
-    write_json(trial_dir / "capture-git-preflight.json", observed)
-    return observed
 
 
 def probe_runtime_import(profile, read_paths: list[Path], trial_dir: Path, expected_digest: str):
@@ -464,7 +410,7 @@ def prepare_trial(
     trajectory = Trajectory()
     status, reason = TerminalStatus.INFRA, "trial did not start"
     errors, auxiliary, primary = [], {}, {}
-    profile = slot = workspace = remote = result = gateway = native_service_instance = None
+    profile = slot = workspace = remote = result = gateway = None
     agent_phase_budget = None
     phase = "preflight"
     wall_clock = 0.0
@@ -498,7 +444,6 @@ def prepare_trial(
         remote=remote,
         result=result,
         gateway=gateway,
-        native_service_instance=native_service_instance,
         agent_phase_budget=agent_phase_budget,
         phase=phase,
         wall_clock=wall_clock,
@@ -537,8 +482,6 @@ def preflight_trial_admission(
         and read_json(task_root / "soundness_receipt.json")["tier"] != tier
     ):
         raise ValueError("soundness proof does not cover the requested execution tier")
-    if group == Group.G3 and not (config.groups.get(group) and config.groups[group].capture_command):
-        raise ValueError("G3 requires an explicit offline capture adapter")
     if config.harness.name == "fixture" and (
         config.backend != "fixture" or task.task.evidence != "synthetic"
     ):

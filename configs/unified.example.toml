@@ -1,0 +1,52 @@
+# Set all paths and exact revisions before admission. Use the same Python
+# virtual environment as mindie-bench, with MindIE-Agent's dependencies.
+# The checkout must be outside personal config roots. Only its package is mounted.
+schema_version = "1.0"
+backend = "native"
+agent_root = "/opt/MindIE-Agent"
+
+[harness]
+name = "codex"
+executable = "/opt/bin/codex"
+expected_version = "REPLACE_WITH_EXACT_CLI_VERSION"
+model = "gpt-6.3"
+reasoning_effort = "xhigh"
+provider_url = "https://api.openai.com/v1"
+api_key_env = "MINDIE_BENCH_OPENAI_KEY"
+
+# Replace all three placeholders with the clean MindIE-Agent checkout SHA.
+[component_revisions]
+remote-dev = "0000000000000000000000000000000000000000"
+knowledge = "0000000000000000000000000000000000000000"
+
+# The table name must match the task's corpus_id.
+[corpora.unified]
+path = "/opt/MindIE-Agent/corpora"
+commit = "0000000000000000000000000000000000000000"
+
+[groups.G0]
+
+[groups.G1.mcp_servers.remote]
+command = "/opt/mindie-bench/.venv/bin/python"
+component = "remote-dev"
+
+[groups.G2.mcp_servers.remote]
+command = "/opt/mindie-bench/.venv/bin/python"
+component = "remote-dev"
+
+[groups.G2.mcp_servers.knowledge]
+command = "/opt/mindie-bench/.venv/bin/python"
+component = "knowledge"
+
+# G3 requires a passing seed in the same cluster, corpus and repetition.
+# Only a private, locally distilled and independently read-back unit can transfer.
+[groups.G3]
+capture_timeout_sec = 120
+
+[groups.G3.mcp_servers.remote]
+command = "/opt/mindie-bench/.venv/bin/python"
+component = "remote-dev"
+
+[groups.G3.mcp_servers.knowledge]
+command = "/opt/mindie-bench/.venv/bin/python"
+component = "knowledge"
