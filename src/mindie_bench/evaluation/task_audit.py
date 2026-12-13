@@ -161,6 +161,8 @@ def audit_tasks(roots: list[Path], tasks: list[TaskSpec], tier: str, rechecks: P
     # Never silently pick between duplicate eligible entries.
     eligible_ids = {r["instance_id"] for r in eligible}
     for row in eligible:
+        if row["same_patch_as_seed"]:
+            row["blockers"].append("seed_solution_overlap")
         if eligible_ids.intersection(row["same_case_as"]):
             row["blockers"].append("duplicate_eval")
     eligible = [r for r in eligible if not r["blockers"]]

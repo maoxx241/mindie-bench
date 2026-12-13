@@ -1,5 +1,0 @@
-{
-  "python_binary_sha256": "@PYTHON_SHA256@",
-  "gitleaks": "@GITLEAKS@",
-  "gitleaks_sha256": "@GITLEAKS_SHA256@"
-}

@@ -33,11 +33,28 @@ def test_interpreter_contract_preserves_venv_and_explicit_override(monkeypatch, 
         _local_interpreters()
 
 
-def test_seed_overlap_is_not_a_duplicate_evaluation():
-    roots = sorted((ZH.parent / "ascend").glob("rope-rotary-dim-*"))
-    report = audit_tasks(roots, [TaskSpec.load(r) for r in roots], "l3", None)
-    assert report["eligible_eval"] == report["eval_same_patch_as_seed"] == 1
+def test_transfer_rejects_a_new_prompt_with_the_seed_solution(tmp_path):
+    root = ZH / "vllm-ascend-kda-varlen-chunk-seed-zh"
+    copy = tmp_path / "held-out"
+    shutil.copytree(root, copy)
+    path = copy / "task.toml"
+    path.write_text(path.read_text().replace(root.name, copy.name).replace('role = "seed"', 'role = "eval"'))
+    (copy / "instruction.md").write_text("A different trigger for the identical repair.\n")
+    path = copy / "soundness_receipt.json"
+    write_json(path, read_json(path) | {"task_sha256": task_hash(copy)})
+    roots = [root, copy]
+    report = audit_tasks(roots, [TaskSpec.load(r) for r in roots], "l2", None)
+    assert report["eligible_eval"] == 0
+    assert report["blockers"] == {"seed_solution_overlap": 1}
+    assert report["tasks"][1]["same_patch_as_seed"]
     assert not any(row["same_case_as"] for row in report["tasks"])
+
+
+def test_current_transfer_tasks_require_distinct_repairs():
+    roots = sorted(ZH.glob("vllm-ascend-kda-varlen-chunk-*-zh"))
+    report = audit_tasks(roots, [TaskSpec.load(r) for r in roots], "l2", None)
+    assert report["eligible_eval"] == 1
+    assert report["eval_same_patch_as_seed"] == 0
 
 
 def test_inventory_excludes_cross_tier_candidate_duplicate(tmp_path):

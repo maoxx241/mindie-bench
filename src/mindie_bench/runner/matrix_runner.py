@@ -25,7 +25,7 @@ from pathlib import Path
 
 from mindie_bench.evaluation.accounting import seed_admitted
 from mindie_bench.evaluation.budget import has_non_budget_errors
-from mindie_bench.io import read_json, task_hash, tree_hash, write_json
+from mindie_bench.io import read_json, sha256_file, task_hash, tree_hash, write_json
 from mindie_bench.models import ExperimentConfig, Group, TaskSpec, TerminalStatus, TrialReceipt
 from mindie_bench.runner.profile_builder import filtered_corpus
 from mindie_bench.scorer.comparator import grouped_summaries
@@ -71,6 +71,15 @@ def run_matrix(
         ):
             raise ValueError("G3 requires seed tasks in each lineage, not an unproven warm snapshot")
         for paths in lineages.values():
+            seed_solutions = {
+                sha256_file(path / "oracle/gold_patch.diff")
+                for path in paths
+                if specs[path].task.role == "seed" and (path / "oracle/gold_patch.diff").is_file()
+            }
+            for path in paths:
+                patch = path / "oracle/gold_patch.diff"
+                if specs[path].task.role == "eval" and patch.is_file() and sha256_file(patch) in seed_solutions:
+                    raise ValueError(f"G3 evaluation reuses its seed solution: {specs[path].task.instance_id}")
             paths.sort(key=lambda path: specs[path].task.role != "seed")
     if tier == "l3":
         if not config.remote:

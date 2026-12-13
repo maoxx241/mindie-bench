@@ -89,6 +89,21 @@ def completed_trial(path, arguments, *, status=TerminalStatus.PASS, capture="com
     return receipt
 
 
+def test_g3_rejects_seed_solution_before_creating_any_cells(case, corpus):
+    seed = make_task(case, "seed", "seed")
+    evaluation = make_task(case, "eval", "eval")
+    for task in (seed, evaluation):
+        (task / "oracle").mkdir(exist_ok=True)
+        (task / "oracle/gold_patch.diff").write_text("identical private reference")
+    output = case["root"] / "duplicate"
+    with pytest.raises(ValueError, match="reuses its seed solution"):
+        orchestrator.run_matrix(
+            [seed, evaluation], configure(case, corpus), tier="l2",
+            groups=[Group.G3], repetitions=1, concurrency=1, output=output,
+        )
+    assert not output.exists()
+
+
 def test_ordinary_cells_overlap_g3_and_eval_waits_for_capture(case, corpus, monkeypatch):
     seed = make_task(case, "seed", "seed")
     evaluation = make_task(case, "eval", "eval")

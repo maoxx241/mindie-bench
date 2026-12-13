@@ -12,7 +12,7 @@ from mindie_bench.runner.gateway import Gateway
 from mindie_bench.runner.orchestrator import _install_shims
 from mindie_bench.runner.verifier import parse_verifier
 
-TEMPLATE = Path(__file__).resolve().parents[1] / "tasks/replay/sampler-topk"
+TEMPLATE = Path(__file__).resolve().parent / "fixtures/replay-sampler"
 
 
 def digest(raw):
