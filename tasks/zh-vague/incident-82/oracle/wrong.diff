@@ -1,0 +1,15 @@
+--- a/vllm_ascend/models/qwen4_exp/mtp.py
++++ b/vllm_ascend/models/qwen4_exp/mtp.py
+@@ -70,6 +70,12 @@
+     vllm_config: VllmConfig,
+     mtp_start_layer_idx: int,
+ ) -> VllmConfig:
++    spec = vllm_config.speculative_config
++    if spec and spec.target_model_config and spec.draft_model_config:
++        draft = spec.draft_model_config
++        draft.hf_text_config.rope_parameters = spec.target_model_config.hf_text_config.rope_parameters
++        draft.max_model_len = spec.target_model_config.max_model_len
++        draft.hf_text_config.max_position_embeddings = draft.max_model_len
+     draft_vllm_config = _upstream_make_draft_vllm_config(
+         vllm_config,
+         mtp_start_layer_idx,
