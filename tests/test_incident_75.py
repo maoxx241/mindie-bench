@@ -18,7 +18,13 @@ from mindie_bench.runner.worktree_slot import WorktreeSlot
 ROOT = Path(__file__).resolve().parents[1]
 TASK = ROOT / "tasks/zh-vague/incident-75"
 OBSERVATIONS = TASK / "environment/observations.json"
-CONTROLS = ("gold_patch", "equivalent", "partial", "wrong")
+ACCEPTED = ("gold_patch", "equivalent", "deferred")
+CONTROLS = (*ACCEPTED, "partial", "wrong")
+DEFERRED_ERRORS = {
+    "wrong_expert_scale": ("scale_alg=get_dynamic_mx_quant_scale_alg()", "scale_alg=0"),
+    "uncompressed": ("if token_dispatch_input.quant.comm_quant_mode is None:", "if True:"),
+    "wrong_transport_scale": ("dst_type=torch.float8_e4m3fn, scale_alg=1", "dst_type=torch.float8_e4m3fn, scale_alg=0"),
+}
 
 
 def test_incident_75_public_boundary():
@@ -62,13 +68,21 @@ def test_incident_75_observations_match_original(tmp_path, pinned_source):
         assert matches == [True, False]
 
 
-@pytest.mark.parametrize("control", ("original", *CONTROLS, "unconditional", "ignore_overrides"))
+@pytest.mark.parametrize(
+    "control", ("original", *CONTROLS, "unconditional", "ignore_overrides", *DEFERRED_ERRORS),
+)
 def test_incident_75_sealed_replay(control, tmp_path, pinned_source):
     spec = TaskSpec.load(TASK)
     patch = TASK / "oracle" / f"{control}.diff"
     if control == "original":
         patch = tmp_path / "base.diff"
         patch.write_bytes(b"")
+    elif control in DEFERRED_ERRORS:
+        original = (TASK / "oracle/deferred.diff").read_text(encoding="utf-8")
+        before, after = DEFERRED_ERRORS[control]
+        assert original.count(before) == 1
+        patch = tmp_path / f"{control}.diff"
+        patch.write_text(original.replace(before, after), encoding="utf-8", newline="\n")
     elif control in {"unconditional", "ignore_overrides"}:
         # Both mutations should satisfy every public example, yet damage unrelated traffic.
         original = (TASK / "oracle/equivalent.diff").read_text(encoding="utf-8")
@@ -85,7 +99,7 @@ def test_incident_75_sealed_replay(control, tmp_path, pinned_source):
         oracle_sha256=freeze_oracle(TASK, spec.oracle).sha256, patch=patch,
         patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest(), output=tmp_path / "proof",
     )
-    passed = control in {"gold_patch", "equivalent"}
+    passed = control in ACCEPTED
     result = proof["result"]
     assert proof["source_commit"] == pinned_source.base_commit and proof["cleanup_warning"] is None
     assert proof["terminal_status"] == (TerminalStatus.PASS if passed else TerminalStatus.FAIL), result
@@ -100,6 +114,15 @@ def test_incident_75_sealed_replay(control, tmp_path, pinned_source):
         assert "MC2 mixed: combine output" in result["failure_reason"]
         assert "AllGather" not in result["failure_reason"]
         assert "expert input" not in result["failure_reason"]
+    if control == "wrong_expert_scale":
+        failure = result["failure_reason"]
+        for backend in ("MC2", "AllGather"):
+            assert f"{backend} mixed: expert input, scale pairing, combine output" in failure
+        assert "MC2 explicit:" not in failure and "AllGather prepared:" not in failure
+    if control == "uncompressed":
+        assert result["failure_reason"] == "MC2 explicit: AssertionError: missing compressed dispatch payload"
+    if control == "wrong_transport_scale":
+        assert result["failure_reason"] == "MC2 explicit: expert input, scale pairing, combine output"
     if control == "wrong":
         assert "scale pairing" in result["failure_reason"]
     if control in {"unconditional", "ignore_overrides"}:

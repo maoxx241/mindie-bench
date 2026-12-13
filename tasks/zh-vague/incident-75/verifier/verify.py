@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -114,35 +115,46 @@ def load_runtime():
     # Import pinned Python modules without running package initializers that require NPU hardware.
     for package in ("vllm", "vllm.distributed", "vllm_ascend", "vllm_ascend.device", "vllm_ascend.distributed",
                     "vllm_ascend.ops", "vllm_ascend.ops.fused_moe", "vllm_ascend.ops.fused_moe.dataclass",
-                    "vllm_ascend.quantization", "vllm_ascend.lora"):
+                    "vllm_ascend.quantization", "vllm_ascend.quantization.methods",
+                    "vllm_ascend.quantization.methods.w8a8", "vllm_ascend.lora", "vllm.model_executor",
+                    "vllm.model_executor.layers", "vllm.utils"):
         module(package, __path__=[str(Path.cwd().joinpath(*package.split(".")))])
     state = SimpleNamespace()
     backend = SimpleNamespace(get_hccl_comm_name=lambda _: "local")
     group = SimpleNamespace(rank_in_group=0, world_size=1, device_group=SimpleNamespace(_get_backend=lambda _: backend))
     device = SimpleNamespace(npu_moe_init_routing=all_gather, npu_moe_token_unpermute=unpermute)
+    module("regex", search=re.search, escape=re.escape)
     module("vllm.envs")
+    module("vllm.model_executor.layers.linear", RowParallelLinear=object)
+    module("vllm.utils.math_utils", cdiv=lambda x, y: (x + y - 1) // y)
+    module("vllm.model_executor.layers.fused_moe", FusedMoEConfig=object)
+    module("vllm.model_executor.layers.fused_moe.activation", MoEActivation=SimpleNamespace(SILU="silu"))
+    module("vllm_ascend.ops.fused_moe.routed_experts", AscendRoutedExperts=object)
     module("vllm.logger", logger=None)
-    module("vllm.config", get_current_vllm_config=lambda: state.config)
+    module("vllm.config", get_current_vllm_config=lambda: state.config,
+           get_current_vllm_config_or_none=lambda: state.config)
     module("vllm.forward_context", get_forward_context=lambda: state.context,
            is_forward_context_available=lambda: state.context is not None)
     module("vllm.distributed.parallel_state", get_ep_group=lambda: group)
     module("vllm_ascend._build_info", __device_type__="A5")
     module("vllm_ascend.ascend_config", get_ascend_config=lambda: state.ascend)
-    module("vllm_ascend.ascend_forward_context", get_mc2_tokens_capacity=lambda: 128)
+    module("vllm_ascend.ascend_forward_context", get_mc2_tokens_capacity=lambda: 128,
+           _EXTRA_CTX=None, use_cann_megamoe=None)
     module("vllm_ascend.device.device_op", DeviceOperator=device)
     module("vllm_ascend.distributed.parallel_state", get_mc2_group=lambda: group)
     module("vllm_ascend.lora.fused_moe", has_lora=lambda _: False, all2all_lora_indices=None,
            postprocess_lora_indices=None, preprocess_lora_indices=None)
     module("vllm_ascend.lora.quant_moe", validate_quant_moe_lora_activation_input=None)
-    module("vllm_ascend.ops.fused_moe.moe_utils", async_all_to_all=None, gather_from_sequence_parallel_region=None)
-    module("vllm_ascend.utils", should_skip_allreduce_across_dp_group=lambda _: False,
+    module("vllm_ascend.utils", enable_custom_op=lambda: False, should_skip_allreduce_across_dp_group=lambda _: False,
+           FP8_METHOD="fp8", dispose_tensor=lambda _: None, maybe_trans_nz=None, maybe_trans_nz_with_scale=None,
            ASCEND_QUANTIZATION_METHOD="ascend", enable_sfa=lambda *_: False)
     module("torch_npu", npu_dynamic_mx_quant=quantize, float8_e8m0fnu=E8M0, float4_e2m1fn_x2=object(),
+           npu_grouped_matmul=lambda *a, **kw: state.grouped(*a, **kw),
            hifloat8=object(), npu_moe_distribute_dispatch_v2=dispatch, npu_moe_distribute_combine_v2=combine)
     from vllm_ascend.ops.fused_moe import token_dispatcher
-    from vllm_ascend.ops.fused_moe.dataclass import moe_quant, router_input
+    from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 
-    return state, token_dispatcher, moe_quant, router_input
+    return state, token_dispatcher, AscendW8A8MXFP8DynamicFusedMoEMethod
 
 
 @dataclass(frozen=True)
@@ -193,14 +205,42 @@ def inputs(case):
     return x, ids, weights
 
 
+def expert_input(state, scheme, request, dispatched, counts):
+    """Capture exactly what the production quantization scheme hands to its first grouped matmul."""
+    from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
+
+    calls = []
+
+    def grouped(x, weight, *, per_token_scale, group_list, group_list_type, **_):
+        assert group_list_type in (0, 1)
+        assert torch.equal(group_list, counts if group_list_type else counts.cumsum(0))
+        (values,), (scales,) = x, per_token_scale
+        assert values.dtype == FP8 and scales.shape == (len(values), values.shape[1] // 64, 2), "invalid MX input"
+        calls.append((values.clone(), scales.clone()))
+        return [decode(values, scales)]
+
+    inputs = build_mlp_compute_input(fused_experts_input=request, token_dispatch_output=dispatched,
+                                     use_fusion_ops=False)
+    state.grouped = grouped
+    projected = scheme().apply_gmm1(inputs)
+    ((values, scales),) = calls
+    assert torch.equal(projected, decode(values, scales)), "changed identity projection"
+    return values, scales
+
+
 def replay(case, runtime):
-    state, dispatchers, quant, router = runtime
+    from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
+    from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
+    from vllm_ascend.quantization.quant_type import QuantType
+
+    state, dispatchers, scheme = runtime
     state.ascend = SimpleNamespace(combine_quant_mode=case.forced, get_mc2_comm_alg=lambda: "fullmesh")
     state.context = None
     if case.context is not None:
         state.context = SimpleNamespace(additional_kwargs={"dynamic_mx_quant_scale_alg": case.context})
     model = SimpleNamespace(architectures=[case.model], hf_text_config=SimpleNamespace(model_type=case.model_type))
-    state.config = SimpleNamespace(model_config=model, parallel_config=SimpleNamespace(tensor_parallel_size=1))
+    state.config = SimpleNamespace(model_config=model, parallel_config=SimpleNamespace(tensor_parallel_size=1),
+                                   quant_config=None, use_v2_model_runner=True)
     x, ids, weights = inputs(case)
     mc2 = case.backend == "MC2"
     method = dispatchers.TokenDispatcherWithMC2 if mc2 else dispatchers.TokenDispatcherWithAllGather
@@ -213,17 +253,15 @@ def replay(case, runtime):
         use_ceil = bool(case.context)
     source = x * weights.to(BF16) if case.weighted else x
     encoded, scales = (source, None) if mc2 and case.comm == 0 else reference(source, use_ceil)
-    request = dispatchers.MoETokenDispatchInput(
+    request = build_fused_experts_input(
         hidden_states=(encoded if case.prepared else x).clone(), topk_weights=weights.clone(), topk_ids=ids.clone(),
-        routing=router.MoeRouterInput(
-            expert_map=torch.arange(EXPERTS) if mc2 else None, global_redundant_expert_num=0,
-            mc2_mask=torch.ones(len(x), dtype=torch.bool), apply_router_weight_on_input=case.weighted,
-            pertoken_scale=scales.clone() if case.prepared else None,
-        ),
-        quant=quant.MoEQuantParams(quant_type=quant.QuantType.W8A8MXFP, comm_quant_mode=case.comm,
-                                   mxfp=quant.MoEMxfpParams(act_quant_type=FP8)),
+        expert_map=torch.arange(EXPERTS) if mc2 else None, dynamic_eplb=False,
+        mc2_mask=torch.ones(len(x), dtype=torch.bool), apply_router_weight_on_input=case.weighted,
+        pertoken_scale=scales.clone() if case.prepared else None,
+        quant_type=QuantType.W8A8MXFP, comm_quant_mode=case.comm, mxfp_act_quant_type=FP8,
+        layer=SimpleNamespace(w13_weight=None, w13_weight_scale=None),
     )
-    dispatched = dispatcher.token_dispatch(request)
+    dispatched = dispatcher.token_dispatch(build_token_dispatch_input(fused_experts_input=request))
     # Enumerate the reference by expert, independently of the transport's argsort.
     by_expert = [(row, expert) for expert in range(EXPERTS) for row, selected in enumerate(ids.tolist())
                  if expert in selected]
@@ -233,18 +271,26 @@ def replay(case, runtime):
     assert dispatched.group_list_type in (0, 1) and torch.equal(dispatched.group_list, expected_groups), (
         "incorrect expert counts"
     )
-    routed = decode(dispatched.hidden_states, dispatched.dynamic_scale)
+    # Default communication can transport BF16 and quantize at the expert. Explicit
+    # communication settings and prepared inputs also prescribe the dispatch payload.
+    if case.comm == 0:
+        payload, factors = dispatched.hidden_states, dispatched.dynamic_scale
+    else:
+        if case.comm == 4 or case.prepared:
+            assert dispatched.hidden_states.dtype == FP8 and dispatched.dynamic_scale is not None, (
+                "missing compressed dispatch payload"
+            )
+        payload, factors = expert_input(state, scheme, request, dispatched, counts)
+    routed = decode(payload, factors)
     restored = decode(encoded, scales)
     defects = []
-    if dispatched.hidden_states.dtype != encoded.dtype or not torch.equal(routed, restored[rows]):
+    if payload.dtype != encoded.dtype or not torch.equal(routed, restored[rows]):
         defects.append("expert input")
     if scales is not None:
         expected_bytes = scales[rows].reshape(len(rows), -1)
-        if dispatched.dynamic_scale is None or not torch.equal(
-            dispatched.dynamic_scale.view(torch.uint8).reshape(len(rows), -1), expected_bytes
-        ):
+        if factors is None or not torch.equal(factors.view(torch.uint8).reshape(len(rows), -1), expected_bytes):
             defects.append("scale pairing")
-    elif dispatched.dynamic_scale is not None:
+    elif factors is not None:
         defects.append("unexpected quantization")
 
     # A simple BF16 diagonal down projection distinguishes the expert selected by each top-k entry.
