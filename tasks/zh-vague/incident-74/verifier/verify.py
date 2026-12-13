@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import torch
 
@@ -30,43 +30,73 @@ def scatter(cache, indices, payload):
 
 
 def load_runtime():
-    # Preserve complete classes, super() dispatch, and local helpers. Only external collaborators
-    # and the heavyweight base constructors are replaced. No vLLM wheel or NPU library is loaded.
+    """Run whole SFA modules in separate namespaces, including their own imports and helpers."""
+    class Builder:
+        def __class_getitem__(cls, _):
+            return cls
+
     def noop(*_args):
         return None
 
-    ns = dict(
-        __name__=__name__, torch=torch, nn=torch.nn, dataclass=dataclass,
-        MLAAttentionImpl=object, AscendSFAMetadata=object, AscendSFADCPMetadataBuilder=object,
+    hooks = SimpleNamespace()
+    cpu = dict(
+        AttentionBackend=object, MLAAttentionImpl=object, MLACommonMetadataBuilder=Builder,
+        SFA_QSFA_TILE_SIZE=128,
+        AscendAttentionState=SimpleNamespace(ChunkedPrefill="chunked", DecodeOnly="decode", SpecDecoding="spec"),
         OProjWeightSwitchMixin=type("OProjWeightSwitchMixin", (), {}),
-        DCPImplMixin=type("DCPImplMixin", (), {}),
-        DeviceOperator=SimpleNamespace(scatter_cache=scatter), custom_kv_rmsnorm_rope=quantize,
-        turboquant_kv_rmsnorm_rope=quantize, attention_transfer_window=nullcontext,
+        DeviceOperator=SimpleNamespace(scatter_cache=scatter), attention_transfer_window=nullcontext,
         PreprocessType=SimpleNamespace(NATIVE="native", MLAPO="mlapo", PROLOG_V3="prolog"),
         get_forward_context=lambda: SimpleNamespace(cudagraph_runtime_mode=None),
+        get_pcp_group=lambda: hooks.group,
+        _gather_prefill_cache_inputs=lambda *a, **kw: hooks.gather(*a, **kw),
         CUDAGraphMode=SimpleNamespace(FULL="full"), wait_for_kv_layer_from_connector=noop,
         notify_kv_cache_written=noop, maybe_save_kv_layer_to_connector=noop,
     )
-    root = Path("vllm_ascend/attention")
-    selections = {
-        "context_parallel/common_cp.py": {"get_pcp_num_replicated_tokens"},
-        "sfa_v1.py": {"AscendSFAImpl", "SFAForwardContext", "needs_pcp_kv_gather", "_int64_kv_slots"},
-        "context_parallel/sfa_cp.py": {
-            "AscendSFADCPMetadata", "AscendSFAPCPDCPMetadataBuilder", "AscendSFADCPImpl",
-            "AscendSFAPCPImpl", "AscendSFAPCPDCPImpl",
-        },
-    }
-    for name, wanted in selections.items():
-        path = root / name
+    root = "vllm_ascend.attention"
+    # Only these peers in the attention package depend on the unavailable device stack.
+    device_peers = {"attention_mask", "attention_v1", "sparse_flash_mla", "utils", "context_parallel.sfa_dcp_utils"}
+    for package in ("vllm_ascend", root, root + ".context_parallel"):
+        parent = ModuleType(package)
+        parent.__path__ = [str(Path(*package.split(".")).resolve())]
+        sys.modules[package] = parent
+        if "." in package:
+            ancestor, key = package.rsplit(".", 1)
+            setattr(sys.modules[ancestor], key, parent)
+
+    def load(relative):
+        name = root + "." + relative
+        path = Path(*name.split(".")).with_suffix(".py")
+        module = ModuleType(name)
+        module.__file__ = str(path)
+        module.__package__, _, key = name.rpartition(".")
+        sys.modules[name] = module
+        setattr(sys.modules[module.__package__], key, module)
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        nodes = [n for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in wanted]
-        assert {n.name for n in nodes} == wanted, f"missing production definitions in {name}"
-        if name != "context_parallel/common_cp.py":
-            nodes.extend(n for n in tree.body if isinstance(n, ast.FunctionDef)
-                         and n.name not in wanted and n.name not in ns)
-        module = ast.Module(body=nodes, type_ignores=[])
-        exec(compile(module, str(path), "exec"), ns)
-    return ns
+        body = []
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                node.names = [a for a in node.names if a.name != "torch_npu"
+                              and not a.name.startswith("vllm_ascend.ops.triton.")]
+                if not node.names:
+                    continue
+            if isinstance(node, ast.ImportFrom) and not node.level:
+                dependency = node.module
+                local = dependency.startswith(root + ".") and dependency[len(root) + 1:] not in device_peers
+                if dependency.startswith(("vllm.", "vllm_ascend.")) and not local:
+                    for alias in node.names:
+                        if alias.name in cpu:
+                            setattr(module, alias.asname or alias.name, cpu[alias.name])
+                    continue
+            body.append(node)
+        tree.body = body
+        exec(compile(tree, str(path), "exec"), vars(module))
+        return module
+
+    load("context_parallel.common_cp")
+    sfa = load("sfa_v1")
+    sfa.custom_kv_rmsnorm_rope = sfa.turboquant_kv_rmsnorm_rope = quantize
+    cp = load("context_parallel.sfa_cp")
+    return cp, hooks
 
 
 @dataclass(frozen=True)
@@ -126,34 +156,33 @@ class Layout:
 
     def build(self, ns):
         batch = self.batch
-        ns["get_pcp_group"] = lambda: self.group
-        metadata = ns["AscendSFADCPMetadata"]()
-        metadata.num_input_tokens = batch.width
-        metadata.num_actual_tokens = self.actual
-        metadata.num_decode_tokens = batch.decode
-        metadata.num_prefills = int(batch.prefill[self.rank] > 0)
-        metadata.pcp_has_global_prefill = any(batch.prefill)
-        metadata.uses_pcp_sharded_layout = True
-        metadata.cum_query_lens = metadata.seq_lens = torch.tensor([self.actual])
-        metadata.slot_mapping = self.original[0].clone()
-        metadata.pcp_slot_mapping = self.indexer.clone()
-        metadata.dcp_context = SimpleNamespace(slot_mapping=self.original.flatten().clone())
-        metadata.cos = metadata.sin = torch.ones(batch.width, batch.rope) if batch.rope else None
+        cp, hooks = ns
+        hooks.group = self.group
+        lengths = torch.tensor([self.actual])
+        trig = torch.ones(batch.width, batch.rope) if batch.rope else None
+        metadata = cp.AscendSFADCPMetadata(
+            num_actual_tokens=self.actual, num_input_tokens=batch.width, num_decode_tokens=batch.decode,
+            num_prefills=int(batch.prefill[self.rank] > 0), pcp_has_global_prefill=any(batch.prefill),
+            uses_pcp_sharded_layout=True, seq_lens=lengths, seq_lens_cpu=lengths, cum_query_lens=lengths,
+            slot_mapping=self.original[0].clone(), pcp_slot_mapping=self.indexer.clone(),
+            dcp_context=SimpleNamespace(slot_mapping=self.original.flatten().clone()),
+            block_table=torch.zeros(1, 1, dtype=torch.int32), sin=trig, cos=trig,
+        )
         batch_view = SimpleNamespace(is_prefilling_np=torch.tensor([any(batch.prefill)]), num_reqs=batch.decode + 1)
         context = SimpleNamespace(global_batch=batch_view, global_block_tables=(torch.zeros(1, 1, dtype=torch.int32),),
                                   global_block_table_num_blocks=None)
         common = SimpleNamespace(pcp_context=context, pcp_cache_group_idx=0)
-        builder = object.__new__(ns["AscendSFAPCPDCPMetadataBuilder"])
+        builder = object.__new__(cp.AscendSFAPCPDCPMetadataBuilder)
         builder._get_dcp_local_block_table = lambda table, _count: table
         builder._build_pcp_ordered_indexer_slot_mapping = lambda *_: self.indexer.clone()
         builder._build_with_metadata_view = lambda *_args, **_kwargs: metadata
         return builder.build(0, common)
 
-    def check_consumers(self, ns, metadata):
+    def check_consumers(self, cp, metadata):
         batch = self.batch
         assert torch.equal(metadata.dcp_context.slot_mapping, self.original.flatten()), "DCP source changed"
         assert torch.equal(metadata.pcp_slot_mapping, self.indexer), "Indexer source changed"
-        dcp = object.__new__(ns["AscendSFADCPImpl"])
+        dcp = object.__new__(cp.AscendSFADCPImpl)
         plain = copy(metadata)
         plain.slot_mapping = self.original[0].clone()
         plain.pcp_slot_mapping = None
@@ -195,10 +224,11 @@ class Layout:
             mapping = torch.cat([self.original[0, :prefix], *self.original[:, prefix:]])
             return tuple(gathered), mapping
 
-        ns["_gather_prefill_cache_inputs"] = gather
+        cp, hooks = ns
+        hooks.gather = gather
         local = rows[self.rank, :batch.width if batch.rope else self.actual]
         hidden = torch.zeros(len(local), 2)
-        impl = object.__new__(ns["AscendSFAPCPDCPImpl"])
+        impl = object.__new__(cp.AscendSFAPCPDCPImpl)
         impl.__dict__.update(
             is_pcp_decode_sharded=False, qk_rope_head_dim=batch.rope, kv_lora_rank=4, num_kv_heads=1,
             enable_sparse_sfa_c8=batch.format == "C8", enable_sparse_sfa_turboquant=batch.format == "TQ4",
@@ -216,7 +246,7 @@ class Layout:
             _finalize_o_proj=lambda x, output, _: output.copy_(x),
         )
         impl.forward("attention", hidden, (cache.view(1, -1, 1, width + 1),), metadata, torch.empty_like(hidden))
-        self.check_consumers(ns, metadata)
+        self.check_consumers(cp, metadata)
         visible = dest[batch.decode:]
         readouts = {}
         if len(visible):

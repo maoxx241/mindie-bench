@@ -18,7 +18,7 @@ from mindie_bench.runner.worktree_slot import WorktreeSlot
 ROOT = Path(__file__).resolve().parents[1]
 TASK = ROOT / "tasks/zh-vague/incident-74"
 OBSERVATIONS = TASK / "environment/observations.json"
-CONTROLS = ("gold_patch", "equivalent", "partial", "wrong")
+CONTROLS = ("gold_patch", "equivalent", "typed", "partial", "wrong")
 
 
 def test_incident_74_public_boundary():
@@ -61,26 +61,38 @@ def test_incident_74_observations_match_original(tmp_path, pinned_source):
     assert any(row["reference"] != row["observed"] for row in rows if row["decode"])
 
 
-@pytest.mark.parametrize("control", ("original", *CONTROLS))
+@pytest.mark.parametrize("control", ("original", *CONTROLS, "unbound", "bad_layout"))
 def test_incident_74_sealed_replay(control, tmp_path, pinned_source):
     spec = TaskSpec.load(TASK)
     patch = TASK / "oracle" / f"{control}.diff"
     if control == "original":
         patch = tmp_path / "base.diff"
         patch.write_bytes(b"")
+    elif control in ("unbound", "bad_layout"):
+        variant = (TASK / "oracle/typed.diff").read_text(encoding="utf-8")
+        if control == "unbound":
+            # The original name must not leak across a module boundary after an aliased import.
+            variant = variant.replace("return Destinations(", "return RankSlots(")
+        else:
+            variant = variant.replace("torch.cat((self.rows[0], self.rows[1:, self.prefix:].flatten()))",
+                                      "self.rows.flatten()")
+        patch = tmp_path / f"{control}.diff"
+        patch.write_text(variant, encoding="utf-8", newline="\n")
     proof = verify_patch(
         TASK, ExperimentConfig.load(ROOT / "configs/example.toml"), task_sha256=task_hash(TASK),
         oracle_sha256=freeze_oracle(TASK, spec.oracle).sha256, patch=patch,
         patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest(), output=tmp_path / "proof",
     )
-    passed = control in {"gold_patch", "equivalent"}
+    passed = control in {"gold_patch", "equivalent", "typed"}
     result = proof["result"]
     assert proof["source_commit"] == pinned_source.base_commit and proof["cleanup_warning"] is None
     assert proof["terminal_status"] == (TerminalStatus.PASS if passed else TerminalStatus.FAIL), result
     assert result["oracle_status"] == "intact" and not result["timed_out"]
     assert result["validation_scope"] == "cpu_behavior" and result["performance_status"] == "unmeasured"
     assert result["correctness_verified"] is passed and result["reward"] == float(passed)
-    if control in {"original", "wrong"}:
+    if control == "unbound":
+        assert "NameError" in result["failure_reason"]
+    if control in {"original", "wrong", "bad_layout"}:
         assert "C8 decode=2 prefill=(3, 3) rank=0 layer=0 packed rows differ" in result["failure_reason"]
     if control == "partial":
         assert "C8 decode=1 prefill=(0, 3) rank=0" in result["failure_reason"]
