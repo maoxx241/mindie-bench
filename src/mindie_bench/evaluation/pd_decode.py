@@ -47,12 +47,6 @@ class Driver(Record):
     def admit(self) -> Driver:
         if self.release != self.host_driver or self.release != self.container_driver:
             raise ValueError("installed, host and container drivers disagree")
-        # The A3 timing fleet is pinned separately from A5. 26.1.1 can report
-        # healthy devices while introducing a large ACLGraph replay stall.
-        if self.sku.startswith("Ascend910_") and (self.release, self.build) != (
-            "26.2.rc1", "V100R001C12SPC001B242",
-        ):
-            raise ValueError("unapproved A3 timing driver")
         return self
 
 

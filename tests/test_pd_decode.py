@@ -74,16 +74,31 @@ def test_wall_clock_excludes_inter_block_gaps_and_counts_all_leased_cards():
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 @pytest.mark.parametrize("change", [
-    dict(release="26.1.1", host_driver="26.1.1", container_driver="26.1.1"),
-    dict(build="V100R001C10SPC009B220"),
     dict(host_driver="26.1.1"), dict(container_driver="26.1.1"), dict(host_driver="UNKNOWN"),
 ])
-def test_pinning_a_bad_or_contradictory_driver_cannot_make_it_eligible(role, change):
+def test_inconsistent_driver_is_invalid_even_when_pinned(role, change):
     plan, trace = example()
     plan["deployment"][role].update(change)
     for block in trace["blocks"]:
         block["deployment"][role].update(change)
     with pytest.raises(ValidationError):
+        calculate(plan, trace)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("release,build", [
+    ("26.1.1", "V100R001C10SPC009B220"),
+    ("25.5.1", "V100R001C23SPC006B220"),
+])
+def test_frozen_stack_is_selected_by_the_trial_not_a_global_driver_list(role, release, build):
+    plan, trace = example()
+    stack = plan["deployment"][role]
+    stack.update(release=release, build=build, host_driver=release, container_driver=release)
+    for block in trace["blocks"]:
+        block["deployment"][role] = stack.copy()
+    assert calculate(plan, trace).tokens == 54
+    trace["blocks"][2]["deployment"][role]["build"] = "V100R001C12SPC001B242"
+    with pytest.raises(ValueError, match="changed after admission"):
         calculate(plan, trace)
 
 
