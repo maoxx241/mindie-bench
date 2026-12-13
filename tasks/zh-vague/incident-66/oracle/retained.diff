@@ -1,0 +1,21 @@
+--- a/vllm_ascend/ops/fused_moe/routed_experts.py
++++ b/vllm_ascend/ops/fused_moe/routed_experts.py
+@@ -748,7 +748,17 @@
+                 all_gather_mask = None
+                 if use_allgather_eplb():
+                     assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
+-                    all_gather_mask = moe_comm_method.prepare_finalize.all_gather_eplb_mask
++                    from vllm.v1.worker.ubatching import dbo_current_ubatch_id
++
++                    transport = moe_comm_method.prepare_finalize
++                    slots = vars(transport).setdefault("retained_routes", {})
++                    slot = dbo_current_ubatch_id()
++
++                    def all_gather_mask(source):
++                        current = slots.get(slot)
++                        if current is None or current[0] != id(forward_context):
++                            slots[slot] = id(forward_context), forward_context, transport.all_gather_eplb_mask(source)
++                        return slots[slot][2]
+                 eplb_state.record_load(
+                     fused_experts_results.expert_tokens,
+                     fused_experts_results.group_list_type,

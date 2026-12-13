@@ -1,0 +1,20 @@
+--- a/vllm_ascend/ops/fused_moe/routed_experts.py
++++ b/vllm_ascend/ops/fused_moe/routed_experts.py
+@@ -748,7 +748,16 @@
+                 all_gather_mask = None
+                 if use_allgather_eplb():
+                     assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
+-                    all_gather_mask = moe_comm_method.prepare_finalize.all_gather_eplb_mask
++                    from vllm.v1.worker.ubatching import dbo_current_ubatch_id
++
++                    gather = moe_comm_method.prepare_finalize.all_gather_eplb_mask
++                    entries = forward_context.additional_kwargs.setdefault("route_source_eligibility", {})
++                    key = (gather, dbo_current_ubatch_id())
++
++                    def all_gather_mask(source):
++                        if key not in entries:
++                            entries[key] = gather(source)
++                        return entries[key]
+                 eplb_state.record_load(
+                     fused_experts_results.expert_tokens,
+                     fused_experts_results.group_list_type,

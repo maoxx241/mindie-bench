@@ -17,15 +17,17 @@ collective. DP2 reaches the transport 48 times per rank before repair and once
 afterward. The counters exclude dispatch of activations and router logits.
 They measure calls, without running a network or NPU kernel.
 
-The verifier imports the pinned production `AscendEplbLayerState.record_load`,
-tensor mask and histogram operations, `PrepareAndFinalizeWithAllGather` and CPU
-`record_expert_tokens`. It supplies vLLM context, CPU op registration and peer
-transport with checked row order, padding and dtype. It compares accumulated
-loads with independent histograms for each layer and rank. Additional forwards
-reuse the same state with new contexts and varying masks. Interleaved DBO slots,
-draft padding, inactive local and peer recording, sequence parallelism and the
-ordinary prefix-sum path are covered. Interleaving is deterministic and does
-not claim to verify thread scheduling on device.
+The verifier calls the checkout's `AscendRoutedExperts.forward_impl`, including
+its choice of mask transport and invocation of `AscendEplbLayerState.record_load`.
+It runs the production `PrepareAndFinalizeWithAllGather` mask path, tensor
+operations and CPU `record_expert_tokens`. Fixed top-k routes, CPU activation
+dispatch, expert outputs and peer transport stand in for device execution.
+Independent checks cover source row order, padding, transport dtype, route
+integrity and accumulated physical-expert histograms on every layer and rank.
+Ordinary dispatch uses separate transport and both raw and prefix-sum counts.
+The verifier exercises the checkout's `AscendEPLBController.set_batch_phase`
+and `prepare_forward` on scheduled steps. Sampling is enabled on every such
+step, including the case where only the peer qualifies for load collection.
 
 The pinned `moe_comm_method.py` registry selects one communication object per
 communication type and expert shape. All homogeneous layers in this replay
@@ -34,7 +36,19 @@ state's `add_model` and propagation hooks run over a CPU substitute for the
 [vLLM state](https://github.com/vllm-project/vllm/blob/24420b7a341af37a9bc3186e6fc6062512e0aa58/vllm/distributed/eplb/eplb_state.py).
 Shared tensors are allocated at load time and recording runs under inference
 mode. One draft padding tensor is bound to all layers as in the pinned
-`target_dependent_ar/speculator.py`.
+`target_dependent_ar/speculator.py`. The worker and speculator schedules are
+CPU fixtures. The DBO case interleaves two slots in one forward context as in
+`test_source_mask_is_not_shared_across_forwards_or_ubatches` in the upstream
+fix. It exercises slot ownership without simulating concurrent device threads.
+
+The CPU subset of [vLLM ForwardContext](https://github.com/vllm-project/vllm/blob/24420b7a341af37a9bc3186e6fc6062512e0aa58/vllm/forward_context.py)
+provides the mutable class, availability guard, scoped lookup, static layer map,
+microbatch slices and per-forward extension dictionary. Leaving each forward
+releases the worker's context reference. In the isolated verifier interpreter,
+only replay-issued contexts receive controlled integer identities. A weak
+reference reserves each identity until the object dies. A new context can then
+reuse the vacant identity regardless of the host allocator. Other objects
+retain native identities. The verifier restores the native function on exit.
 
 The alternate patch uses a per-context dictionary. The incorrect patch treats
 padding as valid. The partial patch shares one slot across microbatches. Both
@@ -50,6 +64,13 @@ exercises both draft generation and capture. Two draft forwards here change
 the same source buffer in place. Warmup and graph capture use identical rows.
 Neither pair passes through the controller between forwards, so a cache
 cleared only by `prepare_forward` or `step` cannot satisfy the contract.
+
+`routed.diff` implements reuse in the caller. Its single-slot variant must fail
+the interleaved workload. `retained.diff` holds the live context alongside its
+integer identity. Dropping that reference must expose stale reuse after the
+context expires. Each of `skip_peer.diff` and `ignore_phase.diff` is applied
+on top of the reference repair to test that suppressing a peer's load or
+ignoring the controller's collection phase still fails.
 
 Run `mindie-bench soundness --task tasks/zh-vague/incident-66 --config configs/example.toml --tier l2 --recheck --output <fresh-dir>`
 with the pinned repository and CPU PyTorch available. Counts are returned as

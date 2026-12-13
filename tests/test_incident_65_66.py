@@ -18,7 +18,8 @@ INCIDENTS = {
     66: ("为什么加了一倍的卡，性能反而下降了？", 3600),
 }
 PATCHES = ("gold_patch", "equivalent", "wrong", "partial")
-OWNER_PATCHES = ("shared_owner", "stale")
+OWNER_PATCHES = ("shared_owner", "stale", "routed", "retained")
+CALLER_REGRESSIONS = ("skip_peer", "ignore_phase")
 
 
 @pytest.mark.parametrize("number", INCIDENTS)
@@ -39,14 +40,14 @@ def test_performance_incident_visibility(number):
     files = dict(freeze_oracle(task, spec.oracle).files)
     assert "environment/observations.json" not in files
     assert "oracle/SOURCE.md" in files and "verifier/verify.py" in files
-    controls = PATCHES + OWNER_PATCHES if number == 66 else PATCHES
+    controls = PATCHES + OWNER_PATCHES + CALLER_REGRESSIONS if number == 66 else PATCHES
     assert len({files[f"oracle/{name}.diff"] for name in controls}) == len(controls)
 
 
 @pytest.mark.parametrize(
     ("number", "control"),
     [(n, name) for n in INCIDENTS for name in ("original", *PATCHES)]
-    + [(66, name) for name in (*OWNER_PATCHES, "context_guard")],
+    + [(66, name) for name in (*OWNER_PATCHES, *CALLER_REGRESSIONS, "context_guard", "one_slot", "id_only")],
 )
 def test_performance_incident_sealed_counters(tmp_path, number, control):
     task = ROOT / f"tasks/zh-vague/incident-{number}"
@@ -65,17 +66,35 @@ def test_performance_incident_sealed_counters(tmp_path, number, control):
         line = b"+            context = get_forward_context()"
         assert content.count(line) == 1 and b"+125,24" in content
         patch = tmp_path / "guarded.diff"
-        patch.write_bytes(content.replace(b"+125,24", b"+125,26").replace(
+        patch.write_bytes(content.replace(b"+125,24", b"+125,27").replace(
             line,
-            b"+            from vllm.forward_context import is_forward_context_available\n"
-            b"+            assert is_forward_context_available()\n" + line,
+            b"+            from vllm.forward_context import ForwardContext, is_forward_context_available\n"
+            b"+            assert is_forward_context_available()\n" + line
+            + b"\n+            assert isinstance(context, ForwardContext)",
         ))
+    if control in CALLER_REGRESSIONS:
+        # A correct layer cannot compensate for suppressing the caller or the worker gate.
+        content = (task / "oracle/gold_patch.diff").read_bytes() + patch.read_bytes()
+        patch = tmp_path / "bad_caller.diff"
+        patch.write_bytes(content)
+    if control == "one_slot":
+        content = (task / "oracle/routed.diff").read_bytes()
+        key = b"(gather, dbo_current_ubatch_id())"
+        assert content.count(key) == 1
+        patch = tmp_path / "one_slot.diff"
+        patch.write_bytes(content.replace(key, b"(gather, 0)"))
+    if control == "id_only":
+        content = (task / "oracle/retained.diff").read_bytes()
+        entry = b"id(forward_context), forward_context,"
+        assert content.count(entry) == 1
+        patch = tmp_path / "expired.diff"
+        patch.write_bytes(content.replace(entry, b"id(forward_context), None,"))
     proof = verify_patch(
         task, ExperimentConfig.load(ROOT / "configs/example.toml"), task_sha256=task_hash(task),
         oracle_sha256=freeze_oracle(task, spec.oracle).sha256, patch=patch,
         patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest(), output=tmp_path / "replay",
     )
-    passed = control in {"gold_patch", "equivalent", "shared_owner", "context_guard"}
+    passed = control in {"gold_patch", "equivalent", "shared_owner", "context_guard", "routed", "retained"}
     assert proof["source_commit"] == pin.base_commit and proof["cleanup_warning"] is None
     assert proof["terminal_status"] == (TerminalStatus.PASS if passed else TerminalStatus.FAIL)
     result = proof["result"]
@@ -103,3 +122,9 @@ def test_performance_incident_sealed_counters(tmp_path, number, control):
             assert counters["layers_checked"] >= 618 and not counters["excess_or_missing"]
         if control == "stale":
             assert counters["failed_phase"] == "draft_next"
+        if control in CALLER_REGRESSIONS:
+            assert counters["failed_phase"] == "remote"
+        if control == "one_slot":
+            assert counters["failed_phase"] == "dbo"
+        if control == "id_only":
+            assert counters["failed_phase"] == "context"
