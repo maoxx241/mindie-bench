@@ -3,7 +3,7 @@ schema_version = "1.0"
 instance_id = "mtp-draft-slot-mapping-capacity-zh-vague"
 domain_category = "runtime_schedule"
 difficulty = "medium"
-evidence = "candidate"
+evidence = "verified"
 [task.source]
 repository = "vllm-project/vllm-ascend"
 fix_commit = "0aa1b486c0e6d3fb457822da2b9b49ede2578562"

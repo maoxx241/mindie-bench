@@ -3,7 +3,7 @@ schema_version = "1.0"
 instance_id = "dspark-mrv2-drafter-crash-zh-vague"
 domain_category = "runtime_schedule"
 difficulty = "hard"
-evidence = "candidate"
+evidence = "verified"
 [task.source]
 repository = "vllm-project/vllm-ascend"
 fix_commit = "4ce367a7d12db55c3dbe9b670eff52b2e14b3b9a"
