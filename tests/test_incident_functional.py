@@ -116,7 +116,8 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
         arms = ["original", *PATCHES, *EXTRA_CONTROLS.get(task_id, ())]
         if task_id == "incident-81":
             edited.add("vllm_ascend/worker/model_runner_v1.py")
-            arms.extend(("bad_method", "bad_factory"))
+            edited.add("vllm_ascend/eplb/core/eplb_worker.py")
+            arms.extend(("bad_method", "bad_factory", "shared_context", "failing_context"))
         if task_id == "incident-83":
             edited.add(Path(targets[0]).with_name("utils.py").as_posix())
             arms.extend(("bounded_retry", "shared_protocol", "broken_protocol"))
@@ -128,6 +129,8 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 patch = "gold_patch" if arm in {"bounded_retry", "shared_protocol", "broken_protocol"} else (
                     arm.removeprefix("bad_")
                 )
+                if arm in {"shared_context", "failing_context"}:
+                    patch = "runner"
                 subprocess.run(
                     [slot.git_exe, "apply", "--no-index", str(root / "oracle" / f"{patch}.diff")],
                     cwd=workspace,
@@ -142,6 +145,23 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 code = target.read_bytes()
                 assert code.count(b"daemon=False,") == 1
                 target.write_bytes(code.replace(b"daemon=False,", b"daemon=True,"))
+            if arm in {"shared_context", "failing_context"}:
+                helper = next(p for p in originals if p.name == "eplb_worker.py")
+                runner = next(p for p in originals if p.name == "model_runner_v1.py")
+                operation = "yield" if arm == "shared_context" else "raise ValueError('planner unavailable')"
+                helper.write_bytes(originals[helper] + (
+                    "\nfrom contextlib import contextmanager\n"
+                    "@contextmanager\ndef manager_scope():\n"
+                    f"    {operation}\n"
+                ).encode())
+                old = b"            self.manager = Manager()"
+                new = (
+                    b"            from vllm_ascend.eplb.core.eplb_worker import manager_scope as scope\n"
+                    b"            with scope():\n    " + old
+                )
+                code = runner.read_bytes()
+                assert code.count(old) == 1
+                runner.write_bytes(code.replace(old, new))
             if arm == "bounded_retry":
                 # Add a single application retry after a transport failure.
                 # This must still drain, unlike the unbounded requeue control.
@@ -195,6 +215,7 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 "returned",
                 "bounded_retry",
                 "shared_protocol",
+                "shared_context",
                 *INPLACE,
             }
             assert result.reward == float(expected) and result.correctness_verified is expected, (

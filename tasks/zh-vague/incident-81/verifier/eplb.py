@@ -15,13 +15,15 @@ import multiprocessing
 import os
 import sys
 import tempfile
+from types import ModuleType
 from types import SimpleNamespace as NS
 
 LOGGER = logging.getLogger("worker")
 LOGGER.disabled = True
+PLANNER = "vllm_ascend.eplb.core.eplb_worker"
 
 
-def isolated_class(path, name, **dependencies):
+def isolated_class(path, name, *, module_name=None, **dependencies):
     # Keep the complete class, including its original constructor, dispatch and
     # helper methods. Skip module-level accelerator discovery and tensor imports.
     tree = ast.parse(path.read_bytes(), filename=str(path))
@@ -31,14 +33,22 @@ def isolated_class(path, name, **dependencies):
             if all(item.name.partition(".")[0] in sys.stdlib_module_names for item in node.names):
                 body.append(node)
         elif isinstance(node, ast.ImportFrom):
-            if node.module and node.module.partition(".")[0] in sys.stdlib_module_names:
+            if node.module == PLANNER or (node.module and node.module.partition(".")[0] in sys.stdlib_module_names):
                 body.append(node)
         elif isinstance(node, ast.ClassDef) and node.name == name:
             body.append(node)
-        elif isinstance(node, ast.FunctionDef) and not node.decorator_list:
-            body.append(node)
+        elif isinstance(node, ast.FunctionDef) and node.name not in dependencies:
+            if all(ast.unparse(d) in {"contextmanager", "contextlib.contextmanager"} for d in node.decorator_list):
+                body.append(node)
     module = ast.Module(body=body, type_ignores=[])
-    namespace = dict(__name__="__main__", __file__=str(path), logger=LOGGER, **dependencies)
+    if module_name:
+        # The submitted runner may import shared process helpers, including
+        # aliases, from the planner. Keep that real Python module in this child.
+        sys.modules[module_name] = ModuleType(module_name)
+        namespace = vars(sys.modules[module_name])
+    else:
+        namespace = dict(__name__="__main__")
+    namespace.update(__file__=str(path), logger=LOGGER, **dependencies)
     exec(compile(module, str(path), "exec"), namespace)
     return namespace[name]
 
@@ -81,7 +91,7 @@ class PlannerStep:
 
 
 def runner_class(src, ascend):
-    process = isolated_class(src / "eplb/core/eplb_worker.py", "EplbProcess", EplbWorker=PlannerStep)
+    isolated_class(src / "eplb/core/eplb_worker.py", "EplbProcess", module_name=PLANNER, EplbWorker=PlannerStep)
     torch = NS(
         int32=int,
         int64=int,
@@ -117,7 +127,6 @@ def runner_class(src, ascend):
         set_mc2_mask=noop,
         set_potential_max_tokens=noop,
         D2DExpertWeightLoader=object,
-        EplbProcess=process,
         EplbUpdator=noop,
         NPUInputBatch=noop,
         build_logitsprocs=noop,

@@ -66,7 +66,11 @@ def imports(runtime):
         provide(name, __path__=[str(ROOT.joinpath(*name.split(".")))])
     provide("torch_npu")
     provide("vllm.logger", logger=logging.getLogger("replay"))
-    provide("vllm.forward_context", get_forward_context=lambda: runtime.context)
+    provide(
+        "vllm.forward_context",
+        get_forward_context=lambda: runtime.context,
+        is_forward_context_available=lambda: getattr(runtime, "context", None) is not None,
+    )
     provide("vllm.v1.worker.ubatching", dbo_current_ubatch_id=lambda: runtime.slot)
     provide("vllm.distributed", get_ep_group=lambda: runtime.ep, get_eplb_group=None)
     provide(
