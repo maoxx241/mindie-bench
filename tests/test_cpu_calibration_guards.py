@@ -42,6 +42,16 @@ EXTRA_MUTATIONS = {
             "if aclgraph_runtime_mode == CUDAGraphMode.FULL or",
         )
     },
+    DSPARK: {
+        "stale_pages": (
+            "self.block_table[: self.num_decodes],",
+            'self.common_ratio_to_sas_metadata.setdefault("pages", self.block_table[: self.num_decodes]),',
+        ),
+        "stale_lengths": (
+            "self.seq_lens[: self.num_decodes],",
+            'self.common_ratio_to_sas_metadata.setdefault("lengths", self.seq_lens[: self.num_decodes]),',
+        ),
+    },
 }
 
 
@@ -62,6 +72,17 @@ class Method:
     assert cls().needs_state(judge["Speculative"]("dspark", True, False))
     assert not cls().needs_state(judge["Speculative"]("mtp", True, False))
     assert not cls().needs_state(judge["Speculative"]("ngram", False, False))
+
+
+def test_dspark_device_seam_preserves_a3_decode_inputs():
+    judge = runpy.run_path(str(ROOT / "tasks/zh-vague" / DSPARK / "verifier/verify.py"))
+    device = judge["DecodeDeviceOperator"]
+    cache = {"cu_seqlens_ori_kv": object()}
+    fallback, compressed = object(), object()
+    assert device.get_dsa_decode_cu_seqlens_ori_kv(
+        cache, "cu_seqlens_ori_kv", [12, 15], 2, [0], fallback
+    ) is fallback
+    assert device.get_dsa_decode_cu_seqlens_cmp_kv(compressed) is compressed
 
 
 @pytest.mark.parametrize("task_id", TASKS)
@@ -115,10 +136,9 @@ def test_cpu_judge_rejects_semantically_wrong_repairs(task_id: str, tmp_path: Pa
                     **subprocess_window_kwargs(),
                 )
             if name in extra:
-                target = workspace / targets[0]
-                code = target.read_text(encoding="utf-8")
                 old, replacement = extra[name]
-                assert old in code
+                [target] = [path for path in original if old in path.read_text(encoding="utf-8")]
+                code = target.read_text(encoding="utf-8")
                 target.write_text(code.replace(old, replacement, 1), encoding="utf-8", newline="\n")
             trial = tmp_path / name
             trial.mkdir()
@@ -147,5 +167,8 @@ def test_cpu_judge_rejects_semantically_wrong_repairs(task_id: str, tmp_path: Pa
             assert result.correctness_verified is expected, (name, result)
             if not expected:
                 assert result.error_type and result.failure_reason, (name, result)
+                if name in {"stale_pages", "stale_lengths"}:
+                    step = 1 if name == "stale_pages" else 2
+                    assert f"DSpark storage slots differ on step {step}" in result.failure_reason
     finally:
         slot.cleanup()

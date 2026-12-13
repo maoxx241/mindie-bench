@@ -334,15 +334,22 @@ def expected_swa_indices(block_table, seq_lens, query_lens, window, block_size, 
     return torch.tensor(rows, dtype=torch.int32).unsqueeze(1)
 
 
-class Unreachable:
-    def __init__(self, name):
-        self.name = name
+class DecodeDeviceOperator:
+    """Non-A5 decode helpers in the pinned device_op.py pass the builder tensors through."""
 
-    def __getattr__(self, attribute):
-        raise AssertionError(f"unexpected {self.name}.{attribute} in the cached DSpark decode path")
+    @staticmethod
+    def get_dsa_decode_cu_seqlens_ori_kv(
+        decode_ratio_to_sas_metadata, cache_key, seq_lens, num_decodes, zero_i32, fallback_cu_seqlens
+    ):
+        return fallback_cu_seqlens
 
-    def __call__(self, *args, **kwargs):
-        raise AssertionError(f"unexpected call to {self.name} in the cached DSpark decode path")
+    @staticmethod
+    def get_dsa_decode_cu_seqlens_cmp_kv(cmp_kv_tensor):
+        return cmp_kv_tensor
+
+
+def unexpected_compression(*args, **kwargs):
+    raise AssertionError("unexpected compression in the DSpark SWA decode path")
 
 
 def check_dspark_swa_indices(trees):
@@ -355,49 +362,63 @@ def check_dspark_swa_indices(trees):
             namespace[node.name] = function
     namespace.update(
         AscendDSAReqMetadata=types.SimpleNamespace,
-        DeviceOperator=Unreachable("DeviceOperator"),
-        get_full_cos_and_sin_dsa=Unreachable("get_full_cos_and_sin_dsa"),
+        DeviceOperator=DecodeDeviceOperator,
+        get_full_cos_and_sin_dsa=unexpected_compression,
     )
     builder_cls = load_class(tree, "AscendDSAMetadataBuilder", namespace, DSA)
     init = next(item for item in find_class(tree, "AscendDSAMetadataBuilder").body
                 if isinstance(item, ast.FunctionDef) and item.name == "__init__")
     failures = []
-    # Vary storage granularity, query lengths and the amount of visible context.
-    for window, draft, storage, lengths, queries in [
-        (6, 3, 4, [9, 14], [3, 3]),
-        (9, 4, 8, [4, 18, 12], [1, 4, 2]),
-        (126, 4, 16, [131, 9], [4, 1]),
+    # Preserve the cache writes of the device builders without running the hardware kernels.
+    def sas_metadata(metadata_cache, layer_name, *args, **kwargs):
+        return metadata_cache.setdefault(layer_name, torch.empty(0, dtype=torch.int32))
+
+    def qli_metadata(metadata_cache, *args, **kwargs):
+        return metadata_cache.setdefault("qli", torch.empty(0, dtype=torch.int32))
+
+    for window, draft, storage, first, changed in [
+        (6, 3, 4, ([9, 14], [3, 3]), ([11, 16], [2, 1])),
+        (9, 4, 8, ([4, 18, 12], [1, 4, 2]), ([9, 22, 15], [4, 2, 3])),
+        (126, 4, 16, ([131, 9], [4, 1]), ([143, 15], [1, 4])),
     ]:
-        n = len(lengths)
-        count = sum(queries)
         config = types.SimpleNamespace(hf_config=types.SimpleNamespace(sliding_window=window))
         speculative = types.SimpleNamespace(num_speculative_tokens=draft)
         vllm_config = types.SimpleNamespace(model_config=config, speculative_config=speculative)
         spec = types.SimpleNamespace(storage_block_size=storage, block_size=4 * storage)
         builder = builder_cls.__new__(builder_cls)
         builder.__dict__.update(
-            common_ratio_to_sas_metadata={"c1": "cached"},
-            num_actual_tokens=count, num_prefills=0, num_decodes=n, num_decode_tokens=count,
-            compressor_ratio=1, seq_lens=torch.tensor(lengths, dtype=torch.int32),
-            start_pos_prefill=torch.zeros(n + 1, dtype=torch.int32),
-            slot_mapping=torch.arange(count, dtype=torch.int32),
+            common_ratio_to_sas_metadata={}, num_prefills=0, compressor_ratio=1,
+            _zero_i32=torch.zeros(1, dtype=torch.int32),
+            cu_seqlens_ori_kv=torch.tensor([]), cu_seqlens_cmp_kv=torch.tensor([]),
             model_config=config, speculative_config=speculative, vllm_config=vllm_config,
             storage_block_size=storage, logical_block_size=spec.block_size, kv_cache_spec=spec,
-            _build_sas_metadata=lambda *args, **kwargs: "sas",
-            _build_qli_metadata=lambda *args, **kwargs: "qli",
+            _build_sas_metadata=sas_metadata, _build_qli_metadata=qli_metadata,
         )
-        starts = torch.tensor([sum(queries[:i]) for i in range(n + 1)], dtype=torch.int32)
-        common = types.SimpleNamespace(num_reqs=n, query_start_loc=starts, query_start_loc_cpu=starts.clone(),
-                                      causal=False)
-        for step in (0, 1):
-            table = [[(17 * j + i + 9 * step) % 23 for j in range(12)] for i in range(n)]
+        # Begin cold, then independently change the page table and the request lengths.
+        # Both SAS cache reuse and explicit invalidation must produce fresh SWA indices.
+        common = types.SimpleNamespace(causal=False)
+        for step, (lengths, queries) in enumerate((first, first, changed)):
+            n, count = len(lengths), sum(queries)
+            table = [[(17 * j + i + 9 * min(step, 1)) % 23 for j in range(12)] for i in range(n)]
+            starts = torch.tensor([sum(queries[:i]) for i in range(n + 1)], dtype=torch.int32)
             builder.block_table = torch.tensor(table, dtype=torch.int32)
-            args = common, builder.seq_lens.clone(), None, torch.zeros(count, 1), torch.zeros(count, 1)
+            builder.seq_lens = torch.tensor(lengths, dtype=torch.int32)
+            builder.num_decodes = n
+            builder.num_actual_tokens = builder.num_decode_tokens = count
+            builder.start_pos_prefill = torch.zeros(n + 1, dtype=torch.int32)
+            builder.slot_mapping = torch.arange(count, dtype=torch.int32)
+            common.__dict__.update(
+                num_reqs=n, num_actual_tokens=count, num_input_tokens=count,
+                query_start_loc=starts, query_start_loc_cpu=starts.clone(),
+                block_table_tensor=builder.block_table, seq_lens=builder.seq_lens,
+                _seq_lens_cpu=builder.seq_lens.clone(), seq_lens_cpu=builder.seq_lens.clone(),
+            )
+            args = common, common._seq_lens_cpu, None, torch.zeros(count, 1), torch.zeros(count, 1)
             try:
                 metadata = builder.build_req_metadata(*args)
             except AttributeError as exc:
                 # An equivalent repair may initialize an alias on the builder.
-                # Evaluate only the assignment actually needed on this cached path.
+                # Evaluate only the assignment actually needed on this decode path.
                 if exc.obj is not builder or ("self", exc.name) not in keys(init, ast.Store, {}):
                     raise
                 provided = {("self", key) for key in vars(builder)}
