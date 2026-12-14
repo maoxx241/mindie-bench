@@ -20,6 +20,8 @@ def test_plan_is_opt_in_and_counterbalanced():
     args = parser().parse_args(["handoff-pilot", "--agent-root", "agent", "--output", "new"])
     assert not args.execute
     assert (ROUTES[0].model, ROUTES[0].effort) == ("gpt-6.3-astra", "xhigh")
+    assert (ROUTES[1].model, ROUTES[1].effort) == ("gemini-4-neon-xhigh", "xhigh")
+    assert (ROUTES[2].model, ROUTES[2].effort) == ("deepseek-v4-pro", "max")
     plan = [cell for host in range(3) for cell in schedule(host, 3)]
     assert len(set(plan)) == 27
     for route in ROUTES:

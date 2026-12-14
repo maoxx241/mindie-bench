@@ -43,7 +43,7 @@ uv run mindie-bench host-accept --agent-root ../MindIE-Agent --host agy --output
 |---|---|---|
 | Codex `gpt-6.3-astra` | `xhigh`，仍受外层截止时间约束 | `codex debug models`，核对 [OpenAI 模型目录](https://developers.openai.com/api/docs/models) |
 | agy `gemini-4-neon-xhigh` | 型号中已含 `xhigh` | `agy models` 和 [Antigravity 模型目录](https://antigravity.google/docs/models/) |
-| DSH `deepseek-flash` | `deepseek-official`，`max` | 每次用临时 `--patch` 指定，按 [DeepSeek 接口说明](https://api-docs.deepseek.com/) 记录当日映射 |
+| DSH `deepseek-v4-pro` | `deepseek-official`，`max` | 每次用临时 `--patch` 指定，分别记录请求配置与可核对的模型回显 |
 
 这些是固定请求值。宿主没有返回不可变部署 ID 时，保留请求名、推理设置、CLI 版本与日期。服务别名可能变化，不能据此把不同日期的结果当作同一后端复现。选型以各宿主自家模型为范围，其他厂商模型和混合路由需单列。
 

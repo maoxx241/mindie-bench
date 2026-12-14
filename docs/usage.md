@@ -78,7 +78,11 @@ cells keep their original positions and each replay needs a distinct seed.
 The three scenario breakdowns, per-task results and repository/replay
 populations refer to the same cells. The hardware lane is reported separately.
 The all-repetitions count requires a pass on every scheduled attempt of that
-task. Paired token totals use only pairs that both passed with complete usage.
+task. `paired.baseline` and `paired.treatment` summarize the same jointly
+valid attempts. `paired.valid_tokens` includes wins, losses and ties when both
+arms have complete usage. `paired.both_passed_tokens` restricts that comparison
+to joint successes. Each field gives its own pair count. The top-level arm
+totals still include unpaired spend. Keep the same tool exposure across runs.
 
 Without `--plan`, multiple inputs denote independent repetitions of one matrix.
 A replacement L2 judge needs its previous binding in `binding.json` and a
