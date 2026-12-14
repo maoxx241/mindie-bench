@@ -1,10 +1,10 @@
 import base64
 import json
 import socket
-import struct
 import threading
 import urllib.error
 import urllib.request
+from http.client import RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -382,24 +382,17 @@ def test_unknown_stream_blocks_even_a_distinct_later_ssh_request(case):
 
 
 @pytest.mark.parametrize("kind", ["one-shot", "stream-open", "empty-poll"])
-def test_delivery_disconnect_preserves_known_results_and_unknown_stream_boundary(case, kind):
-    entered, release, observed = threading.Event(), threading.Event(), threading.Event()
+def test_delivery_disconnect_preserves_known_results_and_unknown_stream_boundary(case, kind, monkeypatch):
+    observed = threading.Event()
 
     class Remote:
         def execute(self, command, stdin):
-            entered.set()
-            assert release.wait(5)
             return {"stdout_b64": "", "stderr_b64": "", "exit_code": 0}
 
         def open_stream(self, command):
-            if kind == "stream-open":
-                entered.set()
-                assert release.wait(5)
             return {"stream_id": "owned"}
 
         def exchange_stream(self, identity, stdin, *, eof):
-            entered.set()
-            assert release.wait(5)
             return {"stdout_b64": "", "stderr_b64": "", "exit_code": None}
 
     with Gateway(
@@ -429,21 +422,23 @@ def test_delivery_disconnect_preserves_known_results_and_unknown_stream_boundary
             if kind == "stream-open"
             else {"action": "exchange", "stream_id": "owned", "stdin_b64": "", "eof": False}
         )
-        body = json.dumps(request).encode()
-        connection = socket.create_connection(("127.0.0.1", gateway.port), timeout=5)
-        try:
-            connection.sendall(
-                f"POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(body)}\r\n\r\n".encode()
-                + body
-            )
-            assert entered.wait(5)
-            connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-        finally:
-            connection.close()
-            release.set()
+        # A client reset can reach the server after a short response has already
+        # been buffered. Disable writes on this gateway's real socket at the
+        # first response flush, after the operation and any receipt have settled.
+        handler = gateway.server.RequestHandlerClass
+        flush_headers = handler.flush_headers
+
+        def disconnect_before_flush(self):
+            self.connection.shutdown(socket.SHUT_WR)
+            flush_headers(self)
+
+        monkeypatch.setattr(handler, "flush_headers", disconnect_before_flush)
+        with pytest.raises((RemoteDisconnected, ConnectionResetError)):
+            post(gateway.url, route, request)
         assert observed.wait(5)
         assert gateway.unknown is (kind == "stream-open")
-        failure = gateway.remote_delivery_failures[0]
+        (failure,) = gateway.remote_delivery_failures
+        assert failure["external_effects"] == ("unknown" if kind == "stream-open" else "completed")
         if kind == "empty-poll":
             assert failure["receipt_id"] is None
         else:
