@@ -28,12 +28,12 @@ stripping only surrounding whitespace. [The manifest](unified-targets.json) bind
 to its prompt hash, hashes of public source files, a manually written observation, the hash of
 the resulting query, a relevance judgement and any supporting passages.
 
-The labelled corpus comes from MindIE-Agent `89ebdc2d22b7c161adfc546817387e30e2d16ebf`.
-The manifest pins the index built with MindIE-Agent `19ab9eea6a7f0106d1560a9470d3d303e9e4749a`.
-This tokenizer indexes declared aliases that combine Chinese and ASCII text.
-The vocabulary and snapshot digests change while the 535 documents, public observations
-and relevance judgements stay fixed. Rebuild the index with `mindie kb index` when
-switching to the new tokenizer.
+The manifest pins the corpus and index built with MindIE-Agent
+`fa2d60b7eb5e0018e841290b143708567ced6019`. Two of the 535 documents now distinguish
+packed query offsets from per-request lengths in paged KV caches. Neither document is
+a labelled passage. The public observations, relevance judgements and conditions are
+unchanged. Rebuild an existing index with `mindie kb index` before using this revision.
+
 The runner verifies the entire corpus tree hash, the SDK snapshot digest, the candidate
 inventory and each cited document's SHA-256 and literal Markdown body excerpt. The measured
 agent commit and package, query engine, worker, label and input hashes are recorded separately.

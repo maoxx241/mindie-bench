@@ -1,7 +1,7 @@
 {
-  "corpus_revision": "89ebdc2d22b7c161adfc546817387e30e2d16ebf",
-  "corpus_sha256": "465e118c2fd9028596d0b744192e2f3bf16ec411f7065641118c6889da386fda",
-  "snapshot": "sha256:948698f1e1da6728f814d90d0e684057ae84d70129e6e71420479d65e93b63f8",
+  "corpus_revision": "fa2d60b7eb5e0018e841290b143708567ced6019",
+  "corpus_sha256": "a7debf8bea17f020bec471980b0d640377afb17076b046b8d81215c6c5cd3fb9",
+  "snapshot": "sha256:e717181eb6c6db6c0579f08b8565c32112733642d01e6e778a3d8cea06cf68aa",
   "documents": 535,
   "tasks": [
     {
