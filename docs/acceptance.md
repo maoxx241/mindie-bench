@@ -88,6 +88,14 @@ Use a single terminal business verdict per attempt. A post-verification metrics 
 
 Use `task-metrics` on frozen client receipts. The scorer checks each result against the schedule and sealed verdict. See [usage](usage.md) for the receipt layout and commands.
 
+Compare `tools.knowledge_success_rate` and `tools.non_knowledge_success_rate`
+with their call counts. A successful knowledge lookup says nothing about
+remote execution. The session coverage denominator is the number of observed
+tool logs, including empty logs. A missing log leaves a gap in coverage.
+Match nonnegative integer peer numbers and typed integer or nonempty string
+request IDs. A malformed reply cannot credit a request. An unusable call
+identity invalidates that session's tool metrics and preserves the verdict.
+
 For a knowledge explanation, a successful RPC can deliver only metadata or an
 artifact pointer. The `tools.explain` breakdown counts a body only on a correlated
 successful reply with `has_body=true` and `spill=false`. Its denominator includes

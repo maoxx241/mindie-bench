@@ -40,7 +40,7 @@ class Route:
 ROUTES = (
     Route("codex", "gpt-6.3-astra", "xhigh"),
     Route("agy", "gemini-4-neon-xhigh", "xhigh"),
-    Route("dsh", "deepseek-flash", "max"),
+    Route("dsh", "deepseek-v4-pro", "max"),
 )
 
 

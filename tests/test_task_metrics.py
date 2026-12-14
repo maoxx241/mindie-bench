@@ -150,6 +150,28 @@ def test_partial_native_step_cost_is_a_lower_bound_even_with_numeric_counters(tm
     assert row["usage"]["lower_bound"] and row["usage"]["complete"] == 0
     assert row["usage"]["tokens_per_success"] is None
     assert row["paired"]["both_passed"] == 1 and row["paired"]["both_passed_tokens"]["observed"] == 0
+    assert row["paired"]["valid_tokens"] == {"observed": 0, "baseline": None, "treatment": None}
+
+
+def test_matched_costs_include_losses_and_exclude_unmatched_calls(tmp_path):
+    matrix(tmp_path, ["win", "loss", "solo"])
+    record(tmp_path, "win", "G0", FAIL, tokens=75)
+    record(tmp_path, "win", "G2", SUCCESS, tokens=150,
+           calls=events() + events(2, tool="remote_list_dir", error=True, effect_state="not_applied"))
+    record(tmp_path, "loss", "G0", SUCCESS, tokens=225)
+    record(tmp_path, "loss", "G2", FAIL, tokens=50)
+    record(tmp_path, "solo", "G2", SUCCESS, calls=events(3, tool="remote_read_file"))
+    row = acceptance([tmp_path])["rows"][1]
+    paired = row["paired"]
+    assert row["completed_pass"] == 2 and row["tools"]["non_knowledge_success_rate"] == 0.5
+    assert paired["baseline"]["completed_pass"] == paired["treatment"]["completed_pass"] == 1
+    assert paired["baseline"]["tools"]["knowledge_success_rate"] is None
+    assert paired["valid_tokens"] == {"observed": 2, "baseline": 340, "treatment": 240}
+    assert paired["both_passed_tokens"] == {"observed": 0, "baseline": None, "treatment": None}
+    calls = paired["treatment"]["tools"]
+    assert calls["session_rate"] == calls["success_rate"] == 0.5
+    assert calls["knowledge"] == calls["knowledge_successful"] == calls["knowledge_success_rate"] == 1
+    assert calls["non_knowledge"] == 1 and calls["non_knowledge_successful"] == calls["non_knowledge_success_rate"] == 0
 
 
 def test_quota_after_activity_keeps_metering_and_requires_a_bound_host_notice(tmp_path):
@@ -179,6 +201,56 @@ def test_tool_counts_require_a_unique_completed_correlated_receipt():
     assert tool_counts(HOST, "G0", good).successful == 0
     with pytest.raises(ValueError, match="ambiguous"):
         tool_counts(HOST, "G2", [good[0], good[0]])
+
+
+@pytest.mark.parametrize("field,bad", [("rpc", True), ("rpc", 1.0), ("peer", True), ("peer", 1.0),
+                                       ("tool", None), ("tool", " "), ("rpc", None), ("rpc", "")])
+def test_invalid_rpc_identity_cannot_credit_a_call_or_change_a_verdict(tmp_path, field, bad):
+    call, receipt = events()
+    result = tool_counts(HOST, "G2", [call, {**receipt, field: bad}])
+    assert result.total == 1 and result.successful == 0
+    matrix(tmp_path, ["trial"])
+    folder = record(tmp_path, "trial", "G2", SUCCESS)
+    (folder / "tools.json").write_text(json.dumps([{**call, field: bad}, receipt]))
+    report = acceptance([tmp_path])
+    assert "invalid_tool_events" in report["cells"][1]["warnings"]
+    assert report["rows"][1]["completed_pass"] == 1
+    assert report["rows"][1]["tools"]["session_rate"] is None
+
+
+def test_string_ids_stay_distinct_and_integral_summary_counts_are_required(tmp_path):
+    first, second = events(1), events("1", op_id="string-id")
+    both = [first[0], second[0], second[1], first[1]]
+    assert tool_counts(HOST, "G2", both).successful == 2
+    matrix(tmp_path, ["one"])
+    folder = record(tmp_path, "one", "G2", SUCCESS, calls=first)
+    result = read_json(folder / "result.json")
+    result["tools"]["successful"] = True
+    write_json(folder / "result.json", result)
+    report = acceptance([tmp_path])
+    assert "tool_summary_mismatch" in report["cells"][1]["warnings"]
+    assert report["rows"][1]["tools"]["successful"] == 1
+
+
+def test_repetition_requires_the_same_tool_exposure(tmp_path):
+    roots = [tmp_path / name for name in ("one", "two")]
+    for root, mode in zip(roots, ("readonly", "all"), strict=True):
+        plan = matrix(root, ["task"], root.name)
+        write_json(root / "plan.json", dict(plan, exposure=mode))
+    with pytest.raises(ValueError, match="different experiments"):
+        acceptance(roots)
+
+
+def test_projected_catalog_never_credits_an_unavailable_operation(tmp_path):
+    plan = matrix(tmp_path, ["trial"])
+    write_json(tmp_path / "plan.json", dict(plan, exposure="readonly-catalog-1"))
+    record(tmp_path, "trial", "G2", SUCCESS,
+           calls=events(1, tool="remote_read_file") + events(2, tool="remote_write_file"))
+    report = acceptance([tmp_path])
+    tools = report["rows"][1]["tools"]
+    assert tools["calls"] == 2 and tools["non_knowledge_successful"] == 1
+    assert "tool_summary_mismatch" in report["cells"][1]["warnings"]
+    assert report["rows"][1]["completed_pass"] == 1
 
 
 def test_repetitions_include_all_costs_without_double_counting_cached_input(tmp_path):

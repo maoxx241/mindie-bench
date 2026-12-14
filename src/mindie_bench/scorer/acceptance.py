@@ -21,6 +21,7 @@ from mindie_bench.evaluation.unified_knowledge import UNIFIED_TOOLS
 from mindie_bench.host_acceptance.source import CATALOGS
 from mindie_bench.io import digest, read_json
 from mindie_bench.models import Group, TerminalStatus
+from mindie_bench.runner.native_mount import READ_ONLY_TOOLS
 
 VALID = {TerminalStatus.PASS, TerminalStatus.FAIL}
 STATUSES = (*TerminalStatus, "blocked")
@@ -123,12 +124,14 @@ def _usage(folder: Path, record: dict) -> Usage | None:
     return None
 
 
-def tool_counts(host: str, group: str, events: list[dict]) -> Calls:
+def tool_counts(host: str, group: str, events: list[dict], *, read_only: bool = False) -> Calls:
     """Match each call to at most one subsequent receipt on the same RPC stream."""
     allowed = CATALOGS[host] if group != Group.G0 else set()
     if group == Group.G1:
         allowed = allowed - UNIFIED_TOOLS
-    pending: dict[tuple, str] = {}
+    if read_only:
+        allowed = allowed & READ_ONLY_TOOLS
+    pending: dict[tuple[int, int | str], str] = {}
     completed: set[str] = set()
     total = successful = knowledge = kb_ok = 0
     explains = explain_ok = inline = prerequisite = spills = metadata = 0
@@ -136,8 +139,15 @@ def tool_counts(host: str, group: str, events: list[dict]) -> Calls:
         kind = event["kind"]
         if kind not in ("call", "receipt"):
             continue
-        name = event["tool"]
-        key = event["peer"], event["rpc"]
+        name, peer, rpc = event.get("tool"), event.get("peer"), event.get("rpc")
+        # Python compares True, 1 and 1.0 as equal. None of those cross-type
+        # matches is evidence of a reply to the recorded request.
+        if (not isinstance(name, str) or not name.strip() or not _count(peer)
+                or not (type(rpc) is int or isinstance(rpc, str) and rpc.strip())):
+            if kind == "call":
+                raise ValueError("invalid tool call identity")
+            continue
+        key = peer, rpc
         if kind == "call":
             total += 1
             knowledge += int(name in UNIFIED_TOOLS)
@@ -171,7 +181,7 @@ def tool_counts(host: str, group: str, events: list[dict]) -> Calls:
     return Calls(total, successful, knowledge, kb_ok, explains, explain_ok, inline, prerequisite, spills, metadata)
 
 
-def _auxiliary(folder: Path, rec: dict) -> tuple[Usage | None, Calls | None, tuple[str, ...]]:
+def _auxiliary(folder: Path, rec: dict, *, read_only: bool) -> tuple[Usage | None, Calls | None, tuple[str, ...]]:
     warnings = list(rec.get("warnings") or [])
     usage = calls = None
     try:
@@ -182,9 +192,10 @@ def _auxiliary(folder: Path, rec: dict) -> tuple[Usage | None, Calls | None, tup
         events = json.loads((folder / "tools.json").read_bytes())
         if not isinstance(events, list):
             raise ValueError("invalid event stream")
-        observed = tool_counts(rec["host"], rec["group"], events)
+        observed = tool_counts(rec["host"], rec["group"], events, read_only=read_only)
         expected = rec.get("tools") or {}
-        if expected.get("calls") != observed.total or expected.get("successful") != observed.successful:
+        if any(not _count(expected.get(field)) or expected[field] != count
+               for field, count in (("calls", observed.total), ("successful", observed.successful))):
             warnings.append("tool_summary_mismatch")
         calls = observed
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
@@ -278,7 +289,7 @@ def read_cell(root: Path, plan: dict, rep: int, host: str, tid: str, group: str,
                 _verify(dict(rec, status=status, verifier=new["result"]),
                         dict(binding, oracle=stamp["sha256"], oracle_sha256=stamp["oracle_sha256"]),
                         {"proof": new}, None)
-    usage, tools, warnings = _auxiliary(folder, rec)
+    usage, tools, warnings = _auxiliary(folder, rec, read_only=plan.get("exposure") == "readonly-catalog-1")
     try:
         retry = _quota_interruption(folder, rec)
     except (OSError, ValueError, AttributeError, TypeError):
@@ -318,6 +329,8 @@ def summarize(cells: list[Cell]) -> dict:
                  tokens_per_success=_ratio(inputs + outputs, n) if complete == started else None)
     tools = [c.tools for c in cells if c.tools is not None]
     calls, ok = sum(r.total for r in tools), sum(r.successful for r in tools)
+    kb, kb_ok = sum(r.knowledge for r in tools), sum(r.knowledge_successful for r in tools)
+    sessions = sum(r.total > 0 for r in tools)
     explains = sum(r.explain_calls for r in tools)
     explain_ok = sum(r.explain_successful for r in tools)
     bodies = sum(r.inline_bodies for r in tools)
@@ -339,10 +352,21 @@ def summarize(cells: list[Cell]) -> dict:
                 provider_quota=sum(interrupted.values()), interrupted_statuses=dict(interrupted),
                 blocked=counts["blocked"], timeouts=sum(c.timeout for c in cells), success_rate=_ratio(n, len(valid)),
                 valid_seconds=_time(valid), success_seconds=_time(successes), usage=costs,
-                tools=dict(observed=len(tools), missing=started - len(tools), sessions=sum(r.total > 0 for r in tools),
+                tools=dict(observed=len(tools), missing=started - len(tools), sessions=sessions,
+                           session_rate=_ratio(sessions, len(tools)),
                            calls=calls, successful=ok, success_rate=_ratio(ok, calls),
-                           knowledge=sum(r.knowledge for r in tools),
-                           knowledge_successful=sum(r.knowledge_successful for r in tools), explain=delivery))
+                           knowledge=kb, knowledge_successful=kb_ok, knowledge_success_rate=_ratio(kb_ok, kb),
+                           non_knowledge=calls - kb, non_knowledge_successful=ok - kb_ok,
+                           non_knowledge_success_rate=_ratio(ok - kb_ok, calls - kb), explain=delivery))
+
+
+def _paired_tokens(pairs: list[tuple[Cell, Cell]]) -> dict:
+    """Meter identical populations on both arms, including unsuccessful attempts."""
+    metered = [(a.usage, b.usage) for a, b in pairs
+               if a.usage and b.usage and a.usage.complete and b.usage.complete]
+    return dict(observed=len(metered),
+                baseline=sum(a.inputs + a.outputs for a, _ in metered) if metered else None,
+                treatment=sum(b.inputs + b.outputs for _, b in metered) if metered else None)
 
 
 def _paired(cells: list[Cell], group: str) -> dict:
@@ -354,14 +378,11 @@ def _paired(cells: list[Cell], group: str) -> dict:
     losses = sum(a.status != b.status and a.status == TerminalStatus.PASS for a, b in valid)
     both = [(a, b) for a, b in valid if a.status == b.status == TerminalStatus.PASS]
     timed = [(a, b) for a, b in both if a.seconds is not None and b.seconds is not None]
-    metered = [(a.usage, b.usage) for a, b in both
-               if a.usage and b.usage and a.usage.complete and b.usage.complete]
-    tokens = dict(observed=len(metered),
-                  baseline=sum(a.inputs + a.outputs for a, _ in metered) if metered else None,
-                  treatment=sum(b.inputs + b.outputs for _, b in metered) if metered else None)
     return dict(planned=len(pairs), valid=len(valid), wins=wins, losses=losses, ties=len(valid) - wins - losses,
+                baseline=summarize([a for a, _ in valid]), treatment=summarize([b for _, b in valid]),
+                valid_tokens=_paired_tokens(valid),
                 net_success=wins - losses, both_passed=len(both), baseline_seconds=_time([a for a, _ in timed]),
-                treatment_seconds=_time([b for _, b in timed]), both_passed_tokens=tokens)
+                treatment_seconds=_time([b for _, b in timed]), both_passed_tokens=_paired_tokens(both))
 
 
 def rows_for(cells: list[Cell]) -> list[dict]:
@@ -404,7 +425,7 @@ def acceptance(roots: list[Path], *, rechecks: list[Path] | None = None) -> dict
                 or digest(plan) in plans):
             raise ValueError("empty or duplicate schedule, run, or unrelated oracle")
         signature = digest([plan.get(k) for k in ("agent", "version", "bindings", "budget", "feed_sha256",
-                                                   "skills", "source")] + [sorted(schedule)])
+                                                   "skills", "source", "exposure")] + [sorted(schedule)])
         if identity is not None and identity != signature:
             raise ValueError("different experiments cannot be pooled as repetitions")
         identity = signature
