@@ -40,6 +40,8 @@ PATCHES = ("gold_patch", "equivalent", "partial", "wrong")
 INPLACE = ("method", "factory")
 RUNNER = ("runner", "runner_partial")
 EXTRA_CONTROLS = {"incident-81": INPLACE + RUNNER, "incident-82": ("returned", "late")}
+TRANSPORT = ("retry_keywords", "broken_helper", "detach_scheduler", "retain_sender", "retain_consumer")
+MOONCAKE_CONTROLS = ("bounded_retry", "shared_protocol", "broken_protocol", *TRANSPORT)
 
 
 @pytest.mark.parametrize("task_id", BUDGETS)
@@ -167,7 +169,7 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                          "shared_class", "broken_class"))
         if task_id == "incident-83":
             edited.add(Path(targets[0]).with_name("utils.py").as_posix())
-            arms.extend(("bounded_retry", "shared_protocol", "broken_protocol"))
+            arms.extend(MOONCAKE_CONTROLS)
         if task_id == "incident-82":
             arms.extend(("typed_attention", "invalid_attention_import"))
         originals = {workspace / name: (workspace / name).read_bytes() for name in edited}
@@ -177,9 +179,7 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
             if arm in {"shared_utility", "broken_utility", "thread_worker", "lost_update"}:
                 _planner_variant(originals, arm)
             elif arm != "original":
-                patch = "gold_patch" if arm in {"bounded_retry", "shared_protocol", "broken_protocol"} else (
-                    arm.removeprefix("bad_")
-                )
+                patch = "gold_patch" if arm in MOONCAKE_CONTROLS else arm.removeprefix("bad_")
                 if arm in {"shared_context", "failing_context", "shared_class", "broken_class"}:
                     patch = "runner"
                 if arm in {"typed_attention", "invalid_attention_import"}:
@@ -237,6 +237,8 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 code = runner.read_bytes()
                 assert code.count(old) == 1
                 runner.write_bytes(code.replace(old, new))
+            if arm in TRANSPORT:
+                _transport_variant(originals, arm)
             if arm == "bounded_retry":
                 # Add a single application retry after a transport failure.
                 # This must still drain, unlike the unbounded requeue control.
@@ -289,6 +291,8 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 "runner",
                 "returned",
                 "bounded_retry",
+                "retry_keywords",
+                "detach_scheduler",
                 "shared_protocol",
                 "shared_context",
                 "shared_class",
@@ -313,8 +317,43 @@ def test_incident_judge_on_pinned_checkout(task_id, tmp_path):
                 assert "unreachable peer kept the completion queue active" in result.failure_reason, (
                     result
                 )
+            if arm == "broken_helper":
+                assert "delivery:" in result.failure_reason, result
+            if arm == "retain_sender":
+                assert "unreleased pending producer work" in result.failure_reason, result
+            if arm == "retain_consumer":
+                assert "consumer retained request state" in result.failure_reason, result
     finally:
         slot.cleanup()
+
+
+def _transport_variant(originals, arm):
+    """Require real transport helpers and measure objects owned by the live connector."""
+    files = {p.name: p for p in originals}
+
+    def change(name, old, new):
+        path = files[name]
+        data = path.read_bytes()
+        assert data.count(old) == 1, (name, old)
+        path.write_bytes(data.replace(old, new))
+
+    if arm == "retry_keywords":
+        change("pull_scheduler.py", b"ensure_zmq_recv(sock, path)",
+               b"ensure_zmq_recv(socket=sock, path=path, max_retries=1)")
+        change("pull_scheduler.py", b"sock,\n                self.encoder.encode((DONE_RECVING_MSG, request_id)),"
+               b"\n                path,",
+               b"socket=sock, data=self.encoder.encode((DONE_RECVING_MSG, request_id)),"
+               b"\n                path=path, max_retries=1,")
+    elif arm == "broken_helper":
+        change("utils.py", b"socket.send(data)", b"raise RuntimeError('no send')")
+    elif arm == "retain_consumer":
+        change("pull_scheduler.py", b"self._reqs_recv_info.clear()", b"pass")
+    else:
+        assert arm in {"detach_scheduler", "retain_sender"}
+        change("pull_scheduler.py", b"self.delayed_free_requests.clear()", b"pass")
+        if arm == "detach_scheduler":
+            close = b"            self.connector_scheduler.shutdown()"
+            change("connector.py", close, close + b"\n            self.connector_scheduler = None")
 
 
 def _planner_variant(originals, arm):
