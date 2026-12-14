@@ -22,6 +22,23 @@
       "after_retirement": "more background threads than before engine creation"
     },
     {
+      "workload": "short request after reconnect with a reused request id",
+      "host": "prefill",
+      "capture": "Reconstructed CPU replay. Each trace starts with an empty producer. Connection labels come from the replay log. Completion frames carry only a request id.",
+      "columns": ["event in arrival order", "connection", "request id", "KV release notices since the previous event"],
+      "traces": [
+        [
+          ["prefill output ready for transfer", "current", "q-417", []],
+          ["decode read complete", "current", "q-417", ["q-417"]]
+        ],
+        [
+          ["decode read complete", "previous", "q-417", []],
+          ["prefill output ready for transfer", "current", "q-417", ["q-417"]],
+          ["decode read complete", "current", "q-417", []]
+        ]
+      ]
+    },
+    {
       "workload": "same prompts on a single engine without transfer",
       "host": "combined",
       "host_live_objects_after_drain": "stable"

@@ -71,6 +71,21 @@ def test_incident_privacy_and_pins(task_id):
     assert len({manifest[f"oracle/{name}.diff"] for name in controls}) == len(controls)
 
 
+def test_reconnect_observation_distinguishes_reuse_from_normal_retirement():
+    # The parent checkout accepts early notifications. Give both arms public
+    # evidence of the regression without exposing the private interleavings.
+    path = ROOT / "tasks/zh-vague/incident-83/environment/observations.json"
+    runs = json.loads(path.read_text(encoding="utf-8"))["runs"]
+    (capture,) = [run for run in runs if "traces" in run]
+    normal, reused = capture["traces"]
+    rid = normal[0][2]
+    assert all(row[2] == rid for row in normal + reused)
+    assert [row[:3] for row in reused[1:]] == [row[:3] for row in normal]
+    assert reused[0][:2] == [normal[-1][0], "previous"]
+    assert [row[3] for row in normal] == [[], [rid]]
+    assert [row[3] for row in reused] == [[], [rid], []]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="the worker control uses Linux fork")
 @pytest.mark.parametrize("task_id", BUDGETS)
 def test_incident_control_without_checkout(task_id, tmp_path):

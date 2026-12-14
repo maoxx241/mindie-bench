@@ -29,10 +29,12 @@ to its prompt hash, hashes of public source files, a manually written observatio
 the resulting query, a relevance judgement and any supporting passages.
 
 The manifest pins the corpus and index built with MindIE-Agent
-`fa2d60b7eb5e0018e841290b143708567ced6019`. Two of the 535 documents now distinguish
-packed query offsets from per-request lengths in paged KV caches. Neither document is
-a labelled passage. The public observations, relevance judgements and conditions are
-unchanged. Rebuild an existing index with `mindie kb index` before using this revision.
+`86f74b9854ad4c3173ea9c102f74c6003d8b70e0`. The paged attention guide now distinguishes
+causal and non-causal windows. Its cited passage on KV lengths is unchanged. Incident 83
+includes an additional reconnect trace in the public workspace. The offline query still
+uses the original observation so previous rankings can be compared on the same input.
+All 535 units, relevance judgements and condition probes remain in scope.
+Rebuild an existing index with `mindie kb index` before using this revision.
 
 The runner verifies the entire corpus tree hash, the SDK snapshot digest, the candidate
 inventory and each cited document's SHA-256 and literal Markdown body excerpt. The measured
