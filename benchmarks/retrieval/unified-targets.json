@@ -1,7 +1,7 @@
 {
-  "corpus_revision": "fa2d60b7eb5e0018e841290b143708567ced6019",
-  "corpus_sha256": "a7debf8bea17f020bec471980b0d640377afb17076b046b8d81215c6c5cd3fb9",
-  "snapshot": "sha256:e717181eb6c6db6c0579f08b8565c32112733642d01e6e778a3d8cea06cf68aa",
+  "corpus_revision": "86f74b9854ad4c3173ea9c102f74c6003d8b70e0",
+  "corpus_sha256": "52b5c0551477c8c4fffd44858b84dbd506b4895050bfeb45d747dc6de638079e",
+  "snapshot": "sha256:22e2dceb0468e5aa5c3cab954c4b21d3541a83fe7971db211f058cb8408d0a71",
   "documents": 535,
   "tasks": [
     {
@@ -128,7 +128,7 @@
       "instance_id": "incident-83",
       "prompt_sha256": "264021b31d2991843f2650080c28735f24eb027d4b7c6c3c4d2106574a015d16",
       "public_sha256": {
-        "environment/observations.json": "650154044212aeea56fb9f038392ceebca598392ff3943c06acc8f84c9ff8af1"
+        "environment/observations.json": "8b556846a453b3961ef00c032ba13000985d371ed664bbc7dd0cf3d00671d412"
       },
       "observations": "MooncakeConnectorV2 分离服务，完成通知失败，P 端活动请求归零后主机对象仍在增长，D 端持续访问失联节点。",
       "observed_sha256": "371420ecb76aeb790b420356887bdeebb4442e16d07fa34dbccac803fd635732",
@@ -180,7 +180,7 @@
       "targets": [
         {
           "unit_id": "unit-vllm-ascend-superkernel-scope-and-paged-fa-tnd-sop",
-          "source_sha256": "45f072964d95fdba95fcba08c5c5bfb915d134dc974dd07781482827796bd5cf",
+          "source_sha256": "c05a39842d87d7dcd28fc46b97cc7b87e267c197ab9167b4b171e7aeaaa9a99f",
           "evidence": "Packed TND KV uses cumulative end offsets. Paged KV uses per-request lengths"
         },
         {
