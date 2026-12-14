@@ -1,7 +1,7 @@
 {
-  "corpus_revision": "86f74b9854ad4c3173ea9c102f74c6003d8b70e0",
-  "corpus_sha256": "52b5c0551477c8c4fffd44858b84dbd506b4895050bfeb45d747dc6de638079e",
-  "snapshot": "sha256:22e2dceb0468e5aa5c3cab954c4b21d3541a83fe7971db211f058cb8408d0a71",
+  "corpus_revision": "15c3acaf789a8d8cd91998b3e7bbcaf89ab2d7c2",
+  "corpus_sha256": "c5b6bbcc8a8ae2b030b1707f2b899a44ce330dee92fe3d5fe187b5a28f13043e",
+  "snapshot": "sha256:e2a64c3c8c13500c86d40057be22caf4da8fa805010cef0a844acf437410ea6e",
   "documents": 535,
   "tasks": [
     {
@@ -137,7 +137,7 @@
       "targets": [
         {
           "unit_id": "unit-vllm-ascend-pd-hixl-mooncake-layerwise-kv-push-and-release-sop",
-          "source_sha256": "cc275bc2550b06ffcfd29eaff642cb5177ec3820721aa20d602ce9523248b446",
+          "source_sha256": "3b5da35b9f95cee20927929e977ff8885497781369b326e3a7c66c9cdc261f7f",
           "evidence": "Gate Prefill KV block reclamation on Decode completion ACKs"
         }
       ]

@@ -29,10 +29,11 @@ to its prompt hash, hashes of public source files, a manually written observatio
 the resulting query, a relevance judgement and any supporting passages.
 
 The manifest pins the corpus and index built with MindIE-Agent
-`86f74b9854ad4c3173ea9c102f74c6003d8b70e0`. The paged attention guide now distinguishes
-causal and non-causal windows. Its cited passage on KV lengths is unchanged. Incident 83
-includes an additional reconnect trace in the public workspace. The offline query still
-uses the original observation so previous rankings can be compared on the same input.
+`15c3acaf789a8d8cd91998b3e7bbcaf89ab2d7c2`. The HCCL and disaggregated serving guides
+now distinguish the RDMA timeout exponent from the KV pull deadline. The cited block
+release passage for incident 83 remains unchanged. It covers a related mechanism
+and does not establish cleanup of host objects. The offline query still uses the
+original observation so previous rankings can be compared on the same input.
 All 535 units, relevance judgements and condition probes remain in scope.
 Rebuild an existing index with `mindie kb index` before using this revision.
 

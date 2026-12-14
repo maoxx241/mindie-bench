@@ -37,7 +37,8 @@ class Ticket(str):
 
 
 class Channel:
-    def __init__(self):
+    def __init__(self, wire):
+        self.wire = wire
         self.owner = threading.get_ident()
         self.closers = []
 
@@ -50,6 +51,18 @@ class Channel:
     def setsockopt(self, *args):
         pass
 
+    def send(self, data):
+        assert data[0] == b"done_recving_msg"
+        self.ticket = data[1]
+        self.wire.sent.append(self.ticket)
+
+    def recv(self):
+        if self.ticket == "unreachable":
+            # The real socket helpers decide how often to retry this failure.
+            time.sleep(0.02)
+            raise OSError("peer unavailable")
+        return b"ACK"
+
 
 class Wire:
     """Queue-backed ROUTER handshake and REQ delivery, including a failed peer."""
@@ -61,7 +74,7 @@ class Wire:
         self.sent = []
 
     def acquire(self, **kwargs):
-        channel = Channel()
+        channel = Channel(self)
         self.resources.append(channel)
         return channel
 
@@ -80,19 +93,6 @@ class Wire:
         response = self.replies.get(timeout=2)
         assert tuple(response[:2]) == (b"requester", b""), "wrong routing identity"
         return response[2]
-
-    def send(self, socket, frame, path):
-        assert frame[0] == b"done_recving_msg"
-        socket.ticket = frame[1]
-        self.sent.append(socket.ticket)
-
-    def receive(self, socket, path):
-        # Exhausted transport retries are permanent on one endpoint. Pace
-        # failed attempts so a broken requeue loop cannot consume a CPU core.
-        if socket.ticket == "unreachable":
-            time.sleep(0.02)
-            raise RuntimeError("peer unavailable after socket retries")
-        return b"ACK"
 
     def check_closed(self):
         assert self.resources, "no control channel was opened"
@@ -191,11 +191,9 @@ def install(wire):
         MooncakeTransferMetadata=NS,
         MooncakeTransferMetadataGroups=NS,
     )
-    # A repair may share lifecycle logic across modules. Replace only the
-    # transport operations after importing the submitted implementation.
+    # Keep the submitted send/receive helpers, including their actual calling
+    # conventions, retry policy and error handling. Only bind the local listener.
     transport = importlib.import_module(MOON + ".utils")
-    transport.ensure_zmq_recv = wire.receive
-    transport.ensure_zmq_send = wire.send
     transport.zmq_ctx = wire.listen
     module(MOON + ".stats", MooncakeKVConnectorStats=NS, MooncakePromMetrics=NS)
     return importlib.import_module(MOON + ".connector").MooncakeConnector
@@ -319,9 +317,10 @@ def receive(connector, ticket, tokens=0):
         remote_port=7050,
         remote_request_id=ticket,
     )
-    request = NS(request_id="local-" + ticket, kv_transfer_params=params)
+    request = NS(request_id=Ticket("local-" + ticket), kv_transfer_params=params)
     blocks = NS(get_block_ids=lambda: ([9],), get_unhashed_block_ids_all_groups=lambda: ([9],))
     connector.update_state_after_alloc(request, blocks, tokens)
+    return weakref.ref(request.request_id)
 
 
 def delivery():
@@ -354,27 +353,36 @@ def delivery():
 def retirement():
     connector, wire = start(True)
     sender = connector.connector_scheduler._sending_thread
-    submit(connector, "pending")
+    ticket = Ticket("pending")
+    pending = weakref.ref(ticket)
+    submit(connector, ticket)
+    del ticket
+    assert not drain(connector), "pending transfer was released early"
     connector.shutdown()
     connector.shutdown()
     assert not sender.is_alive(), "idle producer survived shutdown"
-    assert not sender.delayed_free_requests and not drain(connector), "unreleased pending producer work"
-    assert not connector.connector_scheduler._reqs_need_send
+    # The connector stays alive. An implementation can release its scheduler
+    # instead of clearing individual maps. Do not pin it or call it after close.
+    del sender
+    gc.collect()
+    assert pending() is None, "unreleased pending producer work"
     wire.check_closed()
 
 
 def consumer_retirement():
     connector, _ = start(False)
-    scheduler = connector.connector_scheduler
-    receiver = scheduler._recving_thread
-    receive(connector, "pending", tokens=4)
+    receiver = connector.connector_scheduler._recving_thread
+    ticket = Ticket("pending")
+    remote_id = weakref.ref(ticket)
+    local_id = receive(connector, ticket, tokens=4)
+    del ticket
     connector.shutdown()
     connector.shutdown()
     assert not receiver.is_alive(), "idle completion worker survived shutdown"
     assert not receiver.request_queue.unfinished_tasks
-    assert not any((scheduler._reqs_need_recv, scheduler._reqs_in_batch, scheduler._reqs_recv_info)), (
-        "consumer retained request state after retirement"
-    )
+    del receiver
+    gc.collect()
+    assert local_id() is None and remote_id() is None, "consumer retained request state after retirement"
 
 
 def control():
